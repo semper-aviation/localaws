@@ -132,9 +132,10 @@ func sortedEnv(m map[string]string, value func(string) string) []EnvVar {
 	return out
 }
 
-// functionEnv layers, lowest first: the shell, the env files, the stack's
-// own variables, localaws's service URLs, localaws.json, then what localaws
-// must control (region, AWS endpoints, credentials).
+// functionEnv layers, lowest first: the shell, the env files, Lambda's
+// defaults, the stack's own variables, localaws's service URLs,
+// localaws.json, then what localaws must control (region, AWS endpoints,
+// credentials).
 func (s *Server) functionEnv(name string, stackEnv map[string]string) []string {
 	local := s.Local
 	env := map[string]string{}
@@ -146,6 +147,10 @@ func (s *Server) functionEnv(name string, stackEnv map[string]string) []string {
 	for k, v := range s.FileEnv {
 		env[k] = v
 	}
+	// Lambda's default. TZ isn't reserved, so a stack or localaws.json may
+	// set its own; the shell's and the env files' don't reach the function.
+	// https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html
+	env["TZ"] = ":UTC"
 	for k, v := range stackEnv {
 		env[k] = s.expand(v)
 	}
@@ -161,7 +166,6 @@ func (s *Server) functionEnv(name string, stackEnv map[string]string) []string {
 	applyEnv(env, local.FunctionOverrides[name].Env, s.expand)
 	env["AWS_REGION"] = local.Region
 	env["AWS_DEFAULT_REGION"] = local.Region
-	env["TZ"] = ":UTC" // Lambda's, and not one a function can change
 	for _, key := range []string{"AWS_ENDPOINT_URL_SQS", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_LAMBDA", "AWS_ENDPOINT_URL_KMS", "AWS_ENDPOINT_URL_SECRETS_MANAGER"} {
 		env[key] = local.BaseURL()
 	}

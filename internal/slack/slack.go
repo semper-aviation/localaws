@@ -6,6 +6,7 @@ package slack
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +34,8 @@ type Channel struct {
 	// NotMember makes posting answer not_in_channel, as Slack does when the
 	// bot has not been added to the channel.
 	NotMember bool `json:"-"`
+	// Archived makes posting answer is_archived.
+	Archived bool `json:"-"`
 }
 
 // API serves /_slack/api/<method> and the file upload URLs it hands out.
@@ -103,14 +107,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "files.completeUploadExternal":
 		a.completeUpload(w, params)
 	case "conversations.list":
-		a.mu.Lock()
-		list := make([]map[string]any, 0, len(a.channels))
-		for _, c := range a.channels {
-			list = append(list, map[string]any{"id": c.ID, "name": c.Name, "is_channel": true, "is_private": false, "is_member": !c.NotMember, "is_archived": false})
-		}
-		a.mu.Unlock()
-		sort.Slice(list, func(i, j int) bool { return list[i]["name"].(string) < list[j]["name"].(string) })
-		writeJSON(w, map[string]any{"ok": true, "channels": list, "response_metadata": map[string]string{"next_cursor": ""}})
+		a.listConversations(w, params)
 	case "auth.test":
 		writeJSON(w, map[string]any{"ok": true, "url": "https://localaws.slack.com/", "team": "localaws", "user": "localaws-bot", "team_id": "T0LOCALAWS", "user_id": "U0LOCALAWS", "bot_id": "B0LOCALAWS"})
 	default:
@@ -151,16 +148,75 @@ func (a *API) resolveChannel(channel string) (Channel, string) {
 		}
 		a.channels[resolved.ID] = resolved
 	}
+	if resolved.Archived {
+		return Channel{}, "is_archived"
+	}
 	if resolved.NotMember {
 		return Channel{}, "not_in_channel"
 	}
 	return resolved, ""
 }
 
+// listConversations pages through the channels as conversations.list does:
+// 100 a page unless limit says otherwise, and exclude_archived applied after
+// the page is taken, so a page can come back short.
+func (a *API) listConversations(w http.ResponseWriter, params map[string]any) {
+	limit := 100
+	if raw := param(params, "limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			writeJSON(w, map[string]any{"ok": false, "error": "invalid_limit"})
+			return
+		}
+		limit = min(n, 1000)
+	}
+	offset := 0
+	if cursor := param(params, "cursor"); cursor != "" {
+		decoded, _ := base64.StdEncoding.DecodeString(cursor)
+		n, err := strconv.Atoi(strings.TrimPrefix(string(decoded), "offset:"))
+		if err != nil || n < 0 || !strings.HasPrefix(string(decoded), "offset:") {
+			writeJSON(w, map[string]any{"ok": false, "error": "invalid_cursor"})
+			return
+		}
+		offset = n
+	}
+	a.mu.Lock()
+	all := make([]Channel, 0, len(a.channels))
+	for _, c := range a.channels {
+		all = append(all, c)
+	}
+	a.mu.Unlock()
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+
+	end, next := min(offset+limit, len(all)), ""
+	if end < len(all) {
+		next = base64.StdEncoding.EncodeToString([]byte("offset:" + strconv.Itoa(end)))
+	}
+	excludeArchived := param(params, "exclude_archived") == "true" || param(params, "exclude_archived") == "1"
+	list := []map[string]any{}
+	for _, c := range all[min(offset, end):end] {
+		if excludeArchived && c.Archived {
+			continue
+		}
+		list = append(list, map[string]any{
+			"id": c.ID, "name": c.Name, "name_normalized": c.Name,
+			"is_channel": true, "is_group": false, "is_im": false, "is_mpim": false, "is_private": false,
+			"is_general": c.Name == "general", "is_archived": c.Archived, "is_member": !c.NotMember,
+			"is_shared": false, "is_ext_shared": false, "is_org_shared": false,
+		})
+	}
+	writeJSON(w, map[string]any{"ok": true, "channels": list, "response_metadata": map[string]string{"next_cursor": next}})
+}
+
 func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 	channel, _ := params["channel"].(string)
 	text, _ := params["text"].(string)
-	blocks := decodeJSONString(params["blocks"])
+	hasBlocks, hasAttachments := params["blocks"] != nil, params["attachments"] != nil
+	blocks, blocksOK := decodeJSONString(params["blocks"]).([]any)
+	if hasBlocks && !blocksOK {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_blocks_format"})
+		return
+	}
 	if problems := checkBlocks(blocks); len(problems) > 0 {
 		messages := make([]string, len(problems))
 		for i, p := range problems {
@@ -169,15 +225,17 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid_blocks", "errors": problems, "response_metadata": map[string]any{"messages": messages}})
 		return
 	}
-	_, hasBlocks := params["blocks"]
-	_, hasAttachments := params["attachments"]
+	if attachments, _ := decodeJSONString(params["attachments"]).([]any); len(attachments) > maxAttachments {
+		writeJSON(w, map[string]any{"ok": false, "error": "too_many_attachments"})
+		return
+	}
 	if text == "" && !hasBlocks && !hasAttachments {
 		writeJSON(w, map[string]any{"ok": false, "error": "no_text"})
 		return
 	}
-	if len([]rune(text)) > maxTextLength {
-		writeJSON(w, map[string]any{"ok": false, "error": "msg_too_long"})
-		return
+	// Slack truncates rather than refuses a long text.
+	if runes := []rune(text); len(runes) > maxTextLength {
+		text = string(runes[:maxTextLength])
 	}
 	resolved, slackErr := a.resolveChannel(channel)
 	if slackErr != "" {
@@ -187,9 +245,11 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 
 	ts := fmt.Sprintf("%d.%06d", time.Now().Unix(), a.seq.Add(1)%1000000)
 	message := map[string]any{"channel": resolved.ID, "text": text}
+	reply := map[string]any{"type": "message", "text": text, "bot_id": "B0LOCALAWS", "ts": ts}
 	for _, key := range []string{"blocks", "attachments"} {
-		if v, ok := params[key]; ok {
+		if v := params[key]; v != nil {
 			message[key] = decodeJSONString(v)
+			reply[key] = message[key]
 		}
 	}
 	for _, key := range []string{"thread_ts", "username", "icon_emoji", "icon_url", "mrkdwn", "unfurl_links"} {
@@ -211,60 +271,103 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 		Payload: payload,
 	})
 	logx.Printf("slack", "caught message to #%s: %s", resolved.Name, truncate(strings.ReplaceAll(summary, "\n", " "), 100))
-	writeJSON(w, map[string]any{
-		"ok":      true,
-		"channel": resolved.ID,
-		"ts":      ts,
-		"message": map[string]any{"type": "message", "text": text, "bot_id": "B0LOCALAWS", "ts": ts},
-	})
+	writeJSON(w, map[string]any{"ok": true, "channel": resolved.ID, "ts": ts, "message": reply})
 }
 
-// Slack's limits on what chat.postMessage accepts.
+// Slack's limits on what chat.postMessage accepts
+// (https://docs.slack.dev/reference/methods/chat.postMessage) and on Block
+// Kit blocks (https://docs.slack.dev/reference/block-kit/blocks).
 const (
-	maxTextLength        = 40000
-	maxBlocks            = 50
-	maxSectionTextLength = 3000
-	maxHeaderTextLength  = 150
+	maxTextLength       = 40000
+	maxAttachments      = 100
+	maxBlocks           = 50
+	maxBlockIDLength    = 255
+	maxTextObjectLength = 3000
+	maxHeaderTextLength = 150
+	maxSectionFields    = 10
+	maxFieldTextLength  = 2000
+	maxContextElements  = 10
 )
 
 // checkBlocks returns what Slack would reject in Block Kit blocks, in its
-// "message [json-pointer:...]" form.
-func checkBlocks(blocks any) []string {
-	list, ok := blocks.([]any)
-	if !ok {
-		return nil
-	}
+// "message [json-pointer:...]" form. Slack documents the limits but not
+// these messages.
+func checkBlocks(list []any) []string {
 	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	if len(list) > maxBlocks {
-		problems = append(problems, fmt.Sprintf("no more than %d items allowed [json-pointer:/blocks]", maxBlocks))
+		add("no more than %d items allowed [json-pointer:/blocks]", maxBlocks)
 	}
 	for i, b := range list {
 		block, _ := b.(map[string]any)
-		text, hasText := block["text"].(map[string]any)
-		value, _ := text["text"].(string)
-		pointer := fmt.Sprintf("[json-pointer:/blocks/%d/text/text]", i)
+		at := fmt.Sprintf("/blocks/%d", i)
+		if id, _ := block["block_id"].(string); utf8.RuneCountInString(id) > maxBlockIDLength {
+			add("must be less than %d characters [json-pointer:%s/block_id]", maxBlockIDLength+1, at)
+		}
 		switch block["type"] {
 		case "section":
-			_, hasFields := block["fields"]
+			text, hasText := block["text"].(map[string]any)
+			fields, hasFields := block["fields"].([]any)
 			switch {
-			case hasText && value == "" && !hasFields:
-				problems = append(problems, "must be more than 0 characters "+pointer)
-			case len([]rune(value)) > maxSectionTextLength:
-				problems = append(problems, fmt.Sprintf("must be less than %d characters %s", maxSectionTextLength+1, pointer))
+			case !hasText && !hasFields:
+				add("missing required field: text [json-pointer:%s]", at)
+			case hasText && (text["text"] != "" || !hasFields):
+				problems = append(problems, checkText(text, maxTextObjectLength, at+"/text")...)
+			}
+			if len(fields) > maxSectionFields {
+				add("no more than %d items allowed [json-pointer:%s/fields]", maxSectionFields, at)
+			}
+			for j, f := range fields {
+				field, _ := f.(map[string]any)
+				problems = append(problems, checkText(field, maxFieldTextLength, fmt.Sprintf("%s/fields/%d", at, j))...)
 			}
 		case "header":
-			if len([]rune(value)) > maxHeaderTextLength {
-				problems = append(problems, fmt.Sprintf("must be less than %d characters %s", maxHeaderTextLength+1, pointer))
+			text, ok := block["text"].(map[string]any)
+			switch {
+			case !ok:
+				add("missing required field: text [json-pointer:%s]", at)
+			case text["type"] != "plain_text":
+				add("must be a valid enum value [json-pointer:%s/text/type]", at)
+			default:
+				problems = append(problems, checkText(text, maxHeaderTextLength, at+"/text")...)
+			}
+		case "context":
+			elements, _ := block["elements"].([]any)
+			if len(elements) == 0 {
+				add("missing required field: elements [json-pointer:%s]", at)
+			}
+			if len(elements) > maxContextElements {
+				add("no more than %d items allowed [json-pointer:%s/elements]", maxContextElements, at)
+			}
+			for j, e := range elements {
+				if element, _ := e.(map[string]any); element["type"] == "plain_text" || element["type"] == "mrkdwn" {
+					problems = append(problems, checkText(element, maxTextObjectLength, fmt.Sprintf("%s/elements/%d", at, j))...)
+				}
 			}
 		}
 	}
 	return problems
 }
 
+// checkText checks a text object's length: at least one character, at most
+// max.
+func checkText(text map[string]any, max int, at string) []string {
+	value, _ := text["text"].(string)
+	switch n := utf8.RuneCountInString(value); {
+	case n == 0:
+		return []string{fmt.Sprintf("must be more than 0 characters [json-pointer:%s/text]", at)}
+	case n > max:
+		return []string{fmt.Sprintf("must be less than %d characters [json-pointer:%s/text]", max+1, at)}
+	}
+	return nil
+}
+
 // getUploadURL is step 1 of files.uploadV2: a URL for the file's bytes.
 func (a *API) getUploadURL(w http.ResponseWriter, r *http.Request, params map[string]any) {
+	// Both are required (the SDK's filesUploadV2 always sends length).
 	filename, _ := params["filename"].(string)
-	if filename == "" {
+	length, err := strconv.Atoi(param(params, "length"))
+	if filename == "" || err != nil || length < 0 {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
 		return
 	}
@@ -328,6 +431,14 @@ func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
 	if channelID == "" {
 		channelID, _ = params["channels"].(string)
 	}
+	var resolved Channel
+	if channelID != "" {
+		var slackErr string
+		if resolved, slackErr = a.resolveChannel(channelID); slackErr != "" {
+			writeJSON(w, map[string]any{"ok": false, "error": slackErr})
+			return
+		}
+	}
 	type shared struct {
 		ID       string `json:"id"`
 		Title    string `json:"title"`
@@ -338,12 +449,14 @@ func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
 	var out []shared
 	a.mu.Lock()
 	for _, f := range files {
-		up, ok := a.uploads[f.ID]
-		if !ok || !up.uploaded {
+		if up, ok := a.uploads[f.ID]; !ok || !up.uploaded {
 			a.mu.Unlock()
 			writeJSON(w, map[string]any{"ok": false, "error": "file_not_found"})
 			return
 		}
+	}
+	for _, f := range files {
+		up := a.uploads[f.ID]
 		entry := shared{ID: f.ID, Title: f.Title, Filename: up.filename, Size: len(up.data)}
 		if utf8.Valid(up.data) && len(up.data) <= 256*1024 {
 			entry.Content = string(up.data)
@@ -353,27 +466,20 @@ func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
 	}
 	a.mu.Unlock()
 	answer := make([]map[string]string, len(out))
-	for i, f := range out {
-		answer[i] = map[string]string{"id": f.ID, "title": f.Title}
-	}
 	titles := make([]string, len(out))
 	for i, f := range out {
+		answer[i] = map[string]string{"id": f.ID, "title": f.Title}
 		titles[i] = f.Title
 		if titles[i] == "" {
 			titles[i] = f.Filename
 		}
 	}
-	comment, _ := params["initial_comment"].(string)
 	if channelID == "" {
 		// Uploaded but not shared anywhere: Slack keeps it private.
 		writeJSON(w, map[string]any{"ok": true, "files": answer})
 		return
 	}
-	resolved, slackErr := a.resolveChannel(channelID)
-	if slackErr != "" {
-		writeJSON(w, map[string]any{"ok": false, "error": slackErr})
-		return
-	}
+	comment, _ := params["initial_comment"].(string)
 	payload, _ := json.Marshal(map[string]any{"channel": resolved.ID, "initial_comment": comment, "thread_ts": params["thread_ts"], "files": out})
 	a.Outbox.Add(outbox.Item{
 		Kind:    outbox.Slack,
@@ -414,6 +520,20 @@ func readParams(r *http.Request) (map[string]any, error) {
 		}
 	}
 	return params, nil
+}
+
+// param is a scalar argument as text, from either encoding.
+func param(params map[string]any, key string) string {
+	switch v := params[key].(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return fmt.Sprint(v)
+	}
 }
 
 func decodeJSONString(v any) any {

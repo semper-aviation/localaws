@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bufio"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
@@ -9,10 +10,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/sqs"
@@ -22,7 +23,8 @@ import (
 type Notifier func(event map[string]any)
 
 // API serves path-style S3 requests (http://127.0.0.1:4566/<bucket>/<key>).
-// Signatures are not checked, so presigned URLs work as-is.
+// Signatures are not checked, so presigned URLs work as-is until they
+// expire.
 type API struct {
 	Store       *Store
 	Region      string
@@ -45,6 +47,34 @@ func newErr(status int, code, message string) *s3Error {
 	return &s3Error{Code: code, Message: message, status: status}
 }
 
+// Messages from S3's error list
+// (https://docs.aws.amazon.com/AmazonS3/latest/API/API_Error.html).
+const (
+	msgNoSuchBucket = "The specified bucket does not exist"
+	msgNoSuchKey    = "The specified key does not exist."
+	msgNoSuchUpload = "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed."
+	msgMalformedXML = "The XML you provided was not well-formed or did not validate against our published schema"
+	msgPrecondition = "At least one of the preconditions you specified did not hold"
+)
+
+// Sub-resources localaws does not implement. Left unchecked, a PUT or
+// DELETE naming one would overwrite or delete the object or bucket itself.
+var (
+	objectSubresources = []string{"acl", "tagging", "retention", "legal-hold", "torrent", "restore", "attributes", "select"}
+	bucketSubresources = []string{"versioning", "versions", "acl", "cors", "policy", "lifecycle", "tagging", "uploads", "notification",
+		"encryption", "website", "logging", "replication", "ownershipControls", "publicAccessBlock", "accelerate",
+		"requestPayment", "object-lock", "intelligent-tiering", "inventory", "metrics", "analytics"}
+)
+
+func subresource(query url.Values, names []string) string {
+	for _, name := range names {
+		if _, ok := query[name]; ok {
+			return name
+		}
+	}
+	return ""
+}
+
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("x-amz-request-id", sqs.NewID())
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/")
@@ -55,6 +85,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var err *s3Error
 	switch {
+	case presignExpired(query, time.Now()):
+		// S3 checks a presigned URL's expiry when the request arrives.
+		err = newErr(http.StatusForbidden, "AccessDenied", "Request has expired")
 	case bucket == "":
 		err = a.listBuckets(w, r)
 	case !hasKey || key == "":
@@ -108,6 +141,9 @@ func (a *API) listBuckets(w http.ResponseWriter, r *http.Request) *s3Error {
 }
 
 func (a *API) bucketOp(w http.ResponseWriter, r *http.Request, bucket string, query url.Values) *s3Error {
+	if sub := subresource(query, bucketSubresources); sub != "" {
+		return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement bucket "+sub)
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if err := a.Store.CreateBucket(bucket); err != nil {
@@ -118,7 +154,7 @@ func (a *API) bucketOp(w http.ResponseWriter, r *http.Request, bucket string, qu
 		return nil
 	case http.MethodHead:
 		if !a.Store.BucketExists(bucket) {
-			return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
 		w.Header().Set("x-amz-bucket-region", a.Region)
 		w.WriteHeader(http.StatusOK)
@@ -126,7 +162,7 @@ func (a *API) bucketOp(w http.ResponseWriter, r *http.Request, bucket string, qu
 	case http.MethodDelete:
 		if err := a.Store.DeleteBucket(bucket); err != nil {
 			if errors.Is(err, errNoSuchBucket) {
-				return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+				return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 			}
 			return newErr(http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty")
 		}
@@ -138,7 +174,7 @@ func (a *API) bucketOp(w http.ResponseWriter, r *http.Request, bucket string, qu
 		}
 	case http.MethodGet:
 		if !a.Store.BucketExists(bucket) {
-			return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
 		if _, ok := query["location"]; ok {
 			var out struct {
@@ -150,14 +186,13 @@ func (a *API) bucketOp(w http.ResponseWriter, r *http.Request, bucket string, qu
 			out.Value = a.Region
 			return writeXML(w, out)
 		}
-		for _, sub := range []string{"versioning", "acl", "cors", "policy", "lifecycle", "tagging", "uploads", "notification", "encryption"} {
-			if _, ok := query[sub]; ok {
-				return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement bucket "+sub)
-			}
-		}
 		return a.listObjects(w, bucket, query)
 	}
 	return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement this bucket operation")
+}
+
+type owner struct {
+	ID string `xml:"ID"`
 }
 
 type listEntry struct {
@@ -166,6 +201,7 @@ type listEntry struct {
 	ETag         string `xml:"ETag"`
 	Size         int64  `xml:"Size"`
 	StorageClass string `xml:"StorageClass"`
+	Owner        *owner `xml:"Owner,omitempty"`
 }
 
 type commonPrefix struct {
@@ -201,6 +237,11 @@ func (a *API) listObjects(w http.ResponseWriter, bucket string, query url.Values
 	if err != nil {
 		return internal(err)
 	}
+	// ListObjects returns each object's owner; ListObjectsV2 only with fetch-owner.
+	var objectOwner *owner
+	if !v2 || query.Get("fetch-owner") == "true" {
+		objectOwner = &owner{ID: a.Account}
+	}
 	var contents []listEntry
 	var prefixes []commonPrefix
 	seenPrefix := map[string]bool{}
@@ -210,23 +251,26 @@ func (a *API) listObjects(w http.ResponseWriter, bucket string, query url.Values
 		if !strings.HasPrefix(key, prefix) || key <= after {
 			continue
 		}
-		if delimiter != "" && strings.HasSuffix(after, delimiter) && strings.HasPrefix(key, after) {
-			continue // inside a common prefix the previous page already returned
+		var p string
+		if delimiter != "" {
+			if i := strings.Index(key[len(prefix):], delimiter); i >= 0 {
+				p = key[:len(prefix)+i+len(delimiter)]
+			}
+		}
+		// S3 leaves out a common prefix that is not after the marker or
+		// start-after, which also skips one the previous page returned.
+		if p != "" && (p <= after || seenPrefix[p]) {
+			continue
 		}
 		if len(contents)+len(prefixes) >= maxKeys {
 			truncated = true
 			break
 		}
-		if delimiter != "" {
-			if i := strings.Index(key[len(prefix):], delimiter); i >= 0 {
-				p := key[:len(prefix)+i+len(delimiter)]
-				if !seenPrefix[p] {
-					seenPrefix[p] = true
-					prefixes = append(prefixes, commonPrefix{Prefix: maybeEncode(p, encode)})
-					last = p
-				}
-				continue
-			}
+		if p != "" {
+			seenPrefix[p] = true
+			prefixes = append(prefixes, commonPrefix{Prefix: maybeEncode(p, encode)})
+			last = p
+			continue
 		}
 		meta, err := a.Store.Head(bucket, key)
 		if err != nil {
@@ -238,6 +282,7 @@ func (a *API) listObjects(w http.ResponseWriter, bucket string, query url.Values
 			ETag:         meta.ETag,
 			Size:         meta.Size,
 			StorageClass: "STANDARD",
+			Owner:        objectOwner,
 		})
 		last = key
 	}
@@ -277,7 +322,7 @@ func (a *API) listObjects(w http.ResponseWriter, bucket string, query url.Values
 		count := len(contents) + len(prefixes)
 		out.KeyCount = &count
 		out.ContinuationToken = query.Get("continuation-token")
-		out.StartAfter = query.Get("start-after")
+		out.StartAfter = maybeEncode(query.Get("start-after"), encode)
 		if truncated {
 			out.NextContinuationToken = base64.StdEncoding.EncodeToString([]byte(last))
 		}
@@ -299,8 +344,10 @@ func (a *API) deleteObjects(w http.ResponseWriter, r *http.Request, bucket strin
 		} `xml:"Object"`
 	}
 	body, _ := io.ReadAll(decodedBody(r))
-	if err := xml.Unmarshal(body, &req); err != nil {
-		return newErr(http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed")
+	// A request deletes 1 to 1,000 keys
+	// (https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html).
+	if err := xml.Unmarshal(body, &req); err != nil || len(req.Objects) == 0 || len(req.Objects) > 1000 {
+		return newErr(http.StatusBadRequest, "MalformedXML", msgMalformedXML)
 	}
 	type deleted struct {
 		Key string `xml:"Key"`
@@ -314,10 +361,10 @@ func (a *API) deleteObjects(w http.ResponseWriter, r *http.Request, bucket strin
 	for _, obj := range req.Objects {
 		existed, err := a.Store.Delete(bucket, obj.Key)
 		if err != nil {
-			return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
 		if existed {
-			a.notify("Object Deleted", "DeleteObjects", bucket, Meta{Key: obj.Key})
+			a.notify("Object Deleted", "DeleteObject", bucket, Meta{Key: obj.Key})
 		}
 		if !req.Quiet {
 			out.Deleted = append(out.Deleted, deleted{Key: obj.Key})
@@ -327,36 +374,56 @@ func (a *API) deleteObjects(w http.ResponseWriter, r *http.Request, bucket strin
 }
 
 func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key string, query url.Values) *s3Error {
+	if sub := subresource(query, objectSubresources); sub != "" {
+		return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement object "+sub)
+	}
 	uploadID := query.Get("uploadId")
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if uploadID != "" {
 			return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement ListParts")
 		}
-		if _, ok := query["tagging"]; ok {
-			return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement object tagging")
-		}
 		return a.getObject(w, r, bucket, key, query)
 	case http.MethodPut:
-		a.ensureBucket(bucket)
+		wantMD5, derr := contentMD5(r.Header)
+		if derr != nil {
+			return derr
+		}
 		if uploadID != "" {
 			number, err := strconv.Atoi(query.Get("partNumber"))
 			if err != nil || number < 1 || number > 10000 {
 				return newErr(http.StatusBadRequest, "InvalidArgument", "Part number must be an integer between 1 and 10000, inclusive")
 			}
-			etag, perr := a.Store.PutPart(uploadID, number, decodedBody(r))
-			if perr != nil {
-				return newErr(http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.")
+			etag, perr := a.Store.PutPart(uploadID, number, decodedBody(r), wantMD5)
+			switch {
+			case errors.Is(perr, errBadDigest):
+				return newErr(http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
+			case perr != nil:
+				return newErr(http.StatusNotFound, "NoSuchUpload", msgNoSuchUpload)
 			}
 			w.Header().Set("ETag", etag)
 			w.WriteHeader(http.StatusOK)
 			return nil
 		}
+		if err := checkKey(key); err != nil {
+			return err
+		}
+		a.ensureBucket(bucket)
 		if source := r.Header.Get("x-amz-copy-source"); source != "" {
 			return a.copyObject(w, r, bucket, key, source)
 		}
-		meta, err := a.Store.Put(bucket, metaFromHeaders(key, r.Header), decodedBody(r))
-		if err != nil {
+		meta, merr := metaFromRequest(key, r.Header)
+		if merr != nil {
+			return merr
+		}
+		if err := a.checkNoneMatch(r, bucket, key); err != nil {
+			return err
+		}
+		meta, err := a.Store.PutMD5(bucket, meta, decodedBody(r), wantMD5)
+		switch {
+		case errors.Is(err, errBadDigest):
+			return newErr(http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
+		case err != nil:
 			return internal(err)
 		}
 		w.Header().Set("ETag", meta.ETag)
@@ -365,9 +432,16 @@ func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key strin
 		return nil
 	case http.MethodPost:
 		if _, ok := query["uploads"]; ok {
+			if err := checkKey(key); err != nil {
+				return err
+			}
+			meta, merr := metaFromRequest(key, r.Header)
+			if merr != nil {
+				return merr
+			}
 			a.ensureBucket(bucket)
 			id := strings.ReplaceAll(sqs.NewID(), "-", "")
-			if err := a.Store.CreateUpload(id, bucket, metaFromHeaders(key, r.Header)); err != nil {
+			if err := a.Store.CreateUpload(id, bucket, meta); err != nil {
 				return internal(err)
 			}
 			var out struct {
@@ -386,14 +460,14 @@ func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key strin
 	case http.MethodDelete:
 		if uploadID != "" {
 			if err := a.Store.AbortUpload(uploadID); err != nil {
-				return newErr(http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.")
+				return newErr(http.StatusNotFound, "NoSuchUpload", msgNoSuchUpload)
 			}
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
 		existed, err := a.Store.Delete(bucket, key)
 		if err != nil {
-			return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
 		if existed {
 			a.notify("Object Deleted", "DeleteObject", bucket, Meta{Key: key})
@@ -404,19 +478,50 @@ func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key strin
 	return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement this object operation")
 }
 
+// checkNoneMatch refuses a write with If-None-Match: * when the key exists.
+func (a *API) checkNoneMatch(r *http.Request, bucket, key string) *s3Error {
+	if r.Header.Get("If-None-Match") != "*" {
+		return nil
+	}
+	if _, err := a.Store.Head(bucket, key); err == nil {
+		return newErr(http.StatusPreconditionFailed, "PreconditionFailed", msgPrecondition)
+	}
+	return nil
+}
+
 func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key string, query url.Values) *s3Error {
 	meta, file, err := a.Store.Open(bucket, key)
 	if err != nil {
 		if errors.Is(err, errNoSuchBucket) {
-			return newErr(http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist")
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
-		return newErr(http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+		return newErr(http.StatusNotFound, "NoSuchKey", msgNoSuchKey)
 	}
 	defer file.Close()
 
 	h := w.Header()
 	h.Set("ETag", meta.ETag)
 	h.Set("Last-Modified", meta.LastModified.UTC().Format(http.TimeFormat))
+	switch preconditions(r.Header, meta) {
+	case http.StatusPreconditionFailed:
+		return newErr(http.StatusPreconditionFailed, "PreconditionFailed", msgPrecondition)
+	case http.StatusNotModified:
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+
+	start, end := int64(0), meta.Size-1
+	status := http.StatusOK
+	if rng := r.Header.Get("Range"); rng != "" && meta.Size > 0 {
+		s, e, ok := parseRange(rng, meta.Size)
+		if !ok {
+			h.Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
+			return newErr(http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range cannot be satisfied.")
+		}
+		start, end, status = s, e, http.StatusPartialContent
+		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
+	}
+
 	h.Set("Accept-Ranges", "bytes")
 	contentType := meta.ContentType
 	if contentType == "" {
@@ -431,7 +536,11 @@ func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key stri
 	for k, v := range meta.UserMetadata {
 		h.Set("x-amz-meta-"+k, v)
 	}
-	// Presigned GETs may override response headers.
+	if len(meta.Tags) > 0 {
+		h.Set("x-amz-tagging-count", strconv.Itoa(len(meta.Tags)))
+	}
+	// Presigned GETs may override response headers; S3 applies them only to
+	// a successful response.
 	for param, header := range map[string]string{
 		"response-content-type":        "Content-Type",
 		"response-content-disposition": "Content-Disposition",
@@ -443,25 +552,6 @@ func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key stri
 		if v := query.Get(param); v != "" {
 			h.Set(header, v)
 		}
-	}
-	if match := r.Header.Get("If-None-Match"); match != "" && match == meta.ETag {
-		w.WriteHeader(http.StatusNotModified)
-		return nil
-	}
-	if match := r.Header.Get("If-Match"); match != "" && match != meta.ETag {
-		return newErr(http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
-	}
-
-	start, end := int64(0), meta.Size-1
-	status := http.StatusOK
-	if rng := r.Header.Get("Range"); rng != "" && meta.Size > 0 {
-		s, e, ok := parseRange(rng, meta.Size)
-		if !ok {
-			h.Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
-			return newErr(http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable")
-		}
-		start, end, status = s, e, http.StatusPartialContent
-		h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
 	}
 	length := end - start + 1
 	if meta.Size == 0 {
@@ -479,6 +569,41 @@ func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key stri
 	return nil
 }
 
+// preconditions evaluates the conditional headers in RFC 7232's order,
+// which gives the precedence S3 documents: If-Match decides over
+// If-Unmodified-Since, If-None-Match over If-Modified-Since. It returns 0
+// when the request should proceed.
+func preconditions(h http.Header, meta Meta) int {
+	modified := meta.LastModified.Truncate(time.Second) // Last-Modified has second precision
+	if v := h.Get("If-Match"); v != "" {
+		if !etagMatches(v, meta.ETag) {
+			return http.StatusPreconditionFailed
+		}
+	} else if t, err := http.ParseTime(h.Get("If-Unmodified-Since")); err == nil && modified.After(t) {
+		return http.StatusPreconditionFailed
+	}
+	if v := h.Get("If-None-Match"); v != "" {
+		if etagMatches(v, meta.ETag) {
+			return http.StatusNotModified
+		}
+	} else if t, err := http.ParseTime(h.Get("If-Modified-Since")); err == nil && !modified.After(t) {
+		return http.StatusNotModified
+	}
+	return 0
+}
+
+// etagMatches reports whether a conditional header's list of entity tags
+// (or *) names etag.
+func etagMatches(header, etag string) bool {
+	for _, tag := range strings.Split(header, ",") {
+		tag = strings.TrimPrefix(strings.TrimSpace(tag), "W/")
+		if tag == "*" || strings.Trim(tag, `"`) == strings.Trim(etag, `"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *API) copyObject(w http.ResponseWriter, r *http.Request, bucket, key, source string) *s3Error {
 	source, _ = url.PathUnescape(strings.TrimPrefix(strings.SplitN(source, "?", 2)[0], "/"))
 	srcBucket, srcKey, ok := strings.Cut(source, "/")
@@ -487,14 +612,29 @@ func (a *API) copyObject(w http.ResponseWriter, r *http.Request, bucket, key, so
 	}
 	srcMeta, file, err := a.Store.Open(srcBucket, srcKey)
 	if err != nil {
-		return newErr(http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+		if errors.Is(err, errNoSuchBucket) {
+			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
+		}
+		return newErr(http.StatusNotFound, "NoSuchKey", msgNoSuchKey)
 	}
 	defer file.Close()
 	meta := srcMeta
 	meta.Key = key
 	meta.ETag = ""
 	if strings.EqualFold(r.Header.Get("x-amz-metadata-directive"), "REPLACE") {
-		meta = metaFromHeaders(key, r.Header)
+		replaced, merr := metaFromRequest(key, r.Header)
+		if merr != nil {
+			return merr
+		}
+		meta, meta.Tags = replaced, srcMeta.Tags
+	}
+	// Tags are copied unless x-amz-tagging-directive says REPLACE.
+	if strings.EqualFold(r.Header.Get("x-amz-tagging-directive"), "REPLACE") {
+		tags, terr := parseTagging(r.Header.Get("x-amz-tagging"))
+		if terr != nil {
+			return terr
+		}
+		meta.Tags = tags
 	}
 	meta, perr := a.Store.Put(bucket, meta, file)
 	if perr != nil {
@@ -514,26 +654,44 @@ func (a *API) copyObject(w http.ResponseWriter, r *http.Request, bucket, key, so
 func (a *API) completeUpload(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) *s3Error {
 	var req struct {
 		Parts []struct {
-			PartNumber int `xml:"PartNumber"`
+			PartNumber int    `xml:"PartNumber"`
+			ETag       string `xml:"ETag"`
 		} `xml:"Part"`
 	}
 	body, _ := io.ReadAll(decodedBody(r))
-	if err := xml.Unmarshal(body, &req); err != nil {
-		return newErr(http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed")
+	if err := xml.Unmarshal(body, &req); err != nil || len(req.Parts) == 0 {
+		return newErr(http.StatusBadRequest, "MalformedXML", msgMalformedXML)
 	}
-	numbers := make([]int, 0, len(req.Parts))
-	for _, p := range req.Parts {
-		numbers = append(numbers, p.PartNumber)
-	}
-	if !sort.IntsAreSorted(numbers) {
-		return newErr(http.StatusBadRequest, "InvalidPartOrder", "The list of parts was not in ascending order.")
-	}
-	meta, err := a.Store.CompleteUpload(uploadID, numbers)
-	if err != nil {
-		if err.Error() == "InvalidPart" {
-			return newErr(http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found.")
+	parts := make([]CompletedPart, 0, len(req.Parts))
+	for i, p := range req.Parts {
+		if i > 0 && p.PartNumber <= req.Parts[i-1].PartNumber {
+			return newErr(http.StatusBadRequest, "InvalidPartOrder", "The list of parts was not in ascending order. Parts list must be specified in order by part number.")
 		}
-		return newErr(http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.")
+		parts = append(parts, CompletedPart{Number: p.PartNumber, ETag: p.ETag})
+	}
+	wantSize := int64(-1)
+	if v := r.Header.Get("x-amz-mp-object-size"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return newErr(http.StatusBadRequest, "InvalidArgument", "x-amz-mp-object-size must be a non-negative integer")
+		}
+		wantSize = n
+	}
+	if err := a.checkNoneMatch(r, bucket, key); err != nil {
+		return err
+	}
+	meta, err := a.Store.CompleteUpload(uploadID, parts, wantSize)
+	switch {
+	case errors.Is(err, errInvalidPart):
+		return newErr(http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found. The part might not have been uploaded, or the specified entity tag might not have matched the part's entity tag.")
+	case errors.Is(err, errEntityTooSmall):
+		return newErr(http.StatusBadRequest, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size.")
+	case errors.Is(err, errSizeMismatch):
+		return newErr(http.StatusBadRequest, "InvalidRequest", "The object size does not match x-amz-mp-object-size")
+	case errors.Is(err, errNoSuchUpload):
+		return newErr(http.StatusNotFound, "NoSuchUpload", msgNoSuchUpload)
+	case err != nil:
+		return internal(err)
 	}
 	var out struct {
 		XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
@@ -565,9 +723,27 @@ func (a *API) notify(detailType, reason, bucket string, meta Meta) {
 		return
 	}
 	object := map[string]any{"key": eventKey(meta.Key), "sequencer": strconv.FormatInt(time.Now().UnixNano(), 16)}
-	if detailType == "Object Created" {
+	detail := map[string]any{
+		"version":           "0",
+		"event-version":     "1.2",
+		"bucket":            map[string]any{"name": bucket},
+		"object":            object,
+		"request-id":        sqs.NewID(),
+		"requester":         a.Account,
+		"source-ip-address": "127.0.0.1",
+		"reason":            reason,
+	}
+	// The fields S3 documents for each event
+	// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/ev-events.html).
+	switch detailType {
+	case "Object Created":
 		object["size"] = meta.Size
 		object["etag"] = strings.Trim(meta.ETag, `"`)
+		if reason == "CopyObject" {
+			object["has-object-annotation"] = false
+		}
+	case "Object Deleted":
+		detail["deletion-type"] = "Permanently Deleted" // buckets are unversioned
 	}
 	a.Notify(map[string]any{
 		"version":     "0",
@@ -578,15 +754,7 @@ func (a *API) notify(detailType, reason, bucket string, meta Meta) {
 		"time":        time.Now().UTC().Format(time.RFC3339),
 		"region":      a.Region,
 		"resources":   []any{"arn:aws:s3:::" + bucket},
-		"detail": map[string]any{
-			"version":           "0",
-			"bucket":            map[string]any{"name": bucket},
-			"object":            object,
-			"request-id":        sqs.NewID(),
-			"requester":         a.Account,
-			"source-ip-address": "127.0.0.1",
-			"reason":            reason,
-		},
+		"detail":      detail,
 	})
 }
 
@@ -598,6 +766,97 @@ func eventKey(key string) string {
 		segs[i] = url.QueryEscape(seg)
 	}
 	return strings.Join(segs, "/")
+}
+
+// metaFromRequest reads an upload's metadata and tags, refusing what S3
+// refuses: user metadata over 2 KB
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingMetadata.html)
+// and an invalid tag set.
+func metaFromRequest(key string, h http.Header) (Meta, *s3Error) {
+	meta := metaFromHeaders(key, h)
+	size := 0
+	for k, v := range meta.UserMetadata {
+		size += len(k) + len(v)
+	}
+	if size > 2048 {
+		return Meta{}, newErr(http.StatusBadRequest, "MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size.")
+	}
+	tags, err := parseTagging(h.Get("x-amz-tagging"))
+	if err != nil {
+		return Meta{}, err
+	}
+	meta.Tags = tags
+	return meta, nil
+}
+
+// parseTagging reads an x-amz-tagging header (URL query parameters) and
+// applies S3's tag limits: at most 10 tags with unique keys, a key of 1 to
+// 128 and a value of up to 256 UTF-16 code units
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html).
+func parseTagging(header string) (map[string]string, *s3Error) {
+	if header == "" {
+		return nil, nil
+	}
+	invalid := func(message string) *s3Error {
+		return newErr(http.StatusBadRequest, "InvalidTag", message)
+	}
+	values, err := url.ParseQuery(header)
+	if err != nil {
+		return nil, invalid("The tag set must be encoded as URL query parameters")
+	}
+	if len(values) > 10 {
+		return nil, invalid("Object tags cannot be greater than 10")
+	}
+	tags := map[string]string{}
+	for k, vs := range values {
+		if len(vs) > 1 {
+			return nil, invalid("Cannot provide multiple Tags with the same key")
+		}
+		if n := len(utf16.Encode([]rune(k))); n < 1 || n > 128 {
+			return nil, invalid("The TagKey you have provided is invalid")
+		}
+		if len(utf16.Encode([]rune(vs[0]))) > 256 {
+			return nil, invalid("The TagValue you have provided is invalid")
+		}
+		tags[k] = vs[0]
+	}
+	return tags, nil
+}
+
+// checkKey refuses a key over 1,024 bytes
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html).
+func checkKey(key string) *s3Error {
+	if len(key) > 1024 {
+		return newErr(http.StatusBadRequest, "KeyTooLongError", "Your key is too long.")
+	}
+	return nil
+}
+
+// contentMD5 decodes a Content-MD5 header; nil when there is none.
+func contentMD5(h http.Header) ([]byte, *s3Error) {
+	v := h.Get("Content-MD5")
+	if v == "" {
+		return nil, nil
+	}
+	sum, err := base64.StdEncoding.DecodeString(v)
+	if err != nil || len(sum) != md5.Size {
+		return nil, newErr(http.StatusBadRequest, "InvalidDigest", "The Content-MD5 you specified is not valid.")
+	}
+	return sum, nil
+}
+
+// presignExpired reports whether a SigV4 presigned URL is past
+// X-Amz-Date + X-Amz-Expires.
+func presignExpired(query url.Values, now time.Time) bool {
+	signed, err := time.Parse("20060102T150405Z", query.Get("X-Amz-Date"))
+	if err != nil {
+		return false
+	}
+	seconds, err := strconv.Atoi(query.Get("X-Amz-Expires"))
+	if err != nil {
+		return false
+	}
+	return now.After(signed.Add(time.Duration(seconds) * time.Second))
 }
 
 func metaFromHeaders(key string, h http.Header) Meta {

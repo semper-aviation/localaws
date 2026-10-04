@@ -48,6 +48,8 @@ type Request struct {
 	Ref      string          `json:"ref"`
 	Body     json.RawMessage `json:"body,omitempty"`
 	Function string          `json:"function"`
+	// stripe is an event the local Stripe made, sent in place of Body.
+	stripe *stripe.Event
 }
 
 // Result is the receiving function's answer.
@@ -143,7 +145,9 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		if err == nil {
 			ts := strconv.FormatInt(time.Now().Unix(), 10)
 			headers["Content-Type"] = "application/json"
-			headers["Stripe-Signature"] = "t=" + ts + ",v1=" + hmacHex(secret, ts+"."+string(body))
+			// Test-mode events also carry a v0 signature made with a fake
+			// secret (https://docs.stripe.com/webhooks#verify-manually).
+			headers["Stripe-Signature"] = "t=" + ts + ",v1=" + hmacHex(secret, ts+"."+string(body)) + ",v0=" + hmacHex("localaws_v0", ts+"."+string(body))
 		}
 	case "twilio":
 		var form url.Values
@@ -222,15 +226,28 @@ func (s *Sender) bodyOr(req Request, fallback any) []byte {
 
 // StripeEvent sends one automatic event whose data.object is the intent or
 // charge as it was when the event happened.
-func (s *Sender) StripeEvent(ctx context.Context, eventType string, object map[string]any) (Result, error) {
-	raw, _ := json.Marshal(object)
-	return s.Send(ctx, Request{Provider: "stripe", Event: eventType, Body: raw})
+func (s *Sender) StripeEvent(ctx context.Context, e stripe.Event) (Result, error) {
+	return s.Send(ctx, Request{Provider: "stripe", Event: e.Type, stripe: &e})
 }
 
 func (s *Sender) stripeEvent(req Request) ([]byte, string, error) {
 	eventType := orDefault(req.Event, "payment_intent.succeeded")
 	var object any
+	data := map[string]any{}
+	request := map[string]any{"id": nil, "idempotency_key": nil}
 	switch {
+	case req.stripe != nil:
+		object = req.stripe.Object
+		if req.stripe.PreviousAttributes != nil {
+			data["previous_attributes"] = req.stripe.PreviousAttributes
+		}
+		// The request that caused the event; null ids mean Stripe acted alone.
+		if id := req.stripe.RequestID; id != "" {
+			request["id"] = id
+		}
+		if key := req.stripe.IdempotencyKey; key != "" {
+			request["idempotency_key"] = key
+		}
 	case len(req.Body) > 0:
 		if err := json.Unmarshal(req.Body, &object); err != nil {
 			return nil, "", fmt.Errorf("body must be the event's data.object as JSON: %w", err)
@@ -248,15 +265,16 @@ func (s *Sender) stripeEvent(req Request) ([]byte, string, error) {
 		}
 		object = intent
 	}
+	data["object"] = object
 	event := map[string]any{
 		"id":               "evt_" + outbox.NewID(12),
 		"object":           "event",
 		"api_version":      "2024-06-20",
 		"created":          time.Now().Unix(),
-		"data":             map[string]any{"object": object},
+		"data":             data,
 		"livemode":         false,
 		"pending_webhooks": 1,
-		"request":          map[string]any{"id": nil, "idempotency_key": nil},
+		"request":          request,
 		"type":             eventType,
 	}
 	raw, err := json.Marshal(event)
@@ -278,13 +296,23 @@ func (s *Sender) twilioStatus(req Request) (url.Values, string, error) {
 	if svc := item.Meta["messagingServiceSid"]; svc != "" {
 		form.Set("MessagingServiceSid", svc)
 	}
-	form.Set("From", "+15005550006")
+	// A Messaging Service picks the sender; a send from a number keeps it.
+	from := "+15005550006"
+	if item.From != "" && !strings.HasPrefix(item.From, "MG") {
+		from = item.From
+	}
+	form.Set("From", from)
 	if len(item.To) > 0 {
 		form.Set("To", item.To[0])
 	}
 	form.Set("ApiVersion", "2010-04-01")
 	if status == "failed" || status == "undelivered" {
 		form.Set("ErrorCode", "30006")
+	}
+	// The carrier's delivery receipt date, YYMMDDhhmm:
+	// https://www.twilio.com/docs/messaging/guides/track-outbound-message-status
+	if status == "delivered" || status == "undelivered" {
+		form.Set("RawDlrDoneDate", time.Now().UTC().Format("0601021504"))
 	}
 	s.Outbox.Update(item.ID, map[string]string{"status": status})
 	return form, status, nil
@@ -336,15 +364,32 @@ func (s *Sender) sendgridEvents(req Request) ([]byte, string, error) {
 		e["event"] = eventType
 		e["sg_event_id"] = outbox.NewID(11)
 		e["sg_message_id"] = item.ID + ".filterdrecv-localaws-0"
-		e["smtp-id"] = "<" + item.ID + "@localaws>"
-		if eventType == "bounce" || eventType == "dropped" {
-			e["reason"] = "localaws simulated " + eventType
-			e["type"] = eventType
+		// Engagement events come from the recipient, not the mail server.
+		if eventType != "open" && eventType != "click" && eventType != "unsubscribe" {
+			e["smtp-id"] = "<" + item.ID + "@localaws>"
+		}
+		if len(mail.Categories) > 0 {
+			e["category"] = mail.Categories
+		}
+		for k, v := range sendgridEventFields[eventType] {
+			e[k] = v
 		}
 		events = append(events, e)
 	}
 	raw, err := json.Marshal(events)
 	return raw, eventType, err
+}
+
+// sendgridEventFields are the fields each event type adds, with the example
+// values from https://www.twilio.com/docs/sendgrid/for-developers/tracking-events/event.
+// A dropped event has a reason and status but, unlike a bounce, no type.
+var sendgridEventFields = map[string]map[string]any{
+	"delivered": {"response": "250 OK"},
+	"deferred":  {"response": "400 try again later", "attempt": "1"},
+	"bounce":    {"reason": "500 unknown recipient", "status": "5.0.0", "type": "bounce", "bounce_classification": "Invalid Address"},
+	"dropped":   {"reason": "Bounced Address", "status": "5.0.0"},
+	"open":      {"sg_machine_open": false, "useragent": "localaws", "ip": "127.0.0.1"},
+	"click":     {"url": "https://example.com/", "url_offset": map[string]any{"index": 0, "type": "html"}, "useragent": "localaws", "ip": "127.0.0.1"},
 }
 
 func hmacHex(secret, message string) string {

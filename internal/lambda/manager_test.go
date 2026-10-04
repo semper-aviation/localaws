@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +173,48 @@ func TestManager(t *testing.T) {
 		}
 	})
 
+	t.Run("fails an async handler whose promise can never settle with Runtime.NodejsExit, and recovers", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "stuck", Handler: "handlers.neverSettles"})
+		for i := 0; i < 2; i++ {
+			if res := invoke(t, m, "stuck", `{}`); res.ErrorType != "Runtime.NodejsExit" {
+				t.Fatalf("attempt %d: %+v", i, res)
+			}
+		}
+	})
+
+	t.Run("sets Lambda's runtime variables, with a new trace id for each invocation", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "env", Handler: "handlers.runtimeEnv"})
+		var first, second struct {
+			ExecutionEnv       string `json:"executionEnv"`
+			InitializationType string `json:"initializationType"`
+			RuntimeDir         string `json:"runtimeDir"`
+			TraceID            string `json:"traceId"`
+		}
+		_ = json.Unmarshal(invoke(t, m, "env", `{}`).Payload, &first)
+		_ = json.Unmarshal(invoke(t, m, "env", `{}`).Payload, &second)
+		if !regexp.MustCompile(`^AWS_Lambda_nodejs\d+\.x$`).MatchString(first.ExecutionEnv) {
+			t.Errorf("AWS_EXECUTION_ENV = %q", first.ExecutionEnv)
+		}
+		if first.InitializationType != "on-demand" || first.RuntimeDir != filepath.Join(m.opts.DataDir, "runtime") {
+			t.Errorf("AWS_LAMBDA_INITIALIZATION_TYPE = %q, LAMBDA_RUNTIME_DIR = %q", first.InitializationType, first.RuntimeDir)
+		}
+		if !strings.HasPrefix(first.TraceID, "Root=1-") || first.TraceID == second.TraceID {
+			t.Errorf("_X_AMZN_TRACE_ID %q then %q", first.TraceID, second.TraceID)
+		}
+	})
+
+	t.Run("gives a function that sets neither Lambda's default timeout and memory", func(t *testing.T) {
+		m, err := NewManager(Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Shutdown)
+		m.Register(Spec{Name: "bare", Handler: "handlers.echo"})
+		if spec, _ := m.Spec("bare"); spec.Timeout != 3*time.Second || spec.MemoryMB != 128 {
+			t.Fatalf("timeout %s, memory %d", spec.Timeout, spec.MemoryMB)
+		}
+	})
+
 	t.Run("reports a missing export as Runtime.HandlerNotFound", func(t *testing.T) {
 		m := newTestManager(t, Spec{Name: "missing", Handler: "handlers.nope"})
 		if res := invoke(t, m, "missing", `{}`); res.ErrorType != "Runtime.HandlerNotFound" {
@@ -214,6 +257,37 @@ func TestManager(t *testing.T) {
 	})
 }
 
+func TestInvokeAPI(t *testing.T) {
+	m := newTestManager(t, Spec{Name: "echo-sandbox", Handler: "handlers.echo"})
+	api := &API{Manager: m}
+	post := func(invocationType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/2015-03-31/functions/echo-sandbox/invocations", strings.NewReader(body))
+		req.Header.Set("X-Amz-Invocation-Type", invocationType)
+		rec := httptest.NewRecorder()
+		api.ServeInvoke(rec, req)
+		return rec
+	}
+	overOneMB := `"` + strings.Repeat("x", MaxAsyncPayloadBytes) + `"`
+
+	cases := []struct {
+		name, invocationType, body, wantType string
+		wantStatus                           int
+	}{
+		{"an Event payload over 1 MB", "Event", overOneMB, "RequestTooLargeException", http.StatusRequestEntityTooLarge},
+		{"the same payload invoked synchronously", "RequestResponse", overOneMB, "", http.StatusOK},
+		{"a synchronous payload over 6 MB", "RequestResponse", `"` + strings.Repeat("x", MaxSyncPayloadBytes) + `"`, "RequestTooLargeException", http.StatusRequestEntityTooLarge},
+		{"a payload that isn't JSON", "RequestResponse", `{"a":`, "InvalidRequestContentException", http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := post(c.invocationType, c.body)
+			if rec.Code != c.wantStatus || rec.Header().Get("x-amzn-ErrorType") != c.wantType {
+				t.Fatalf("got %d %q: %.200s", rec.Code, rec.Header().Get("x-amzn-ErrorType"), rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestFunctionURL(t *testing.T) {
 	m := newTestManager(t, Spec{Name: "hook-sandbox", Handler: "handlers.echo", FunctionURL: true}, Spec{Name: "private", Handler: "handlers.echo"})
 	api := &API{Manager: m}
@@ -233,6 +307,7 @@ func TestFunctionURL(t *testing.T) {
 				Cookies               []string          `json:"cookies"`
 				QueryStringParameters map[string]string `json:"queryStringParameters"`
 				Headers               map[string]string `json:"headers"`
+				RequestContext        map[string]any    `json:"requestContext"`
 			} `json:"event"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
@@ -244,6 +319,11 @@ func TestFunctionURL(t *testing.T) {
 		}
 		if e.QueryStringParameters["x"] != "1,2" || len(e.Cookies) != 2 || e.Headers["cookie"] != "" {
 			t.Fatalf("event %+v", e)
+		}
+		for _, key := range []string{"authentication", "authorizer"} {
+			if v, ok := e.RequestContext[key]; !ok || v != nil {
+				t.Errorf("requestContext.%s should be null for auth type NONE, got %v (present %v)", key, v, ok)
+			}
 		}
 	})
 
@@ -275,6 +355,7 @@ func TestWriteURLResponse(t *testing.T) {
 		{"base64 body", `{"statusCode":200,"body":"aGk=","isBase64Encoded":true}`, "hi", "application/json", 200},
 		{"plain object is returned as JSON", `{"ok":true}`, `{"ok":true}`, "application/json", 200},
 		{"null result", `null`, `null`, "application/json", 200},
+		{"a status code outside 100-599", `{"statusCode":700,"body":"x"}`, `{"Message":"Internal Server Error"}`, "application/json", 502},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

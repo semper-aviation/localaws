@@ -337,21 +337,14 @@ func (b *Bridge) finish(id int64, status, requestID, message string) {
 	}
 }
 
-// FunctionName extracts the function from what the trigger passed:
-// the shim's "<name>:<region>", a full ARN, or a bare name. The shim's
-// localaws.function_name must match it.
+// FunctionName extracts the function from what the shim recorded: a name or
+// a partial or full ARN, any of them with a qualifier and the shim's
+// ":<region>" after it. Function names contain no colon, so the name ends
+// at the first one. The shim's localaws.function_name must match it.
 func FunctionName(arn string) string {
-	if strings.HasPrefix(arn, "arn:") {
-		if i := strings.Index(arn, ":function:"); i >= 0 {
-			name := arn[i+len(":function:"):]
-			if j := strings.Index(name, ":"); j >= 0 {
-				name = name[:j]
-			}
-			return name
-		}
+	if _, after, ok := strings.Cut(arn, ":function:"); ok {
+		arn = after
 	}
-	if i := strings.LastIndex(arn, ":"); i >= 0 {
-		return arn[:i]
-	}
-	return arn
+	name, _, _ := strings.Cut(arn, ":")
+	return name
 }

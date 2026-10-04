@@ -2,6 +2,8 @@ package replay
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -185,6 +187,32 @@ func TestAWSServices(t *testing.T) {
 			t.Fatalf("after the failures: %d, %d calls", rec.Code, hits.Load())
 		}
 	})
+
+	// The error each status stands for in Converse's documented errors
+	// (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html).
+	for status, errorType := range map[int]string{
+		400: "ValidationException",
+		403: "AccessDeniedException",
+		404: "ResourceNotFoundException",
+		408: "ModelTimeoutException",
+		424: "ModelErrorException",
+		429: "ThrottlingException",
+		500: "InternalServerException",
+		503: "ServiceUnavailableException",
+	} {
+		t.Run(fmt.Sprintf("a scripted %d answers %s", status, errorType), func(t *testing.T) {
+			p := newProxy()
+			if err := p.Fail("BEDROCK_RUNTIME_URL", status, 1); err != nil {
+				t.Fatal(err)
+			}
+			rec := converse(p)
+			var body map[string]string
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != status || rec.Header().Get("X-Amzn-Errortype") != errorType || body["message"] == "" || rec.Header().Get("Content-Type") != "application/json" {
+				t.Fatalf("%d %v %s", rec.Code, rec.Header(), rec.Body)
+			}
+		})
+	}
 }
 
 func TestURL(t *testing.T) {

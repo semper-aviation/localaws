@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -23,11 +24,19 @@ func TestGetSecretValue(t *testing.T) {
 		return rec, out
 	}
 
+	_, current := call("secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox"}`)
+	versionID, _ := current["VersionId"].(string)
+
 	cases := []struct {
 		name, target, body, wantType, wantSecret string
 	}{
 		{"by name", "secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox"}`, "", "{}"},
-		{"by ARN", "secretsmanager.GetSecretValue", `{"SecretId":"arn:aws:secretsmanager:us-east-2:1:secret:project-lambda-sandbox"}`, "", "{}"},
+		{"by partial ARN", "secretsmanager.GetSecretValue", `{"SecretId":"arn:aws:secretsmanager:us-east-2:1:secret:project-lambda-sandbox"}`, "", "{}"},
+		{"by complete ARN", "secretsmanager.GetSecretValue", `{"SecretId":"arn:aws:secretsmanager:us-east-2:1:secret:project-lambda-sandbox-AbC1dE"}`, "", "{}"},
+		{"the AWSCURRENT stage", "secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox","VersionStage":"AWSCURRENT"}`, "", "{}"},
+		{"the current version id", "secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox","VersionId":"` + versionID + `"}`, "", "{}"},
+		{"another stage", "secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox","VersionStage":"AWSPREVIOUS"}`, "ResourceNotFoundException", ""},
+		{"another version id", "secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox","VersionId":"EXAMPLE1-90ab-cdef-fedc-ba987SECRET1"}`, "ResourceNotFoundException", ""},
 		{"unknown secret", "secretsmanager.GetSecretValue", `{"SecretId":"other"}`, "ResourceNotFoundException", ""},
 		{"other operation", "secretsmanager.ListSecrets", `{}`, "InvalidRequestException", ""},
 	}
@@ -45,4 +54,22 @@ func TestGetSecretValue(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("the response has a complete ARN and a stable version", func(t *testing.T) {
+		_, again := call("secretsmanager.GetSecretValue", `{"SecretId":"project-lambda-sandbox"}`)
+		arn, _ := current["ARN"].(string)
+		if !regexp.MustCompile(`^arn:aws:secretsmanager:us-east-2:000000000000:secret:project-lambda-sandbox-[A-Za-z0-9]{6}$`).MatchString(arn) {
+			t.Errorf("ARN %q has no six-character suffix", arn)
+		}
+		if len(versionID) < 32 || len(versionID) > 64 {
+			t.Errorf("VersionId %q is not 32 to 64 characters", versionID)
+		}
+		if again["ARN"] != arn || again["VersionId"] != versionID || again["CreatedDate"] != current["CreatedDate"] {
+			t.Errorf("a second call returned %v, the first %v", again, current)
+		}
+		_, byARN := call("secretsmanager.GetSecretValue", `{"SecretId":"`+arn+`"}`)
+		if byARN["SecretString"] != "{}" {
+			t.Errorf("looking the secret up by its own ARN returned %v", byARN)
+		}
+	})
 }

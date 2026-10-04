@@ -39,6 +39,7 @@ func TestFunctionEnv(t *testing.T) {
 		FileEnv: map[string]string{
 			"REGION": "us-east-2", "APP_ENV": "local", "IS_API": "true", "SLACK_API_KEY": "",
 			"STRIPE_API_KEY": "sk_test_real", "ENVIRONMENT": "local", "AWS_ACCESS_KEY_ID": "AKIAREAL",
+			"TZ": "America/Chicago",
 		},
 		replayServices: []replay.Service{{Var: "FLIGHTAWARE_API_URL", Upstream: "https://aeroapi.flightaware.com/aeroapi/"}},
 	}
@@ -66,7 +67,7 @@ func TestFunctionEnv(t *testing.T) {
 		{"AWS_ACCESS_KEY_ID", "localaws"}, // dummy credentials beat real ones
 		{"AWS_REGION", "us-east-2"},
 		{"REGION", "us-east-2"}, // only functionEnv nulls unset an env-file variable
-		{"TZ", ":UTC"},          // Lambda runs every function in UTC
+		{"TZ", ":UTC"},          // Lambda's default, not the env file's
 	}
 	for _, c := range cases {
 		if got := env[c.key]; got != c.want {
@@ -79,10 +80,19 @@ func TestFunctionEnv(t *testing.T) {
 		}
 	}
 
-	t.Run("a function that inherits credentials keeps the real ones, but not its own TZ", func(t *testing.T) {
+	t.Run("a function that inherits credentials keeps the real ones", func(t *testing.T) {
 		env := guard.EnvMap(s.functionEnv("bedrock-fn", nil))
-		if env["AWS_PROFILE"] != "my-sandbox" || env["AWS_ACCESS_KEY_ID"] != "AKIAREAL" || env["TZ"] != ":UTC" {
-			t.Fatalf("AWS_PROFILE=%q AWS_ACCESS_KEY_ID=%q TZ=%q", env["AWS_PROFILE"], env["AWS_ACCESS_KEY_ID"], env["TZ"])
+		if env["AWS_PROFILE"] != "my-sandbox" || env["AWS_ACCESS_KEY_ID"] != "AKIAREAL" {
+			t.Fatalf("AWS_PROFILE=%q AWS_ACCESS_KEY_ID=%q", env["AWS_PROFILE"], env["AWS_ACCESS_KEY_ID"])
+		}
+	})
+
+	t.Run("a TZ the stack or localaws.json sets replaces Lambda's UTC, since TZ isn't reserved", func(t *testing.T) {
+		if tz := guard.EnvMap(s.functionEnv("bedrock-fn", nil))["TZ"]; tz != "America/New_York" {
+			t.Errorf("functionOverrides TZ = %q", tz)
+		}
+		if tz := guard.EnvMap(s.functionEnv("twilio-fn", map[string]string{"TZ": "Europe/London"}))["TZ"]; tz != "Europe/London" {
+			t.Errorf("stack TZ = %q", tz)
 		}
 	})
 }

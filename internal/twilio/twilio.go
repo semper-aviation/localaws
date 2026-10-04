@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/outbox"
@@ -62,11 +63,11 @@ func (a *API) createMessage(w http.ResponseWriter, r *http.Request, account stri
 		service, from = from, ""
 	}
 	if to == "" {
-		twilioError(w, http.StatusBadRequest, 21604, "A 'To' phone number is required.")
+		twilioError(w, http.StatusBadRequest, 21604, "The destination 'To' phone number is required to send an SMS")
 		return
 	}
 	if from == "" && service == "" {
-		twilioError(w, http.StatusBadRequest, 21603, "A 'From' phone number is required.")
+		twilioError(w, http.StatusBadRequest, 21603, "A 'From' or 'MessagingServiceSid' parameter is required to send a message")
 		return
 	}
 	e164, invalid := normalize(to, "US")
@@ -75,8 +76,20 @@ func (a *API) createMessage(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	to = e164
+	if failure, ok := magicTo[to]; ok {
+		twilioError(w, http.StatusBadRequest, failure.code, failure.message)
+		return
+	}
 	if form.Get("Body") == "" && form.Get("ContentSid") == "" && len(form["MediaUrl"]) == 0 {
 		twilioError(w, http.StatusBadRequest, 21602, "Message body is required.")
+		return
+	}
+	if utf8.RuneCountInString(form.Get("Body")) > maxBodyLength {
+		twilioError(w, http.StatusBadRequest, 21617, "The concatenated message body exceeds the 1600 character limit.")
+		return
+	}
+	if vars := form.Get("ContentVariables"); vars != "" && !json.Valid([]byte(vars)) {
+		twilioError(w, http.StatusBadRequest, 21656, "The ContentVariables Parameter is invalid.")
 		return
 	}
 	params := map[string]any{}
@@ -103,10 +116,11 @@ func (a *API) createMessage(w http.ResponseWriter, r *http.Request, account stri
 	if sender == "" {
 		sender = service
 	}
-	// A Messaging Service send starts "accepted" (no sender chosen yet); a
-	// send from a number starts "queued".
+	// A Messaging Service send with no From starts "accepted" (no sender
+	// chosen yet); a send from a number, even through a Messaging Service,
+	// starts "queued".
 	status := "queued"
-	if service != "" {
+	if from == "" {
 		status = "accepted"
 	}
 	item := a.Outbox.Add(outbox.Item{
@@ -128,6 +142,34 @@ func (a *API) createMessage(w http.ResponseWriter, r *http.Request, account stri
 	if a.AfterSend != nil {
 		go a.AfterSend(item)
 	}
+}
+
+// DeliveryCallbacks are the statuses Twilio reports, in order, for a message
+// that is delivered. There is no callback for the initial status, so a
+// Messaging Service send that started accepted reports queued once its
+// sender is chosen:
+// https://www.twilio.com/docs/messaging/guides/outbound-message-status-in-status-callbacks
+func DeliveryCallbacks(item outbox.Item) []string {
+	if item.Meta["status"] == "accepted" {
+		return []string{"queued", "sent", "delivered"}
+	}
+	return []string{"sent", "delivered"}
+}
+
+const maxBodyLength = 1600
+
+// magicTo are the To numbers Twilio's test credentials answer with an error
+// (https://www.twilio.com/docs/iam/test-credentials), so each failure path
+// can be exercised.
+var magicTo = map[string]struct {
+	code    int
+	message string
+}{
+	"+15005550001": {21211, "Invalid 'To' Phone Number: +15005550001"},
+	"+15005550002": {21612, "Message cannot be sent with the current combination of 'To' and/or 'From' parameters"},
+	"+15005550003": {21408, "Message blocked: permissions disabled for the destination region"},
+	"+15005550004": {21610, "Attempt to send to unsubscribed recipient"},
+	"+15005550009": {21614, "'To' number is not a valid mobile number"},
 }
 
 func messageResource(item outbox.Item) map[string]any {
@@ -220,40 +262,49 @@ func normalize(raw, country string) (string, string) {
 	return "+" + digits, ""
 }
 
-// lookup answers Lookup v2's GET /PhoneNumbers/{number}.
+// lookup answers Lookup v2's GET /PhoneNumbers/{number}. Every field is
+// present; the data packages localaws does not emulate are null, and an
+// invalid number has no country or national format.
 func lookup(raw, country string) map[string]any {
 	country = strings.ToUpper(country)
 	if country == "" {
 		country = "US"
 	}
 	e164, invalid := normalize(raw, country)
-	valid := invalid == ""
-	national := raw
-	if valid && strings.HasPrefix(e164, "+1") {
-		n := e164[2:]
-		national = fmt.Sprintf("(%s) %s-%s", n[:3], n[3:6], n[6:])
-	}
-	if !valid {
-		e164 = raw
-	}
 	out := map[string]any{
-		"phone_number":           e164,
-		"country_code":           country,
-		"valid":                  valid,
-		"validation_errors":      []string{},
-		"calling_country_code":   nil,
-		"national_format":        national,
-		"caller_name":            nil,
-		"line_type_intelligence": nil,
-		"url":                    "https://lookups.twilio.com/v2/PhoneNumbers/" + url.PathEscape(e164),
+		"phone_number":               e164,
+		"country_code":               country,
+		"valid":                      invalid == "",
+		"validation_errors":          nil,
+		"calling_country_code":       nil,
+		"national_format":            e164,
+		"caller_name":                nil,
+		"sim_swap":                   nil,
+		"call_forwarding":            nil,
+		"line_status":                nil,
+		"line_type_intelligence":     nil,
+		"identity_match":             nil,
+		"reassigned_number":          nil,
+		"sms_pumping_risk":           nil,
+		"phone_number_quality_score": nil,
+		"pre_fill":                   nil,
 	}
-	if !valid {
+	switch {
+	case invalid != "":
+		e164 = raw
+		out["phone_number"] = raw
 		out["validation_errors"] = []string{invalid}
+		out["country_code"] = nil
 		out["national_format"] = nil
-	}
-	if country == "US" || country == "CA" {
+	case strings.HasPrefix(e164, "+1"):
+		n := e164[2:]
+		out["national_format"] = fmt.Sprintf("(%s) %s-%s", n[:3], n[3:6], n[6:])
 		out["calling_country_code"] = "1"
+		if country != "CA" {
+			out["country_code"] = "US"
+		}
 	}
+	out["url"] = "https://lookups.twilio.com/v2/PhoneNumbers/" + url.PathEscape(e164)
 	return out
 }
 

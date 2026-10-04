@@ -33,9 +33,13 @@ func (a *API) ServeInvoke(w http.ResponseWriter, r *http.Request) {
 		writeLambdaError(w, http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+a.Manager.ARN(name))
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes+1))
-	if err != nil || len(body) > maxPayloadBytes {
-		writeLambdaError(w, http.StatusRequestEntityTooLarge, "RequestTooLargeException", "Request must be smaller than 6291456 bytes for the InvokeFunction operation")
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxSyncPayloadBytes+1))
+	if err != nil || len(body) > MaxSyncPayloadBytes {
+		writeManagerError(w, &RequestTooLargeError{MaxSyncPayloadBytes})
+		return
+	}
+	if len(body) > 0 && !json.Valid(body) {
+		writeLambdaError(w, http.StatusBadRequest, "InvalidRequestContentException", "Could not parse request body into json: the payload is not valid JSON")
 		return
 	}
 	w.Header().Set("x-amzn-RequestId", requestID())
@@ -79,8 +83,8 @@ func (a *API) ServeFunctionURL(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"Message":"localaws: no function URL for `+rawName+`"}`, http.StatusNotFound)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes+1))
-	if err != nil || len(body) > maxPayloadBytes {
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxSyncPayloadBytes+1))
+	if err != nil || len(body) > MaxSyncPayloadBytes {
 		http.Error(w, `{"Message":"Request Entity Too Large"}`, http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -92,12 +96,16 @@ func (a *API) ServeFunctionURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Failed() {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"Message":"Internal Server Error"}`))
+		writeURLError(w)
 		return
 	}
 	writeURLResponse(w, res.Payload)
+}
+
+func writeURLError(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadGateway)
+	_, _ = w.Write([]byte(`{"Message":"Internal Server Error"}`))
 }
 
 func urlEvent(r *http.Request, rawPath string, body []byte) map[string]any {
@@ -128,10 +136,12 @@ func urlEvent(r *http.Request, rawPath string, body []byte) map[string]any {
 		"rawQueryString": r.URL.RawQuery,
 		"headers":        headers,
 		"requestContext": map[string]any{
-			"accountId":    "anonymous",
-			"apiId":        urlID,
-			"domainName":   r.Host,
-			"domainPrefix": urlID,
+			"accountId":      "anonymous",
+			"apiId":          urlID,
+			"authentication": nil,
+			"authorizer":     nil, // set only for the AWS_IAM auth type
+			"domainName":     r.Host,
+			"domainPrefix":   urlID,
 			"http": map[string]any{
 				"method":    r.Method,
 				"path":      rawPath,
@@ -202,6 +212,12 @@ func writeURLResponse(w http.ResponseWriter, payload []byte) {
 		_, _ = w.Write(payload)
 		return
 	}
+	// Function URLs accept 100 to 599; what they answer for anything else
+	// isn't documented, so it is treated as a malformed response.
+	if code := *structured.StatusCode; code < 100 || code > 599 {
+		writeURLError(w)
+		return
+	}
 	keys := make([]string, 0, len(structured.Headers))
 	for key := range structured.Headers {
 		keys = append(keys, key)
@@ -233,6 +249,11 @@ func writeURLResponse(w http.ResponseWriter, payload []byte) {
 func writeManagerError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrUnknownFunction) {
 		writeLambdaError(w, http.StatusNotFound, "ResourceNotFoundException", err.Error())
+		return
+	}
+	var tooLarge *RequestTooLargeError
+	if errors.As(err, &tooLarge) {
+		writeLambdaError(w, http.StatusRequestEntityTooLarge, "RequestTooLargeException", err.Error())
 		return
 	}
 	writeLambdaError(w, http.StatusConflict, "ResourceConflictException", err.Error())

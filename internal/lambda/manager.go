@@ -29,9 +29,13 @@ import (
 //go:embed bootstrap.cjs
 var bootstrapSource []byte
 
+// Invocation payload limits: 6 MB each way for a synchronous invocation,
+// 1 MB for an Event (raised from 256 KB in 2025).
+// https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html
 const (
-	maxPayloadBytes = 6 * 1024 * 1024
-	queueCapacity   = 10000
+	MaxSyncPayloadBytes  = 6 * 1024 * 1024
+	MaxAsyncPayloadBytes = 1024 * 1024
+	queueCapacity        = 10000
 )
 
 // Spec is one function as localaws runs it.
@@ -82,6 +86,13 @@ type Options struct {
 // ErrUnknownFunction is returned for a name no stack defines.
 var ErrUnknownFunction = errors.New("function not found")
 
+// RequestTooLargeError is a payload over its invocation type's limit.
+type RequestTooLargeError struct{ Limit int }
+
+func (e *RequestTooLargeError) Error() string {
+	return fmt.Sprintf("Request must be smaller than %d bytes for the InvokeFunction operation", e.Limit)
+}
+
 // Manager owns every function's workers and invocation queue.
 type Manager struct {
 	opts      Options
@@ -119,6 +130,13 @@ func NewManager(opts Options) (*Manager, error) {
 func (m *Manager) Register(spec Spec) {
 	if spec.Concurrency <= 0 {
 		spec.Concurrency = 1
+	}
+	// Lambda's defaults for a function that sets neither.
+	if spec.Timeout <= 0 {
+		spec.Timeout = 3 * time.Second
+	}
+	if spec.MemoryMB <= 0 {
+		spec.MemoryMB = 128
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -200,6 +218,9 @@ func (m *Manager) Invoke(ctx context.Context, name string, payload []byte, sourc
 	if err != nil {
 		return nil, err
 	}
+	if len(payload) > MaxSyncPayloadBytes {
+		return nil, &RequestTooLargeError{MaxSyncPayloadBytes}
+	}
 	return f.invoke(ctx, payload, source), nil
 }
 
@@ -209,6 +230,9 @@ func (m *Manager) InvokeAsync(name string, payload []byte, source string, onDone
 	f, err := m.lookup(name)
 	if err != nil {
 		return err
+	}
+	if len(payload) > MaxAsyncPayloadBytes {
+		return &RequestTooLargeError{MaxAsyncPayloadBytes}
 	}
 	go func() {
 		var res *Result
@@ -396,6 +420,8 @@ func (f *function) spawnLocked() error {
 		"AWS_LAMBDA_FUNCTION_NAME="+f.spec.Name,
 		"AWS_LAMBDA_FUNCTION_VERSION=$LATEST",
 		"AWS_LAMBDA_FUNCTION_MEMORY_SIZE="+strconv.Itoa(f.spec.MemoryMB),
+		"AWS_LAMBDA_INITIALIZATION_TYPE=on-demand",
+		"LAMBDA_RUNTIME_DIR="+filepath.Dir(f.m.bootstrap),
 		"AWS_LAMBDA_LOG_GROUP_NAME=/aws/lambda/"+f.spec.Name,
 		"AWS_LAMBDA_LOG_STREAM_NAME=localaws/"+strconv.Itoa(w.id),
 	)
@@ -551,12 +577,12 @@ func (w *worker) take(id string) *invocation {
 
 func (w *worker) handleResponse(rw http.ResponseWriter, r *http.Request) {
 	inv := w.take(r.PathValue("id"))
-	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes+1))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, MaxSyncPayloadBytes+1))
 	if inv == nil {
 		http.Error(rw, `{"errorMessage":"unknown request id","errorType":"InvalidRequestID"}`, http.StatusBadRequest)
 		return
 	}
-	if len(body) > maxPayloadBytes {
+	if len(body) > MaxSyncPayloadBytes {
 		inv.finish(errorResult("Function.ResponseSizeTooLarge", "Response payload size exceeded maximum allowed payload size (6291556 bytes)."))
 	} else {
 		inv.finish(&Result{Payload: body})
@@ -567,7 +593,7 @@ func (w *worker) handleResponse(rw http.ResponseWriter, r *http.Request) {
 
 func (w *worker) handleError(rw http.ResponseWriter, r *http.Request) {
 	inv := w.take(r.PathValue("id"))
-	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, MaxSyncPayloadBytes))
 	if inv == nil {
 		http.Error(rw, `{"errorMessage":"unknown request id","errorType":"InvalidRequestID"}`, http.StatusBadRequest)
 		return
@@ -578,7 +604,7 @@ func (w *worker) handleError(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *worker) handleInitError(rw http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, MaxSyncPayloadBytes))
 	w.mu.Lock()
 	w.initFailed = true
 	w.mu.Unlock()

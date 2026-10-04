@@ -3,6 +3,7 @@
 package s3
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -25,9 +26,18 @@ const (
 )
 
 var (
-	errNoSuchBucket = errors.New("NoSuchBucket")
-	errNoSuchKey    = errors.New("NoSuchKey")
+	errNoSuchBucket   = errors.New("NoSuchBucket")
+	errNoSuchKey      = errors.New("NoSuchKey")
+	errNoSuchUpload   = errors.New("NoSuchUpload")
+	errBadDigest      = errors.New("BadDigest")
+	errInvalidPart    = errors.New("InvalidPart")
+	errEntityTooSmall = errors.New("EntityTooSmall")
+	errSizeMismatch   = errors.New("object size mismatch")
 )
+
+// minPartSize is the smallest part S3 accepts, except for the last one
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html).
+const minPartSize = 5 << 20
 
 // Meta is what S3 keeps about an object besides its bytes.
 type Meta struct {
@@ -42,6 +52,7 @@ type Meta struct {
 	CacheControl       string            `json:"cacheControl,omitempty"`
 	Expires            string            `json:"expires,omitempty"`
 	UserMetadata       map[string]string `json:"userMetadata,omitempty"`
+	Tags               map[string]string `json:"tags,omitempty"`
 }
 
 // Store keeps buckets as directories under root. Each object is a readable
@@ -202,6 +213,12 @@ func (s *Store) metaPath(bucket, key string) string {
 
 // Put writes an object from r, returning its metadata.
 func (s *Store) Put(bucket string, meta Meta, r io.Reader) (Meta, error) {
+	return s.PutMD5(bucket, meta, r, nil)
+}
+
+// PutMD5 is Put that keeps nothing (errBadDigest) unless the body's MD5 is
+// wantMD5, as S3 does for a Content-MD5 header; nil checks nothing.
+func (s *Store) PutMD5(bucket string, meta Meta, r io.Reader, wantMD5 []byte) (Meta, error) {
 	if !s.BucketExists(bucket) {
 		return Meta{}, errNoSuchBucket
 	}
@@ -221,6 +238,9 @@ func (s *Store) Put(bucket string, meta Meta, r io.Reader) (Meta, error) {
 	}
 	if err != nil {
 		return Meta{}, err
+	}
+	if wantMD5 != nil && !bytes.Equal(hash.Sum(nil), wantMD5) {
+		return Meta{}, errBadDigest
 	}
 	if meta.ETag == "" {
 		meta.ETag = `"` + hex.EncodeToString(hash.Sum(nil)) + `"`
@@ -359,35 +379,56 @@ func (s *Store) CreateUpload(id, bucket string, meta Meta) error {
 func (s *Store) GetUpload(id string) (Upload, error) {
 	var up Upload
 	if strings.ContainsAny(id, `/\.`) {
-		return up, errors.New("NoSuchUpload")
+		return up, errNoSuchUpload
 	}
 	raw, err := os.ReadFile(filepath.Join(s.uploadDir(id), "upload.json"))
 	if err != nil {
-		return up, errors.New("NoSuchUpload")
+		return up, errNoSuchUpload
 	}
 	err = json.Unmarshal(raw, &up)
 	return up, err
 }
 
-// PutPart stores one part and returns its quoted ETag.
-func (s *Store) PutPart(id string, number int, r io.Reader) (string, error) {
+// PutPart stores one part and returns its quoted ETag. Like PutMD5, it keeps
+// nothing unless the part's MD5 is wantMD5 (nil checks nothing).
+func (s *Store) PutPart(id string, number int, r io.Reader, wantMD5 []byte) (string, error) {
 	if _, err := s.GetUpload(id); err != nil {
 		return "", err
 	}
-	f, err := os.Create(filepath.Join(s.uploadDir(id), fmt.Sprintf("%05d.part", number)))
+	path := filepath.Join(s.uploadDir(id), fmt.Sprintf("%05d.part", number))
+	tmp, err := os.CreateTemp(s.uploadDir(id), ".part-*")
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer os.Remove(tmp.Name())
 	hash := md5.New()
-	if _, err := io.Copy(io.MultiWriter(f, hash), r); err != nil {
+	_, err = io.Copy(io.MultiWriter(tmp, hash), r)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	if wantMD5 != nil && !bytes.Equal(hash.Sum(nil), wantMD5) {
+		return "", errBadDigest
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return "", err
 	}
 	return `"` + hex.EncodeToString(hash.Sum(nil)) + `"`, nil
 }
 
-// CompleteUpload joins the listed parts into the object.
-func (s *Store) CompleteUpload(id string, parts []int) (Meta, error) {
+// CompletedPart is a part as CompleteMultipartUpload lists it.
+type CompletedPart struct {
+	Number int
+	ETag   string
+}
+
+// CompleteUpload joins the listed parts into the object, refusing a part
+// that was not uploaded or whose ETag differs (errInvalidPart), and a part
+// other than the last under 5 MiB (errEntityTooSmall). wantSize, when not
+// negative, is the size the caller expects (errSizeMismatch otherwise).
+func (s *Store) CompleteUpload(id string, parts []CompletedPart, wantSize int64) (Meta, error) {
 	up, err := s.GetUpload(id)
 	if err != nil {
 		return Meta{}, err
@@ -400,22 +441,34 @@ func (s *Store) CompleteUpload(id string, parts []int) (Meta, error) {
 		}
 	}()
 	etags := md5.New()
-	for _, n := range parts {
-		path := filepath.Join(s.uploadDir(id), fmt.Sprintf("%05d.part", n))
+	var total int64
+	for i, p := range parts {
+		path := filepath.Join(s.uploadDir(id), fmt.Sprintf("%05d.part", p.Number))
 		f, err := os.Open(path)
 		if err != nil {
-			return Meta{}, errors.New("InvalidPart")
+			return Meta{}, errInvalidPart
 		}
 		files = append(files, f)
 		part := md5.New()
-		if _, err := io.Copy(part, f); err != nil {
+		size, err := io.Copy(part, f)
+		if err != nil {
 			return Meta{}, err
 		}
+		if strings.Trim(p.ETag, `"`) != hex.EncodeToString(part.Sum(nil)) {
+			return Meta{}, errInvalidPart
+		}
+		if size < minPartSize && i < len(parts)-1 {
+			return Meta{}, errEntityTooSmall
+		}
+		total += size
 		etags.Write(part.Sum(nil))
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			return Meta{}, err
 		}
 		readers = append(readers, f)
+	}
+	if wantSize >= 0 && wantSize != total {
+		return Meta{}, errSizeMismatch
 	}
 	meta := up.Meta
 	meta.ETag = fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(etags.Sum(nil)), len(parts))

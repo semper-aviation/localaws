@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +22,13 @@ import (
 )
 
 const (
-	maxMessageBytes = 1024 * 1024
-	dedupWindow     = 5 * time.Minute
-	maxWait         = 20 * time.Second
+	maxMessageBytes  = 1024 * 1024 // raised from 256 KiB in August 2025
+	dedupWindow      = 5 * time.Minute
+	maxWait          = 20 * time.Second
+	maxVisibility    = 12 * time.Hour
+	maxDelay         = 15 * time.Minute
+	purgeWindow      = 60 * time.Second
+	defaultRetention = 4 * 24 * time.Hour
 )
 
 // Error is an SQS API error; Code is the JSON-protocol shape name.
@@ -63,6 +68,19 @@ type QueueConfig struct {
 	ContentBasedDeduplication bool
 	DeadLetterQueue           string
 	MaxReceiveCount           int
+	// ReceiveMessageWait applies to a ReceiveMessage without WaitTimeSeconds.
+	ReceiveMessageWait time.Duration
+	// MaximumMessageSize in bytes; 0 is SQS's default, 1 MiB.
+	MaximumMessageSize int
+	// MessageRetention is reported, not enforced: messages never expire here.
+	MessageRetention time.Duration
+}
+
+func (c QueueConfig) maxMessageSize() int {
+	if c.MaximumMessageSize > 0 {
+		return c.MaximumMessageSize
+	}
+	return maxMessageBytes
 }
 
 // Message is one stored message.
@@ -77,6 +95,7 @@ type Message struct {
 	VisibleAt        time.Time
 	ReceiveCount     int
 	FirstReceivedAt  time.Time
+	ReceivedAt       time.Time // the receive that issued the current receipt handle
 	GroupID          string
 	DeduplicationID  string
 	SequenceNumber   string
@@ -99,6 +118,8 @@ type dedupEntry struct {
 
 type queue struct {
 	cfg      QueueConfig
+	created  time.Time
+	purgedAt time.Time
 	messages []*Message
 	receipts map[string]*Message
 	dedup    map[string]dedupEntry
@@ -181,6 +202,7 @@ func (e *Engine) createLocked(cfg QueueConfig) *queue {
 	}
 	q := &queue{
 		cfg:      cfg,
+		created:  time.Now(),
 		receipts: map[string]*Message{},
 		dedup:    map[string]dedupEntry{},
 		wake:     make(chan struct{}),
@@ -239,8 +261,8 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 	if in.Body == "" {
 		return SendOutput{}, errMissing("The request must contain the parameter MessageBody.")
 	}
-	if len(in.Body) > maxMessageBytes {
-		return SendOutput{}, errInvalid(fmt.Sprintf("One or more parameters are invalid. Reason: Message must be shorter than %d bytes.", maxMessageBytes))
+	if err := validateSend(in); err != nil {
+		return SendOutput{}, err
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -248,6 +270,10 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 	if !ok {
 		logx.Warnf("sqs", "send to unknown queue %s (declare queues the stacks don't create in localaws.json extraQueues)", name)
 		return SendOutput{}, errQueueMissing(name)
+	}
+	// Message attributes count toward the limit as well as the body.
+	if limit := q.cfg.maxMessageSize(); messageSize(in.Body, in.Attributes) > limit {
+		return SendOutput{}, errInvalid(fmt.Sprintf("One or more parameters are invalid. Reason: Message must be shorter than %d bytes.", limit))
 	}
 	now := time.Now()
 	msg := &Message{
@@ -263,6 +289,10 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 	if q.cfg.Fifo {
 		if in.GroupID == "" {
 			return SendOutput{}, errMissing("The request must contain the parameter MessageGroupId.")
+		}
+		// Checked before deduplication so a refused send doesn't claim its id.
+		if in.Delay != nil && *in.Delay > 0 {
+			return SendOutput{}, errInvalid("Value for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type.")
 		}
 		dedupID := in.DeduplicationID
 		if dedupID == "" {
@@ -284,9 +314,6 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 		msg.DeduplicationID = dedupID
 		msg.SequenceNumber = fmt.Sprintf("%020d", e.sequence)
 		q.dedup[dedupID] = dedupEntry{messageID: msg.ID, sequence: msg.SequenceNumber, at: now}
-		if in.Delay != nil && *in.Delay > 0 {
-			return SendOutput{}, errInvalid("Value for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type.")
-		}
 	} else if in.DeduplicationID != "" {
 		return SendOutput{}, errInvalid("Value " + in.DeduplicationID + " for parameter MessageDeduplicationId is invalid. Reason: The request includes a parameter that is not valid for this queue type.")
 	}
@@ -390,6 +417,7 @@ func (e *Engine) collectLocked(q *queue, max int, visibility *time.Duration) []D
 			m.FirstReceivedAt = now
 		}
 		m.VisibleAt = now.Add(vt)
+		m.ReceivedAt = now
 		m.receipt = newReceipt()
 		q.receipts[m.receipt] = m
 		out = append(out, Delivery{Message: *m, ReceiptHandle: m.receipt})
@@ -454,10 +482,16 @@ func (e *Engine) ChangeVisibility(name, receipt string, timeout time.Duration) e
 	if !ok {
 		return &Error{"ReceiptHandleIsInvalid", "ReceiptHandleIsInvalid", "The input receipt handle is invalid."}
 	}
-	if m.deleted || m.receipt != receipt || !time.Now().Before(m.VisibleAt) {
+	now := time.Now()
+	if m.deleted || m.receipt != receipt || !now.Before(m.VisibleAt) {
 		return &Error{"MessageNotInflight", "AWS.SimpleQueueService.MessageNotInflight", "The message referred to isn't in flight."}
 	}
-	m.VisibleAt = time.Now().Add(timeout)
+	// The 12 hours run from the receive; extending doesn't restart them.
+	// https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html
+	if elapsed := now.Sub(m.ReceivedAt).Truncate(time.Second); elapsed+timeout > maxVisibility {
+		return errRange("VisibilityTimeout", int(timeout/time.Second), "Total VisibilityTimeout for the message is beyond the limit [43200 seconds]")
+	}
+	m.VisibleAt = now.Add(timeout)
 	q.broadcast()
 	return nil
 }
@@ -470,13 +504,34 @@ func (e *Engine) Purge(name string) error {
 	if !ok {
 		return errQueueMissing(name)
 	}
+	e.purgeLocked(q)
+	return nil
+}
+
+// PurgeQueue is the API's purge, which SQS refuses within 60 seconds of the
+// last one. (localaws's own `sqs purge` doesn't wait.)
+func (e *Engine) PurgeQueue(name string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	q, ok := e.queues[name]
+	if !ok {
+		return errQueueMissing(name)
+	}
+	if time.Since(q.purgedAt) < purgeWindow {
+		return &Error{"PurgeQueueInProgress", "AWS.SimpleQueueService.PurgeQueueInProgress", "Only one PurgeQueue operation on " + name + " is allowed every 60 seconds."}
+	}
+	q.purgedAt = time.Now()
+	e.purgeLocked(q)
+	return nil
+}
+
+func (e *Engine) purgeLocked(q *queue) {
 	for _, m := range q.messages {
 		m.deleted = true
 	}
 	q.messages = nil
 	q.receipts = map[string]*Message{}
 	e.changed()
-	return nil
 }
 
 // Redrive moves every message in a dead-letter queue back to target.
@@ -520,24 +575,66 @@ func (e *Engine) Redrive(dlqName, target string) (int, error) {
 func (e *Engine) Stats() []Stats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now := time.Now()
 	out := make([]Stats, 0, len(e.queues))
 	for name, q := range e.queues {
-		s := Stats{Name: name, URL: e.urlFor(name), Fifo: q.cfg.Fifo, DLQ: q.cfg.DeadLetterQueue, MaxReceiveCount: q.cfg.MaxReceiveCount, VisibilityTimeoutSeconds: int(q.cfg.VisibilityTimeout / time.Second)}
-		for _, m := range q.messages {
-			switch {
-			case !now.Before(m.VisibleAt):
-				s.Visible++
-			case m.ReceiveCount > 0:
-				s.InFlight++
-			default:
-				s.Delayed++
-			}
-		}
-		out = append(out, s)
+		out = append(out, e.statsLocked(name, q))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func (e *Engine) statsLocked(name string, q *queue) Stats {
+	now := time.Now()
+	s := Stats{Name: name, URL: e.urlFor(name), Fifo: q.cfg.Fifo, DLQ: q.cfg.DeadLetterQueue, MaxReceiveCount: q.cfg.MaxReceiveCount, VisibilityTimeoutSeconds: int(q.cfg.VisibilityTimeout / time.Second)}
+	for _, m := range q.messages {
+		switch {
+		case !now.Before(m.VisibleAt):
+			s.Visible++
+		case m.ReceiveCount > 0:
+			s.InFlight++
+		default:
+			s.Delayed++
+		}
+	}
+	return s
+}
+
+// Attributes returns every attribute GetQueueAttributes can report for a
+// queue. FifoQueue and ContentBasedDeduplication exist only on FIFO queues.
+func (e *Engine) Attributes(name string) (map[string]string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	q, ok := e.queues[name]
+	if !ok {
+		return nil, errQueueMissing(name)
+	}
+	s := e.statsLocked(name, q)
+	seconds := func(d time.Duration) string { return strconv.Itoa(int(d / time.Second)) }
+	retention := q.cfg.MessageRetention
+	if retention == 0 {
+		retention = defaultRetention
+	}
+	attrs := map[string]string{
+		"QueueArn":                              e.ARN(name),
+		"ApproximateNumberOfMessages":           strconv.Itoa(s.Visible),
+		"ApproximateNumberOfMessagesNotVisible": strconv.Itoa(s.InFlight),
+		"ApproximateNumberOfMessagesDelayed":    strconv.Itoa(s.Delayed),
+		"CreatedTimestamp":                      strconv.FormatInt(q.created.Unix(), 10),
+		"LastModifiedTimestamp":                 strconv.FormatInt(q.created.Unix(), 10),
+		"VisibilityTimeout":                     seconds(q.cfg.VisibilityTimeout),
+		"DelaySeconds":                          seconds(q.cfg.Delay),
+		"ReceiveMessageWaitTimeSeconds":         seconds(q.cfg.ReceiveMessageWait),
+		"MaximumMessageSize":                    strconv.Itoa(q.cfg.maxMessageSize()),
+		"MessageRetentionPeriod":                seconds(retention),
+	}
+	if q.cfg.Fifo {
+		attrs["FifoQueue"] = "true"
+		attrs["ContentBasedDeduplication"] = strconv.FormatBool(q.cfg.ContentBasedDeduplication)
+	}
+	if q.cfg.DeadLetterQueue != "" {
+		attrs["RedrivePolicy"] = fmt.Sprintf(`{"deadLetterTargetArn":"%s","maxReceiveCount":%d}`, e.ARN(q.cfg.DeadLetterQueue), q.cfg.MaxReceiveCount)
+	}
+	return attrs, nil
 }
 
 // Peek returns copies of a queue's messages without receiving them.

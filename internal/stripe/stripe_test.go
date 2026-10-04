@@ -47,25 +47,25 @@ func at(v any, keys ...string) any {
 // recorder keeps events as the webhook function would read them (JSON).
 type recorder struct {
 	mu     sync.Mutex
-	events []event
+	events []Event
 }
 
-func (r *recorder) add(kind string, object map[string]any) {
-	raw, _ := json.Marshal(object)
-	var decoded map[string]any
-	_ = json.Unmarshal(raw, &decoded)
+func (r *recorder) add(e Event) {
+	raw, _ := json.Marshal(e.Object)
+	e.Object = nil
+	_ = json.Unmarshal(raw, &e.Object)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.events = append(r.events, event{kind, decoded})
+	r.events = append(r.events, e)
 }
 
 // wait returns the first n events once they have arrived.
-func (r *recorder) wait(t *testing.T, n int) []event {
+func (r *recorder) wait(t *testing.T, n int) []Event {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		r.mu.Lock()
-		got := append([]event(nil), r.events...)
+		got := append([]Event(nil), r.events...)
 		r.mu.Unlock()
 		if len(got) >= n {
 			return got[:n]
@@ -76,10 +76,10 @@ func (r *recorder) wait(t *testing.T, n int) []event {
 	return nil
 }
 
-func kinds(events []event) []string {
+func kinds(events []Event) []string {
 	out := make([]string, len(events))
 	for i, e := range events {
-		out[i] = e.kind
+		out[i] = e.Type
 	}
 	return out
 }
@@ -135,6 +135,82 @@ func TestPaymentIntents(t *testing.T) {
 		_, out := post(t, New(), "/v1/payment_intents", form)
 		if out["status"] != "succeeded" || out["amount_received"] != float64(12345) {
 			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("an intent with no capture_method captures asynchronously, Stripe's default", func(t *testing.T) {
+		form := hold("ctoken_ok")
+		form.Del("capture_method")
+		_, out := post(t, New(), "/v1/payment_intents", form)
+		if out["capture_method"] != "automatic_async" || out["status"] != "succeeded" || out["amount_received"] != float64(12345) {
+			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("a new intent has Stripe's null fields", func(t *testing.T) {
+		_, out := post(t, New(), "/v1/payment_intents", unconfirmed())
+		for _, key := range []string{"canceled_at", "cancellation_reason", "processing", "statement_descriptor", "transfer_group"} {
+			if v, has := out[key]; !has || v != nil {
+				t.Fatalf("%s = %v (present: %v)", key, v, has)
+			}
+		}
+	})
+
+	t.Run("a partial capture receives only what it captures", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
+		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/capture", url.Values{"amount_to_capture": {"10000"}})
+		if code != 200 || out["status"] != "succeeded" || out["amount_received"] != float64(10000) || out["amount_capturable"] != float64(0) {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("capturing more than is held is refused and keeps the hold", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
+		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/capture", url.Values{"amount_to_capture": {"12346"}})
+		if code != 400 || at(out, "error", "param") != "amount_to_capture" || at(out, "error", "payment_intent", "amount_capturable") != float64(12345) {
+			t.Fatalf("%d %v", code, out)
+		}
+		if got, _ := api.Get(intent["id"].(string)); got["status"] != "requires_capture" {
+			t.Fatalf("the intent changed: %v", got)
+		}
+	})
+
+	t.Run("a cancel records its reason and time", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", unconfirmed())
+		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/cancel", url.Values{"cancellation_reason": {"requested_by_customer"}})
+		if code != 200 || out["status"] != "canceled" || out["cancellation_reason"] != "requested_by_customer" || out["canceled_at"] == nil {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("a payment_method in the request is used over the confirmation token", func(t *testing.T) {
+		form := hold("ctoken_decline")
+		form.Set("payment_method", "pm_card_visa")
+		code, out := post(t, New(), "/v1/payment_intents", form)
+		if code != 200 || out["status"] != "requires_capture" || out["payment_method"] != "pm_card_visa" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("a confirm can change the capture method", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", unconfirmed())
+		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/confirm", url.Values{"confirmation_token": {"ctoken_ok"}, "capture_method": {"automatic"}})
+		if code != 200 || out["capture_method"] != "automatic" || out["status"] != "succeeded" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("an update clears the last payment error", func(t *testing.T) {
+		api := New()
+		_, declined := post(t, api, "/v1/payment_intents", hold("ctoken_decline"))
+		id := at(declined, "error", "payment_intent", "id").(string)
+		_, updated := post(t, api, "/v1/payment_intents/"+id, url.Values{"metadata[note]": {"retry"}})
+		if updated["last_payment_error"] != nil {
+			t.Fatalf("last_payment_error %v", updated["last_payment_error"])
 		}
 	})
 
@@ -199,8 +275,8 @@ func TestPaymentIntents(t *testing.T) {
 		}
 		post(t, restored, "/v1/payment_intents/"+intent["id"].(string)+"/capture", url.Values{})
 		captured := events.wait(t, 1)[0]
-		if captured.kind != "charge.captured" || captured.object["id"] != intent["latest_charge"] || at(captured.object, "metadata", "proposalId") != "prop_1" {
-			t.Fatalf("%s %v", captured.kind, captured.object)
+		if captured.Type != "charge.captured" || captured.Object["id"] != intent["latest_charge"] || at(captured.Object, "metadata", "proposalId") != "prop_1" {
+			t.Fatalf("%s %v", captured.Type, captured.Object)
 		}
 	})
 }
@@ -212,17 +288,29 @@ func TestValidation(t *testing.T) {
 		name    string
 		confirm bool // sent to /confirm on an unconfirmed intent rather than to create
 		edit    func(url.Values)
-		code    string
+		code    any
 		param   any
 	}{
 		{"an empty confirmation_token", false, func(f url.Values) { f.Set("confirmation_token", "") }, "parameter_invalid_empty", "confirmation_token"},
 		{"an empty statement_descriptor_suffix", false, func(f url.Values) { f.Set("statement_descriptor_suffix", "") }, "parameter_invalid_empty", "statement_descriptor_suffix"},
 		{"an empty currency", false, func(f url.Values) { f.Set("currency", "") }, "parameter_invalid_empty", "currency"},
 		{"a missing amount", false, func(f url.Values) { f.Del("amount") }, "parameter_missing", "amount"},
+		{"an amount in fractions of a cent", false, func(f url.Values) { f.Set("amount", "12345.5") }, "parameter_invalid_integer", "amount"},
+		{"an amount under $0.50", false, func(f url.Values) { f.Set("amount", "49") }, "amount_too_small", "amount"},
+		{"an amount of more than eight digits", false, func(f url.Values) { f.Set("amount", "100000000") }, "amount_too_large", "amount"},
+		{"a capture_method Stripe does not have", false, func(f url.Values) { f.Set("capture_method", "later") }, nil, "capture_method"},
+		{"a return_url without confirm=true", false, func(f url.Values) {
+			f.Del("confirm")
+			f.Set("return_url", "https://example.test/checkout")
+		}, nil, "return_url"},
 		{"a return_url with no scheme", false, func(f url.Values) { f.Set("return_url", "undefined/proposal/p1/checkout") }, "url_invalid", "return_url"},
 		{"a return_url that is not http", false, func(f url.Values) { f.Set("return_url", "ftp://example.test/checkout") }, "url_invalid", "return_url"},
 		{"confirming with nothing to pay with", false, func(f url.Values) { f.Del("confirmation_token") }, "payment_intent_unexpected_state", nil},
 		{"an empty payment_method on confirm", true, func(f url.Values) { f.Set("payment_method", "") }, "parameter_invalid_empty", "payment_method"},
+		{"a capture_method Stripe does not have on confirm", true, func(f url.Values) {
+			f.Set("confirmation_token", "ctoken_ok")
+			f.Set("capture_method", "later")
+		}, nil, "capture_method"},
 		{"a return_url with no scheme on confirm", true, func(f url.Values) {
 			f.Set("confirmation_token", "ctoken_ok")
 			f.Set("return_url", "/proposal/p1/checkout")
@@ -247,6 +335,37 @@ func TestValidation(t *testing.T) {
 			}
 			if !tc.confirm && len(intents) != 0 {
 				t.Fatalf("created %v", intents)
+			}
+		})
+	}
+
+	t.Run("accepts the smallest and largest amounts Stripe allows", func(t *testing.T) {
+		for _, amount := range []string{"50", "99999999"} {
+			form := hold("ctoken_ok")
+			form.Set("amount", amount)
+			if code, out := post(t, New(), "/v1/payment_intents", form); code != 200 {
+				t.Fatalf("amount %s: %d %v", amount, code, out)
+			}
+		}
+	})
+
+	actions := []struct {
+		name, action, param, value string
+		code                       any
+	}{
+		{"a cancellation_reason Stripe does not have", "cancel", "cancellation_reason", "changed_mind", nil},
+		{"an amount_to_capture in fractions of a cent", "capture", "amount_to_capture", "100.5", "parameter_invalid_integer"},
+	}
+	for _, tc := range actions {
+		t.Run("refuses "+tc.name+" and leaves the intent", func(t *testing.T) {
+			api := New()
+			_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
+			code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/"+tc.action, url.Values{tc.param: {tc.value}})
+			if code != 400 || at(out, "error", "type") != "invalid_request_error" || at(out, "error", "code") != tc.code || at(out, "error", "param") != tc.param {
+				t.Fatalf("%d %v", code, out)
+			}
+			if got, _ := api.Get(intent["id"].(string)); got["status"] != "requires_capture" {
+				t.Fatalf("the intent changed: %v", got)
 			}
 		})
 	}
@@ -325,6 +444,39 @@ func TestCardErrors(t *testing.T) {
 		})
 	}
 
+	testMethods := []struct {
+		pm, code    string
+		declineCode any
+	}{
+		{"pm_card_visa_chargeDeclined", "card_declined", "generic_decline"},
+		{"pm_card_visa_chargeDeclinedInsufficientFunds", "card_declined", "insufficient_funds"},
+		{"pm_card_visa_chargeDeclinedLostCard", "card_declined", "lost_card"},
+		{"pm_card_visa_chargeDeclinedStolenCard", "card_declined", "stolen_card"},
+		{"pm_card_chargeDeclinedExpiredCard", "expired_card", nil},
+		{"pm_card_chargeDeclinedIncorrectCvc", "incorrect_cvc", nil},
+		{"pm_card_chargeDeclinedProcessingError", "processing_error", nil},
+	}
+	for _, tc := range testMethods {
+		t.Run("Stripe's test payment method "+tc.pm+" fails as documented", func(t *testing.T) {
+			form := hold("")
+			form.Del("confirmation_token")
+			form.Set("payment_method", tc.pm)
+			code, out := post(t, New(), "/v1/payment_intents", form)
+			if code != 402 || at(out, "error", "code") != tc.code || at(out, "error", "decline_code") != tc.declineCode {
+				t.Fatalf("%d %v", code, out)
+			}
+		})
+	}
+
+	t.Run("Stripe's 3-D Secure test payment method needs action", func(t *testing.T) {
+		form := hold("")
+		form.Del("confirmation_token")
+		form.Set("payment_method", "pm_card_threeDSecure2Required")
+		if code, out := post(t, New(), "/v1/payment_intents", form); code != 200 || out["status"] != "requires_action" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
 	t.Run("a declined confirm answers 402 too", func(t *testing.T) {
 		api := New()
 		_, intent := post(t, api, "/v1/payment_intents", unconfirmed())
@@ -347,15 +499,15 @@ func TestEvents(t *testing.T) {
 		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "charge.succeeded", "payment_intent.amount_capturable_updated"}) {
 			t.Fatalf("events %v", kinds(got))
 		}
-		if got[0].object["status"] != "requires_payment_method" {
-			t.Fatalf("payment_intent.created shows status %v, not the status at creation", got[0].object["status"])
+		if got[0].Object["status"] != "requires_payment_method" {
+			t.Fatalf("payment_intent.created shows status %v, not the status at creation", got[0].Object["status"])
 		}
-		charge := got[1].object
+		charge := got[1].Object
 		want := map[string]any{
 			"id": intent["latest_charge"], "object": "charge", "amount": float64(12345), "amount_captured": float64(0),
 			"amount_refunded": float64(0), "captured": false, "currency": "usd", "status": "succeeded", "paid": true,
 			"livemode": false, "payment_intent": intent["id"], "payment_method": intent["payment_method"],
-			"failure_code": nil, "failure_message": nil,
+			"failure_code": nil, "failure_message": nil, "balance_transaction": nil, "refunded": false, "disputed": false,
 		}
 		for k, v := range want {
 			if charge[k] != v {
@@ -365,8 +517,11 @@ func TestEvents(t *testing.T) {
 		if at(charge, "metadata", "proposalId") != "prop_1" || at(charge, "outcome", "type") != "authorized" || at(charge, "outcome", "network_status") != "approved_by_network" {
 			t.Fatalf("charge %v", charge)
 		}
-		if got[2].object["status"] != "requires_capture" {
-			t.Fatalf("amount_capturable_updated %v", got[2].object)
+		if at(charge, "payment_method_details", "type") != "card" || at(charge, "payment_method_details", "card", "brand") != "visa" {
+			t.Fatalf("payment_method_details %v", charge["payment_method_details"])
+		}
+		if got[2].Object["status"] != "requires_capture" {
+			t.Fatalf("amount_capturable_updated %v", got[2].Object)
 		}
 
 		post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/capture", url.Values{})
@@ -374,11 +529,14 @@ func TestEvents(t *testing.T) {
 		if !reflect.DeepEqual(kinds(got), []string{"charge.captured", "payment_intent.succeeded"}) {
 			t.Fatalf("events %v", kinds(got))
 		}
-		if c := got[0].object; c["id"] != intent["latest_charge"] || c["captured"] != true || c["amount_captured"] != float64(12345) {
+		if c := got[0].Object; c["id"] != intent["latest_charge"] || c["captured"] != true || c["amount_captured"] != float64(12345) {
 			t.Fatalf("charge.captured %v", c)
 		}
-		if got[1].object["status"] != "succeeded" || got[1].object["amount_received"] != float64(12345) {
-			t.Fatalf("payment_intent.succeeded %v", got[1].object)
+		if txn, _ := got[0].Object["balance_transaction"].(string); !strings.HasPrefix(txn, "txn_") {
+			t.Fatalf("captured charge's balance_transaction %v", got[0].Object["balance_transaction"])
+		}
+		if got[1].Object["status"] != "succeeded" || got[1].Object["amount_received"] != float64(12345) {
+			t.Fatalf("payment_intent.succeeded %v", got[1].Object)
 		}
 	})
 
@@ -393,11 +551,71 @@ func TestEvents(t *testing.T) {
 		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "charge.succeeded", "payment_intent.succeeded"}) {
 			t.Fatalf("events %v", kinds(got))
 		}
-		if c := got[1].object; c["captured"] != true || c["amount_captured"] != float64(12345) {
+		if c := got[1].Object; c["captured"] != true || c["amount_captured"] != float64(12345) {
 			t.Fatalf("charge %v", c)
 		}
-		if got[2].object["status"] != "succeeded" {
-			t.Fatalf("payment_intent.succeeded %v", got[2].object)
+		if txn, _ := got[1].Object["balance_transaction"].(string); !strings.HasPrefix(txn, "txn_") {
+			t.Fatalf("balance_transaction %v", got[1].Object["balance_transaction"])
+		}
+		if got[2].Object["status"] != "succeeded" {
+			t.Fatalf("payment_intent.succeeded %v", got[2].Object)
+		}
+	})
+
+	t.Run("an asynchronous capture reports its balance transaction in a later charge.updated", func(t *testing.T) {
+		api, events := New(), &recorder{}
+		api.OnEvent = events.add
+		form := hold("ctoken_ok")
+		form.Set("capture_method", "automatic_async")
+		post(t, api, "/v1/payment_intents", form)
+
+		got := events.wait(t, 4)
+		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "charge.succeeded", "payment_intent.succeeded", "charge.updated"}) {
+			t.Fatalf("events %v", kinds(got))
+		}
+		if c := got[1].Object; c["captured"] != true || c["amount_captured"] != float64(12345) || c["balance_transaction"] != nil {
+			t.Fatalf("charge.succeeded %v", c)
+		}
+		updated := got[3]
+		if txn, _ := updated.Object["balance_transaction"].(string); !strings.HasPrefix(txn, "txn_") || updated.Object["id"] != got[1].Object["id"] {
+			t.Fatalf("charge.updated %v", updated.Object)
+		}
+		if v, has := updated.PreviousAttributes["balance_transaction"]; !has || v != nil || len(updated.PreviousAttributes) != 1 {
+			t.Fatalf("previous_attributes %v", updated.PreviousAttributes)
+		}
+	})
+
+	t.Run("canceling a hold refunds its charge", func(t *testing.T) {
+		api, events := New(), &recorder{}
+		api.OnEvent = events.add
+		_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
+		post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/cancel", url.Values{})
+
+		got := events.wait(t, 5)[3:]
+		if !reflect.DeepEqual(kinds(got), []string{"charge.refunded", "payment_intent.canceled"}) {
+			t.Fatalf("events %v", kinds(got))
+		}
+		if c := got[0].Object; c["id"] != intent["latest_charge"] || c["refunded"] != true || c["amount_refunded"] != float64(12345) || c["captured"] != false {
+			t.Fatalf("charge.refunded %v", c)
+		}
+		if pi := got[1].Object; pi["status"] != "canceled" || pi["amount_capturable"] != float64(0) {
+			t.Fatalf("payment_intent.canceled %v", pi)
+		}
+	})
+
+	t.Run("events name the request and idempotency key that caused them", func(t *testing.T) {
+		api, events := New(), &recorder{}
+		api.OnEvent = events.add
+		rec, _ := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), "key-1")
+
+		requestID := rec.Header().Get("Request-Id")
+		if !strings.HasPrefix(requestID, "req_") {
+			t.Fatalf("Request-Id %q", requestID)
+		}
+		for _, e := range events.wait(t, 3) {
+			if e.RequestID != requestID || e.IdempotencyKey != "key-1" {
+				t.Fatalf("%s names request %q and key %q", e.Type, e.RequestID, e.IdempotencyKey)
+			}
 		}
 	})
 
@@ -410,7 +628,7 @@ func TestEvents(t *testing.T) {
 		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "charge.failed", "payment_intent.payment_failed"}) {
 			t.Fatalf("events %v", kinds(got))
 		}
-		charge := got[1].object
+		charge := got[1].Object
 		if charge["status"] != "failed" || charge["paid"] != false || charge["captured"] != false ||
 			charge["failure_code"] != "card_declined" || charge["failure_message"] != "Your card has insufficient funds." {
 			t.Fatalf("charge %v", charge)
@@ -419,8 +637,8 @@ func TestEvents(t *testing.T) {
 		if !reflect.DeepEqual(charge["outcome"], wantOutcome) {
 			t.Fatalf("outcome %v", charge["outcome"])
 		}
-		if got[2].object["status"] != "requires_payment_method" || at(got[2].object, "last_payment_error", "decline_code") != "insufficient_funds" {
-			t.Fatalf("payment_intent.payment_failed %v", got[2].object)
+		if got[2].Object["status"] != "requires_payment_method" || at(got[2].Object, "last_payment_error", "decline_code") != "insufficient_funds" {
+			t.Fatalf("payment_intent.payment_failed %v", got[2].Object)
 		}
 	})
 
@@ -429,7 +647,7 @@ func TestEvents(t *testing.T) {
 		api.OnEvent = events.add
 		post(t, api, "/v1/payment_intents", hold("ctoken_decline"))
 
-		charge := events.wait(t, 2)[1].object
+		charge := events.wait(t, 2)[1].Object
 		if at(charge, "outcome", "reason") != "generic_decline" || at(charge, "outcome", "seller_message") != "The bank did not return any further details with this decline." {
 			t.Fatalf("outcome %v", charge["outcome"])
 		}
@@ -452,8 +670,8 @@ func TestEvents(t *testing.T) {
 		post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/cancel", url.Values{})
 
 		got := events.wait(t, 2)
-		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "payment_intent.canceled"}) || got[1].object["status"] != "canceled" {
-			t.Fatalf("events %v %v", kinds(got), got[1].object)
+		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "payment_intent.canceled"}) || got[1].Object["status"] != "canceled" {
+			t.Fatalf("events %v %v", kinds(got), got[1].Object)
 		}
 	})
 }
@@ -563,6 +781,47 @@ func TestIdempotency(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a repeat while the first is still running gets a 409 that is not saved", func(t *testing.T) {
+		api := New()
+		running, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		api.OnChange = func() { // runs inside the first request
+			once.Do(func() { close(running); <-release })
+		}
+		firstDone := make(chan map[string]any)
+		go func() {
+			_, out := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), "key-1")
+			firstDone <- out
+		}()
+		<-running
+
+		rec, out := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), "key-1")
+		if rec.Code != 409 || at(out, "error", "code") != "idempotency_key_in_use" {
+			t.Fatalf("concurrent repeat %d %v", rec.Code, out)
+		}
+		close(release)
+		first := <-firstDone
+
+		again, replayed := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), "key-1")
+		if again.Code != 200 || replayed["id"] != first["id"] || again.Header().Get("Idempotent-Replayed") != "true" {
+			t.Fatalf("retry after the first finished %d %v", again.Code, replayed)
+		}
+		if n := len(api.List()); n != 1 {
+			t.Fatalf("%d intents", n)
+		}
+	})
+
+	t.Run("a key longer than 255 characters is an idempotency_error", func(t *testing.T) {
+		api := New()
+		rec, out := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), strings.Repeat("k", 256))
+		if rec.Code != 400 || at(out, "error", "type") != "idempotency_error" || len(api.List()) != 0 {
+			t.Fatalf("%d %v", rec.Code, out)
+		}
+		if rec, _ := call(t, api, "/v1/payment_intents", hold("ctoken_ok"), strings.Repeat("k", 255)); rec.Code != 200 {
+			t.Fatalf("a 255-character key: %d", rec.Code)
+		}
+	})
 
 	t.Run("a key is forgotten after 24 hours", func(t *testing.T) {
 		api := New()

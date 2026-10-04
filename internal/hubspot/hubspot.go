@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/semper-aviation/localaws/internal/logx"
-	"github.com/semper-aviation/localaws/internal/outbox"
+	"github.com/semper-aviation/localaws/internal/sqs"
 )
 
 // Object is one CRM record.
@@ -33,6 +33,7 @@ type Object struct {
 	CreatedAt  time.Time         `json:"createdAt"`
 	UpdatedAt  time.Time         `json:"updatedAt"`
 	Archived   bool              `json:"archived"`
+	ArchivedAt *time.Time        `json:"archivedAt,omitempty"`
 }
 
 // AssociationType is one label on an association.
@@ -238,7 +239,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.list(w, r, normalizeType(reObjects.FindStringSubmatch(path)[1]))
 	case reAssocPage.MatchString(path) && r.Method == http.MethodGet:
 		m := reAssocPage.FindStringSubmatch(path)
-		a.associationPage(w, normalizeType(m[1]), m[2], normalizeType(m[3]))
+		a.associationPage(w, r, normalizeType(m[1]), m[2], normalizeType(m[3]))
 	case reAssocDefault.MatchString(path) && r.Method == http.MethodPut:
 		m := reAssocDefault.FindStringSubmatch(path)
 		started := now()
@@ -252,7 +253,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var types []AssociationType
 		_ = json.Unmarshal(body, &types)
 		a.mu.Lock()
-		a.associateLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], types)
+		a.associateLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], types, true)
 		result := a.labelsBetweenLocked(m[1], m[2], m[3], m[4])
 		a.mu.Unlock()
 		a.changed()
@@ -357,7 +358,7 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 			}
 			obj, ok := a.update(typ, in.ID, idProp, in.Properties)
 			if !ok && op == "upsert" {
-				obj, ok = a.create(typ, in), true
+				obj, ok = a.create(typ, upsertInput(in, idProp)), true
 			}
 			if !ok {
 				missing = append(missing, in.ID)
@@ -370,7 +371,7 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 				missing = append(missing, in.ID)
 				continue
 			}
-			results = append(results, a.view(obj, req.Properties))
+			results = append(results, a.view(obj, splitList(req.Properties)))
 		case "archive":
 			a.archive(typ, in.ID)
 		}
@@ -389,9 +390,26 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 			"category": "OBJECT_NOT_FOUND",
 			"message":  fmt.Sprintf("Could not get some %s objects, they may be deleted or not exist. Check that ids are valid.", typ),
 			"context":  map[string][]string{"ids": missing},
+			"errors":   []any{},
+			"links":    map[string]string{},
 		}}
 	}
 	writeJSON(w, status, resp)
+}
+
+// upsertInput is the object an upsert creates: an input identified by an
+// idProperty gets a new id and that property set to the value it was sent.
+func upsertInput(in input, idProperty string) input {
+	if idProperty == "" || idProperty == "hs_object_id" {
+		return in
+	}
+	props := map[string]any{}
+	for k, v := range in.Properties {
+		props[k] = v
+	}
+	props[idProperty] = in.ID
+	in.ID, in.Properties = "", props
+	return in
 }
 
 // createAll creates every input or none: HubSpot refuses a whole batch when
@@ -438,7 +456,7 @@ func (a *API) createLocked(typ string, in input) *Object {
 	setProperties(obj, in.Properties)
 	for _, assoc := range in.Associations {
 		toID := string(assoc.To.ID)
-		a.associateLocked(typ, id, a.targetTypeLocked(typ, toID, assoc.Types), toID, assoc.Types)
+		a.associateLocked(typ, id, a.targetTypeLocked(typ, toID, assoc.Types), toID, assoc.Types, false)
 	}
 	return obj
 }
@@ -507,9 +525,9 @@ func (a *API) findOrSeedLocked(typ, id, idProperty, verb string) (obj *Object, s
 
 func (a *API) archive(typ, id string) {
 	a.mu.Lock()
-	if obj, ok := a.objects[typ][id]; ok {
-		obj.Archived = true
-		obj.UpdatedAt = time.Now().UTC()
+	if obj, ok := a.objects[typ][id]; ok && !obj.Archived {
+		t := time.Now().UTC()
+		obj.Archived, obj.ArchivedAt, obj.UpdatedAt = true, &t, t
 	}
 	a.mu.Unlock()
 	a.changed()
@@ -637,6 +655,11 @@ func (a *API) invalidValue(typ, name, value string) (code, message string) {
 	return "", ""
 }
 
+// assocBatchLimits are the v4 batch endpoints' input limits; archive counts
+// distinct from ids
+// (https://developers.hubspot.com/docs/api-reference/crm-associations-v4/guide).
+var assocBatchLimits = map[string]int{"read": 1000, "create": 2000, "archive": 100, "labels/archive": 100}
+
 func (a *API) associationBatch(w http.ResponseWriter, rawFrom, rawTo, op string, body []byte) {
 	var req struct {
 		Inputs []struct {
@@ -652,17 +675,47 @@ func (a *API) associationBatch(w http.ResponseWriter, rawFrom, rawTo, op string,
 		validation(w, err.Error())
 		return
 	}
+	inputs := len(req.Inputs)
+	if op == "archive" {
+		froms := map[flexID]bool{}
+		for _, in := range req.Inputs {
+			froms[in.From.ID] = true
+		}
+		inputs = len(froms)
+	}
+	if limit, ok := assocBatchLimits[op]; ok && inputs > limit {
+		validation(w, fmt.Sprintf("Batch input limit exceeded: %s accepts at most %d inputs, got %d", op, limit, inputs))
+		return
+	}
 	fromType, toType := normalizeType(rawFrom), normalizeType(rawTo)
 	started := now()
 	results := []map[string]any{}
 	var errs []map[string]any
 	a.mu.Lock()
+	if op == "create" {
+		// A create sets the labels between a pair to the ones the request
+		// gives it, so inputs naming the same pair add up.
+		type objectPair struct{ from, to string }
+		var order []objectPair
+		types := map[objectPair][]AssociationType{}
+		for _, in := range req.Inputs {
+			for _, toID := range targetIDs(in.To) {
+				p := objectPair{string(in.From.ID), toID}
+				if _, seen := types[p]; !seen {
+					order = append(order, p)
+				}
+				types[p] = mergeTypes(types[p], in.Types)
+			}
+		}
+		for _, p := range order {
+			a.associateLocked(fromType, p.from, toType, p.to, types[p], true)
+		}
+	}
 	for _, in := range req.Inputs {
 		fromID := string(in.From.ID)
 		for _, toID := range targetIDs(in.To) {
 			switch op {
 			case "create":
-				a.associateLocked(fromType, fromID, toType, toID, in.Types)
 				results = append(results, a.labelsBetweenLocked(rawFrom, fromID, rawTo, toID))
 			case "archive":
 				a.unassociateLocked(fromType, fromID, toType, toID, nil)
@@ -775,7 +828,12 @@ func learnType(assoc *Association, reversed bool, fromType, toType string) {
 	}
 }
 
-func (a *API) associateLocked(fromType, fromID, toType, toID string, types []AssociationType) {
+// associateLocked adds types to the association between two objects, making
+// it if need be. replace sets the labels to types instead, as the v4 create
+// endpoints do ("Update record association labels" in
+// https://developers.hubspot.com/docs/api-reference/latest/crm/associations/associate-records/guide);
+// the unlabelled type stays either way.
+func (a *API) associateLocked(fromType, fromID, toType, toID string, types []AssociationType, replace bool) {
 	for i := range a.associations {
 		assoc := &a.associations[i]
 		match, reversed := a.linksLocked(assoc, fromType, fromID, toType, toID)
@@ -786,7 +844,11 @@ func (a *API) associateLocked(fromType, fromID, toType, toID string, types []Ass
 			types = a.invert(types)
 		}
 		learnType(assoc, reversed, fromType, toType)
-		assoc.Types = a.withDefaultLocked(mergeTypes(assoc.Types, types), assoc)
+		kept := assoc.Types
+		if replace {
+			kept = nil // withDefaultLocked puts the unlabelled type back
+		}
+		assoc.Types = a.withDefaultLocked(mergeTypes(kept, types), assoc)
 		return
 	}
 	assoc := Association{FromType: fromType, FromID: fromID, ToType: toType, ToID: toID}
@@ -802,11 +864,11 @@ func (a *API) associateDefaultLocked(fromType, fromID, toType, toID string) map[
 	id, ok := a.defaults[p]
 	if !ok {
 		logx.Warnf("hubspot", "no default association type for %s/%s; add it to hubspot.associationTypes in localaws.json", fromType, toType)
-		a.associateLocked(fromType, fromID, toType, toID, nil)
+		a.associateLocked(fromType, fromID, toType, toID, nil, false)
 		return result
 	}
 	spec := AssociationType{Category: defaultCategory(p), TypeID: id}
-	a.associateLocked(fromType, fromID, toType, toID, []AssociationType{spec})
+	a.associateLocked(fromType, fromID, toType, toID, []AssociationType{spec}, false)
 	result["associationSpec"] = spec
 	return result
 }
@@ -823,9 +885,13 @@ func (a *API) unassociateLocked(fromType, fromID, toType, toID string, types []A
 				gone = a.invert(types)
 			}
 			learnType(&assoc, reversed, fromType, toType)
-			// With its unlabelled type in place, removing a label leaves the
-			// association, as in HubSpot.
+			// Removing a label leaves the unlabelled association; removing the
+			// unlabelled type removes the labels with it
+			// (https://developers.hubspot.com/docs/api-reference/legacy/crm/associations/associate-records/batch/delete-association-labels).
 			assoc.Types = removeTypes(a.withDefaultLocked(assoc.Types, &assoc), gone)
+			if p, ok := a.pairLocked(&assoc); ok && hasType(gone, a.defaults[p]) {
+				assoc.Types = nil
+			}
 		}
 		if !match || (types != nil && len(assoc.Types) > 0) {
 			kept = append(kept, assoc)
@@ -837,14 +903,23 @@ func (a *API) unassociateLocked(fromType, fromID, toType, toID string, types []A
 // withDefaultLocked adds the unlabelled type of assoc's pair, which HubSpot
 // gives every association. It waits until the target's type is known.
 func (a *API) withDefaultLocked(types []AssociationType, assoc *Association) []AssociationType {
+	p, ok := a.pairLocked(assoc)
+	if !ok {
+		return types
+	}
+	return a.withDefault(types, p)
+}
+
+// pairLocked is the object types assoc links, once its target's is known,
+// when they have an unlabelled type.
+func (a *API) pairLocked(assoc *Association) (pair, bool) {
 	target := assoc.ToType
 	if target == "" {
 		target = a.typeOfLocked(assoc.ToID)
 	}
-	if target == "" {
-		return types
-	}
-	return a.withDefault(types, pair{assoc.FromType, target})
+	p := pair{assoc.FromType, target}
+	_, ok := a.defaults[p]
+	return p, ok && target != ""
 }
 
 func (a *API) withDefault(types []AssociationType, p pair) []AssociationType {
@@ -879,7 +954,9 @@ func (a *API) invert(types []AssociationType) []AssociationType {
 	return out
 }
 
-// Type ids are unique in a portal, so types match on id alone.
+// Types match on id alone: between two object types an id means one thing.
+// (Across pairs it need not: 186 is HubSpot's company-to-email type and can
+// also be a portal's custom-object type.)
 func hasType(types []AssociationType, id int) bool {
 	return slices.ContainsFunc(types, func(t AssociationType) bool { return t.TypeID == id })
 }
@@ -977,11 +1054,23 @@ func numericID(id string) any {
 	return id
 }
 
-func (a *API) associationPage(w http.ResponseWriter, fromType, fromID, toType string) {
+// associationPage serves getPage, which pages 500 associations at a time
+// (https://developers.hubspot.com/docs/api-reference/legacy/crm/associations/associate-records/get-associations).
+func (a *API) associationPage(w http.ResponseWriter, r *http.Request, fromType, fromID, toType string) {
+	limit := atoiDefault(r.URL.Query().Get("limit"), 500)
+	if limit < 1 || limit > 500 {
+		limit = 500
+	}
 	a.mu.Lock()
-	results := a.renderLinks(a.linksFromLocked(fromType, fromID, toType))
+	links := a.linksFromLocked(fromType, fromID, toType)
 	a.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	after := min(max(atoiDefault(r.URL.Query().Get("after"), 0), 0), len(links))
+	end := min(after+limit, len(links))
+	resp := map[string]any{"results": a.renderLinks(links[after:end])}
+	if end < len(links) {
+		resp["paging"] = nextPage(end)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *API) list(w http.ResponseWriter, r *http.Request, typ string) {
@@ -1073,7 +1162,7 @@ func (a *API) property(w http.ResponseWriter, typ, name string) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name": name, "label": def.Label, "type": def.Type, "fieldType": def.FieldType, "groupName": "localaws",
 		"description": "", "options": options, "createdAt": now(), "updatedAt": now(), "hidden": false,
-		"formField": true, "calculated": false, "externalOptions": false, "hasUniqueValue": false,
+		"formField": true, "calculated": false, "externalOptions": false, "hasUniqueValue": false, "archived": false,
 	})
 }
 
@@ -1085,16 +1174,35 @@ type filter struct {
 	Values       []any  `json:"values"`
 }
 
+type filterGroup struct {
+	Filters []filter `json:"filters"`
+}
+
+var operators = []string{"EQ", "NEQ", "LT", "LTE", "GT", "GTE", "BETWEEN", "IN", "NOT_IN", "HAS_PROPERTY", "NOT_HAS_PROPERTY", "CONTAINS_TOKEN", "NOT_CONTAINS_TOKEN"}
+
+// The search guide's limits
+// (https://developers.hubspot.com/docs/api-reference/search/guide).
+const (
+	maxSearchBody    = 3000
+	maxFilterGroups  = 5
+	maxGroupFilters  = 6
+	maxFilters       = 18
+	maxSearchLimit   = 200
+	maxSearchResults = 10000
+)
+
 func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
+	if len(body) > maxSearchBody {
+		validation(w, fmt.Sprintf("The search request is %d characters long; at most %d are allowed.", len(body), maxSearchBody))
+		return
+	}
 	var req struct {
-		FilterGroups []struct {
-			Filters []filter `json:"filters"`
-		} `json:"filterGroups"`
-		Sorts      []json.RawMessage `json:"sorts"`
-		Properties []string          `json:"properties"`
-		Limit      int               `json:"limit"`
-		After      json.RawMessage   `json:"after"`
-		Query      string            `json:"query"`
+		FilterGroups []filterGroup     `json:"filterGroups"`
+		Sorts        []json.RawMessage `json:"sorts"`
+		Properties   []string          `json:"properties"`
+		Limit        int               `json:"limit"`
+		After        json.RawMessage   `json:"after"`
+		Query        string            `json:"query"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		validation(w, err.Error())
@@ -1103,8 +1211,12 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 	if req.Limit <= 0 {
 		req.Limit = 10
 	}
-	if req.Limit > 200 {
-		validation(w, "limit must be at most 200")
+	if req.Limit > maxSearchLimit {
+		validation(w, fmt.Sprintf("limit must be at most %d", maxSearchLimit))
+		return
+	}
+	if message := checkFilterGroups(req.FilterGroups); message != "" {
+		validation(w, message)
 		return
 	}
 	var afterStr string
@@ -1114,6 +1226,11 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 		if json.Unmarshal(req.After, &n) == nil {
 			afterStr = strconv.Itoa(n)
 		}
+	}
+	after := atoiDefault(afterStr, 0)
+	if after >= maxSearchResults {
+		validation(w, fmt.Sprintf("Search results are limited to %d; after %d pages beyond them.", maxSearchResults, after))
+		return
 	}
 	match := func(obj *Object) bool {
 		if req.Query != "" {
@@ -1133,7 +1250,7 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 		for _, group := range req.FilterGroups {
 			all := true
 			for _, f := range group.Filters {
-				if !matches(obj, f) {
+				if !a.matches(typ, obj, f) {
 					all = false
 					break
 				}
@@ -1144,8 +1261,16 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 		}
 		return false
 	}
+	keys := parseSorts(req.Sorts)
+	if len(keys) == 0 {
+		keys = []sortKey{{prop: "createdate"}} // oldest first, as the guide says
+	}
+	props := req.Properties
+	if len(props) == 0 {
+		props = searchDefaults(typ)
+	}
 	a.mu.Lock()
-	all := a.sortedLocked(typ, req.Sorts)
+	all := a.sortedLocked(typ, keys)
 	var hits []*Object
 	for _, obj := range all {
 		if match(obj) {
@@ -1153,7 +1278,30 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 		}
 	}
 	a.mu.Unlock()
-	a.page(w, hits, atoiDefault(afterStr, 0), req.Limit, req.Properties, true)
+	a.page(w, hits, after, req.Limit, props, true)
+}
+
+// checkFilterGroups returns why HubSpot would refuse a search's filters, or "".
+func checkFilterGroups(groups []filterGroup) string {
+	if len(groups) > maxFilterGroups {
+		return fmt.Sprintf("A search can have at most %d filterGroups; this one has %d.", maxFilterGroups, len(groups))
+	}
+	total := 0
+	for _, group := range groups {
+		if len(group.Filters) > maxGroupFilters {
+			return fmt.Sprintf("A filterGroup can have at most %d filters; this one has %d.", maxGroupFilters, len(group.Filters))
+		}
+		total += len(group.Filters)
+		for _, f := range group.Filters {
+			if !slices.Contains(operators, f.Operator) {
+				return fmt.Sprintf("%q is not a filter operator: use one of %s.", f.Operator, strings.Join(operators, ", "))
+			}
+		}
+	}
+	if total > maxFilters {
+		return fmt.Sprintf("A search can have at most %d filters in all; this one has %d.", maxFilters, total)
+	}
+	return ""
 }
 
 func (a *API) page(w http.ResponseWriter, objs []*Object, after, limit int, props []string, withTotal bool) {
@@ -1170,23 +1318,24 @@ func (a *API) page(w http.ResponseWriter, objs []*Object, after, limit int, prop
 		resp["total"] = len(objs)
 	}
 	if end < len(objs) {
-		resp["paging"] = map[string]any{"next": map[string]any{"after": strconv.Itoa(end), "link": ""}}
+		resp["paging"] = nextPage(end)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// sortedLocked returns live objects of a type, by the sorts or by id.
-func (a *API) sortedLocked(typ string, sorts []json.RawMessage) []*Object {
-	var objs []*Object
-	for _, obj := range a.objects[typ] {
-		if !obj.Archived {
-			objs = append(objs, obj)
-		}
-	}
-	type sortKey struct {
-		prop string
-		desc bool
-	}
+func nextPage(after int) map[string]any {
+	cursor := strconv.Itoa(after)
+	return map[string]any{"next": map[string]any{"after": cursor, "link": "?after=" + cursor}}
+}
+
+type sortKey struct {
+	prop string
+	desc bool
+}
+
+// parseSorts reads a search's sorts: {"propertyName", "direction"} objects,
+// or the SDK's strings ("name", "-name" for descending).
+func parseSorts(sorts []json.RawMessage) []sortKey {
 	var keys []sortKey
 	for _, raw := range sorts {
 		var s struct {
@@ -1203,10 +1352,21 @@ func (a *API) sortedLocked(typ string, sorts []json.RawMessage) []*Object {
 		}
 		keys = append(keys, sortKey{s.PropertyName, s.Direction == "DESCENDING"})
 	}
+	return keys
+}
+
+// sortedLocked returns live objects of a type, by the keys and then by id.
+func (a *API) sortedLocked(typ string, keys []sortKey) []*Object {
+	var objs []*Object
+	for _, obj := range a.objects[typ] {
+		if !obj.Archived {
+			objs = append(objs, obj)
+		}
+	}
 	keys = append(keys, sortKey{"hs_object_id", false})
 	sort.SliceStable(objs, func(i, j int) bool {
 		for _, k := range keys {
-			c := compare(propertyOf(objs[i], k.prop), propertyOf(objs[j], k.prop))
+			c := compare(propertyOf(objs[i], k.prop), propertyOf(objs[j], k.prop), false)
 			if c != 0 {
 				return (c < 0) != k.desc
 			}
@@ -1216,11 +1376,13 @@ func (a *API) sortedLocked(typ string, sorts []json.RawMessage) []*Object {
 	return objs
 }
 
+// propertyOf reads a property, including the id and timestamps, which are
+// numbers (dates as epoch milliseconds) to filters and sorts.
 func propertyOf(obj *Object, name string) string {
 	switch name {
 	case "hs_object_id":
 		return obj.ID
-	case "createdate":
+	case "createdate", "hs_createdate":
 		return strconv.FormatInt(obj.CreatedAt.UnixMilli(), 10)
 	case "hs_lastmodifieddate", "lastmodifieddate":
 		return strconv.FormatInt(obj.UpdatedAt.UnixMilli(), 10)
@@ -1228,9 +1390,17 @@ func propertyOf(obj *Object, name string) string {
 	return obj.Properties[name]
 }
 
+func isSystemProperty(name string) bool {
+	switch name {
+	case "hs_object_id", "createdate", "hs_createdate", "hs_lastmodifieddate", "lastmodifieddate":
+		return true
+	}
+	return false
+}
+
 // compare orders numerically when both sides are numbers (dates are epoch
-// milliseconds in filters), otherwise case-insensitively.
-func compare(a, b string) int {
+// milliseconds in filters), otherwise as text, ignoring case unless exact.
+func compare(a, b string, exact bool) int {
 	x, errA := strconv.ParseFloat(a, 64)
 	y, errB := strconv.ParseFloat(b, 64)
 	if errA == nil && errB == nil {
@@ -1247,53 +1417,67 @@ func compare(a, b string) int {
 			return ta.Compare(tb)
 		}
 	}
+	if exact {
+		return strings.Compare(a, b)
+	}
 	return strings.Compare(strings.ToLower(a), strings.ToLower(b))
 }
 
-func matches(obj *Object, f filter) bool {
+// matches applies one filter. Values match ignoring case, except that an
+// enumeration matches exactly, and IN and NOT_IN on other properties compare
+// the lowercased value with the values as sent, which HubSpot requires to be
+// lowercase (search guide, "Filter search results").
+func (a *API) matches(typ string, obj *Object, f filter) bool {
 	value := propertyOf(obj, f.PropertyName)
 	_, has := obj.Properties[f.PropertyName]
-	if f.PropertyName == "hs_object_id" || f.PropertyName == "createdate" || f.PropertyName == "hs_lastmodifieddate" {
-		has = true
-	}
+	has = has || isSystemProperty(f.PropertyName)
+	exact := a.properties[typ+"/"+f.PropertyName].Type == "enumeration"
 	want := stringify(f.Value)
-	switch strings.ToUpper(f.Operator) {
-	case "EQ":
-		return has && compare(value, want) == 0
-	case "NEQ":
-		return !has || compare(value, want) != 0
-	case "LT":
-		return has && compare(value, want) < 0
-	case "LTE":
-		return has && compare(value, want) <= 0
-	case "GT":
-		return has && compare(value, want) > 0
-	case "GTE":
-		return has && compare(value, want) >= 0
-	case "BETWEEN":
-		return has && compare(value, want) >= 0 && compare(value, stringify(f.HighValue)) <= 0
-	case "IN":
-		for _, v := range f.Values {
-			if has && compare(value, stringify(v)) == 0 {
+	inValues := func() bool {
+		v := value
+		if !exact {
+			v = strings.ToLower(value)
+		}
+		for _, candidate := range f.Values {
+			if compare(v, stringify(candidate), true) == 0 {
 				return true
 			}
 		}
 		return false
-	case "NOT_IN":
-		for _, v := range f.Values {
-			if has && compare(value, stringify(v)) == 0 {
-				return false
-			}
+	}
+	token := func() bool {
+		if exact {
+			return wildcard(want, value)
 		}
-		return true
+		return wildcard(strings.ToLower(want), strings.ToLower(value))
+	}
+	switch f.Operator {
+	case "EQ":
+		return has && compare(value, want, exact) == 0
+	case "NEQ":
+		return !has || compare(value, want, exact) != 0
+	case "LT":
+		return has && compare(value, want, exact) < 0
+	case "LTE":
+		return has && compare(value, want, exact) <= 0
+	case "GT":
+		return has && compare(value, want, exact) > 0
+	case "GTE":
+		return has && compare(value, want, exact) >= 0
+	case "BETWEEN":
+		return has && compare(value, want, exact) >= 0 && compare(value, stringify(f.HighValue), exact) <= 0
+	case "IN":
+		return has && inValues()
+	case "NOT_IN":
+		return !has || !inValues()
 	case "HAS_PROPERTY":
 		return has && value != ""
 	case "NOT_HAS_PROPERTY":
 		return !has || value == ""
 	case "CONTAINS_TOKEN":
-		return has && wildcard(strings.ToLower(want), strings.ToLower(value))
+		return has && token()
 	case "NOT_CONTAINS_TOKEN":
-		return !has || !wildcard(strings.ToLower(want), strings.ToLower(value))
+		return !has || !token()
 	}
 	return false
 }
@@ -1314,12 +1498,13 @@ func wildcard(pattern, value string) bool {
 }
 
 // view renders an object the way the API returns it: requested properties
-// (null when unset) plus hs_object_id, createdate and hs_lastmodifieddate.
+// (null when unset) plus its id and timestamps. nil props is every property;
+// an empty list only the id and timestamps.
 func (a *API) view(obj *Object, props []string) map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	out := map[string]any{}
-	if len(props) == 0 {
+	if props == nil {
 		for k, v := range obj.Properties {
 			out[k] = v
 		}
@@ -1332,17 +1517,56 @@ func (a *API) view(obj *Object, props []string) map[string]any {
 			}
 		}
 	}
+	created, modified := timestampProperties(obj.Type)
 	out["hs_object_id"] = obj.ID
-	out["createdate"] = obj.CreatedAt.Format("2006-01-02T15:04:05.000Z")
-	out["hs_lastmodifieddate"] = obj.UpdatedAt.Format("2006-01-02T15:04:05.000Z")
-	return map[string]any{
+	out[created] = formatTime(obj.CreatedAt)
+	out[modified] = formatTime(obj.UpdatedAt)
+	view := map[string]any{
 		"id":         obj.ID,
 		"properties": out,
-		"createdAt":  obj.CreatedAt.Format("2006-01-02T15:04:05.000Z"),
-		"updatedAt":  obj.UpdatedAt.Format("2006-01-02T15:04:05.000Z"),
+		"createdAt":  formatTime(obj.CreatedAt),
+		"updatedAt":  formatTime(obj.UpdatedAt),
 		"archived":   obj.Archived,
 	}
+	if obj.Archived && obj.ArchivedAt != nil {
+		view["archivedAt"] = formatTime(*obj.ArchivedAt)
+	}
+	return view
 }
+
+// timestampProperties names the created and modified properties every
+// object comes back with, which differ by type: see the search guide's
+// default properties and the custom object guide's examples.
+func timestampProperties(typ string) (created, modified string) {
+	switch typ {
+	case "contacts":
+		return "createdate", "lastmodifieddate"
+	case "companies", "deals", "tickets":
+		return "createdate", "hs_lastmodifieddate"
+	}
+	return "hs_createdate", "hs_lastmodifieddate" // activities and custom objects
+}
+
+// searchDefaults are the properties a search returns when it names none
+// (https://developers.hubspot.com/docs/api-reference/search/guide). nil, for
+// a type the guide does not list, returns every property.
+func searchDefaults(typ string) []string {
+	switch typ {
+	case "contacts":
+		return []string{"firstname", "lastname", "email"}
+	case "companies":
+		return []string{"name", "domain"}
+	case "deals":
+		return []string{"dealname", "amount", "closedate", "pipeline", "dealstage"}
+	case "tickets":
+		return []string{"content", "hs_pipeline", "hs_pipeline_stage", "hs_ticket_category", "hs_ticket_priority", "subject"}
+	case "emails", "notes":
+		return []string{}
+	}
+	return nil
+}
+
+func formatTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
 func setProperties(obj *Object, props map[string]any) {
 	for k, v := range props {
@@ -1386,7 +1610,7 @@ func atoiDefault(s string, d int) int {
 	return d
 }
 
-func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
+func now() string { return formatTime(time.Now()) }
 
 func (a *API) changed() {
 	if a.OnChange != nil {
@@ -1474,7 +1698,7 @@ func validation(w http.ResponseWriter, message string) {
 // writeError answers HubSpot's error body. Validation errors always carry
 // errors[], with the message itself when there is nothing more specific.
 func writeError(w http.ResponseWriter, status int, category, message string, details ...errorDetail) {
-	body := map[string]any{"status": "error", "message": message, "correlationId": outbox.NewID(8), "category": category}
+	body := map[string]any{"status": "error", "message": message, "correlationId": sqs.NewID(), "category": category}
 	if len(details) == 0 && category == "VALIDATION_ERROR" {
 		details = []errorDetail{{Message: message}}
 	}

@@ -235,7 +235,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
 	for _, c := range local.Slack.Channels {
-		channels = append(channels, slack.Channel{ID: c.ID, Name: c.Name, NotMember: c.Member != nil && !*c.Member})
+		channels = append(channels, slack.Channel{ID: c.ID, Name: c.Name, NotMember: c.Member != nil && !*c.Member, Archived: c.Archived})
 	}
 	s.slackAPI = slack.New(s.Outbox, channels, local.Slack.Strict)
 	s.twilioAPI = &twilio.API{Outbox: s.Outbox}
@@ -244,13 +244,13 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.pushAPI = &push.API{Outbox: s.Outbox}
 	if local.Stripe.AutoWebhooks {
-		s.Stripe.OnEvent = func(eventType string, object map[string]any) {
-			res, err := s.Webhooks.StripeEvent(context.Background(), eventType, object)
+		s.Stripe.OnEvent = func(e stripe.Event) {
+			res, err := s.Webhooks.StripeEvent(context.Background(), e)
 			if err != nil {
-				logx.Warnf("stripe", "sending %s: %v", eventType, err)
+				logx.Warnf("stripe", "sending %s: %v", e.Type, err)
 				return
 			}
-			logx.Printf("stripe", "sent %s to %s → %d", eventType, res.Function, res.Status)
+			logx.Printf("stripe", "sent %s to %s → %d", e.Type, res.Function, res.Status)
 		}
 	}
 	s.lambdaAPI = &lambda.API{Manager: manager}
@@ -319,9 +319,9 @@ func PostgresSettings(local *config.Local, manifest *config.Manifest) pgbridge.S
 	}
 }
 
-// reportSMSDelivery sends the status callbacks a Messaging Service would.
+// reportSMSDelivery sends the status callbacks Twilio would.
 func (s *Server) reportSMSDelivery(item outbox.Item) {
-	for _, status := range []string{"sent", "delivered"} {
+	for _, status := range twilio.DeliveryCallbacks(item) {
 		time.Sleep(time.Second)
 		res, err := s.Webhooks.Send(context.Background(), webhooks.Request{Provider: "twilio", Event: status, Ref: item.Meta["sid"]})
 		if err != nil {

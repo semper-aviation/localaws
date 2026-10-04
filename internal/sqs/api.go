@@ -34,8 +34,8 @@ type batchSendEntry struct {
 
 type receiveRequest struct {
 	QueueURL                    string   `json:"QueueUrl"`
-	MaxNumberOfMessages         int      `json:"MaxNumberOfMessages"`
-	WaitTimeSeconds             int      `json:"WaitTimeSeconds"`
+	MaxNumberOfMessages         *int     `json:"MaxNumberOfMessages"`
+	WaitTimeSeconds             *int     `json:"WaitTimeSeconds"`
 	VisibilityTimeout           *int     `json:"VisibilityTimeout"`
 	AttributeNames              []string `json:"AttributeNames"`
 	MessageSystemAttributeNames []string `json:"MessageSystemAttributeNames"`
@@ -104,6 +104,14 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err := checkBatch(len(req.Entries), func(i int) string { return req.Entries[i].ID }); err != nil {
 			return nil, err
 		}
+		total := 0
+		for _, entry := range req.Entries {
+			total += messageSize(entry.MessageBody, entry.MessageAttributes)
+		}
+		if total > maxMessageBytes {
+			return nil, &Error{"BatchRequestTooLong", "AWS.SimpleQueueService.BatchRequestTooLong",
+				fmt.Sprintf("Batch requests cannot be longer than %d bytes. You have sent %d bytes.", maxMessageBytes, total)}
+		}
 		successful, failed := []any{}, []any{}
 		for _, entry := range req.Entries {
 			out, err := a.Engine.Send(name, entry.input())
@@ -124,12 +132,31 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		max := 1
+		if n := req.MaxNumberOfMessages; n != nil {
+			if *n < 1 || *n > 10 {
+				return nil, errRange("MaxNumberOfMessages", *n, "Must be between 1 and 10, if provided.")
+			}
+			max = *n
+		}
+		// Without WaitTimeSeconds the queue's ReceiveMessageWaitTimeSeconds applies.
+		cfg, _ := a.Engine.Config(name)
+		wait := cfg.ReceiveMessageWait
+		if n := req.WaitTimeSeconds; n != nil {
+			if *n < 0 || *n > int(maxWait/time.Second) {
+				return nil, errRange("WaitTimeSeconds", *n, "Must be >= 0 and <= 20, if provided.")
+			}
+			wait = time.Duration(*n) * time.Second
+		}
 		var visibility *time.Duration
-		if req.VisibilityTimeout != nil {
-			v := time.Duration(*req.VisibilityTimeout) * time.Second
+		if n := req.VisibilityTimeout; n != nil {
+			if *n < 0 || *n > int(maxVisibility/time.Second) {
+				return nil, errRange("VisibilityTimeout", *n, "Must be >= 0 and <= 43200, if provided.")
+			}
+			v := time.Duration(*n) * time.Second
 			visibility = &v
 		}
-		deliveries, err := a.Engine.Receive(r.Context(), name, req.MaxNumberOfMessages, time.Duration(req.WaitTimeSeconds)*time.Second, visibility)
+		deliveries, err := a.Engine.Receive(r.Context(), name, max, wait, visibility)
 		if err != nil {
 			return nil, err
 		}
@@ -167,6 +194,9 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		if req.ReceiptHandle == "" {
+			return nil, errMissing("The request must contain the parameter ReceiptHandle.")
+		}
 		return map[string]any{}, a.Engine.DeleteMessage(name, req.ReceiptHandle)
 
 	case "DeleteMessageBatch":
@@ -201,7 +231,7 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		var req struct {
 			QueueURL          string `json:"QueueUrl"`
 			ReceiptHandle     string `json:"ReceiptHandle"`
-			VisibilityTimeout int    `json:"VisibilityTimeout"`
+			VisibilityTimeout *int   `json:"VisibilityTimeout"`
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, errInvalid(err.Error())
@@ -210,7 +240,13 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{}, a.Engine.ChangeVisibility(name, req.ReceiptHandle, time.Duration(req.VisibilityTimeout)*time.Second)
+		if req.ReceiptHandle == "" {
+			return nil, errMissing("The request must contain the parameter ReceiptHandle.")
+		}
+		if req.VisibilityTimeout == nil {
+			return nil, errMissing("The request must contain the parameter VisibilityTimeout.")
+		}
+		return map[string]any{}, a.changeVisibility(name, req.ReceiptHandle, *req.VisibilityTimeout)
 
 	case "ChangeMessageVisibilityBatch":
 		var req struct {
@@ -228,9 +264,12 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
+		if err := checkBatch(len(req.Entries), func(i int) string { return req.Entries[i].ID }); err != nil {
+			return nil, err
+		}
 		successful, failed := []any{}, []any{}
 		for _, entry := range req.Entries {
-			if err := a.Engine.ChangeVisibility(name, entry.ReceiptHandle, time.Duration(entry.VisibilityTimeout)*time.Second); err != nil {
+			if err := a.changeVisibility(name, entry.ReceiptHandle, entry.VisibilityTimeout); err != nil {
 				failed = append(failed, batchFailure(entry.ID, err))
 				continue
 			}
@@ -262,11 +301,18 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 			return nil, errMissing("The request must contain the parameter QueueName.")
 		}
 		cfg := QueueConfig{Name: req.QueueName, Fifo: req.Attributes["FifoQueue"] == "true", ContentBasedDeduplication: req.Attributes["ContentBasedDeduplication"] == "true"}
-		if v, err := strconv.Atoi(req.Attributes["VisibilityTimeout"]); err == nil {
-			cfg.VisibilityTimeout = time.Duration(v) * time.Second
+		for attr, field := range map[string]*time.Duration{
+			"VisibilityTimeout":             &cfg.VisibilityTimeout,
+			"DelaySeconds":                  &cfg.Delay,
+			"ReceiveMessageWaitTimeSeconds": &cfg.ReceiveMessageWait,
+			"MessageRetentionPeriod":        &cfg.MessageRetention,
+		} {
+			if v, err := strconv.Atoi(req.Attributes[attr]); err == nil {
+				*field = time.Duration(v) * time.Second
+			}
 		}
-		if v, err := strconv.Atoi(req.Attributes["DelaySeconds"]); err == nil {
-			cfg.Delay = time.Duration(v) * time.Second
+		if v, err := strconv.Atoi(req.Attributes["MaximumMessageSize"]); err == nil {
+			cfg.MaximumMessageSize = v
 		}
 		if policy := req.Attributes["RedrivePolicy"]; policy != "" {
 			var redrive struct {
@@ -309,7 +355,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 
 	case "GetQueueAttributes":
 		var req struct {
-			QueueURL string `json:"QueueUrl"`
+			QueueURL       string   `json:"QueueUrl"`
+			AttributeNames []string `json:"AttributeNames"`
 		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, errInvalid(err.Error())
@@ -318,24 +365,28 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		for _, s := range a.Engine.Stats() {
-			if s.Name != name {
-				continue
-			}
-			attrs := map[string]string{
-				"QueueArn":                              a.Engine.ARN(name),
-				"ApproximateNumberOfMessages":           strconv.Itoa(s.Visible),
-				"ApproximateNumberOfMessagesNotVisible": strconv.Itoa(s.InFlight),
-				"ApproximateNumberOfMessagesDelayed":    strconv.Itoa(s.Delayed),
-				"VisibilityTimeout":                     strconv.Itoa(s.VisibilityTimeoutSeconds),
-				"FifoQueue":                             strconv.FormatBool(s.Fifo),
-			}
-			if s.DLQ != "" {
-				attrs["RedrivePolicy"] = fmt.Sprintf(`{"deadLetterTargetArn":"%s","maxReceiveCount":%d}`, a.Engine.ARN(s.DLQ), s.MaxReceiveCount)
-			}
-			return map[string]any{"Attributes": attrs}, nil
+		all, err := a.Engine.Attributes(name)
+		if err != nil {
+			return nil, err
 		}
-		return nil, errQueueMissing(name)
+		// Only the attributes asked for: none at all without AttributeNames.
+		attrs := map[string]string{}
+		for _, attr := range req.AttributeNames {
+			if !queueAttributeNames[attr] {
+				return nil, &Error{"InvalidAttributeName", "InvalidAttributeName", "Unknown Attribute " + attr + "."}
+			}
+			if attr == "All" {
+				attrs = all
+				break
+			}
+			if v, ok := all[attr]; ok {
+				attrs[attr] = v
+			}
+		}
+		if len(attrs) == 0 {
+			return map[string]any{}, nil
+		}
+		return map[string]any{"Attributes": attrs}, nil
 
 	case "PurgeQueue":
 		var req struct {
@@ -348,7 +399,7 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{}, a.Engine.Purge(name)
+		return map[string]any{}, a.Engine.PurgeQueue(name)
 	}
 	return nil, &Error{"UnsupportedOperation", "AWS.SimpleQueueService.UnsupportedOperation", "localaws does not implement SQS " + action}
 }
@@ -362,6 +413,23 @@ func (a *API) queueName(queueURL string) (string, error) {
 		return "", errMissing("The request must contain the parameter QueueUrl.")
 	}
 	return path.Base(strings.TrimRight(queueURL, "/")), nil
+}
+
+func (a *API) changeVisibility(name, receipt string, seconds int) error {
+	if seconds < 0 || seconds > int(maxVisibility/time.Second) {
+		return errRange("VisibilityTimeout", seconds, "Must be >= 0 and <= 43200, if provided.")
+	}
+	return a.Engine.ChangeVisibility(name, receipt, time.Duration(seconds)*time.Second)
+}
+
+// queueAttributeNames are the names GetQueueAttributes accepts.
+var queueAttributeNames = map[string]bool{
+	"All": true, "Policy": true, "VisibilityTimeout": true, "MaximumMessageSize": true, "MessageRetentionPeriod": true,
+	"ApproximateNumberOfMessages": true, "ApproximateNumberOfMessagesNotVisible": true, "CreatedTimestamp": true,
+	"LastModifiedTimestamp": true, "QueueArn": true, "ApproximateNumberOfMessagesDelayed": true, "DelaySeconds": true,
+	"ReceiveMessageWaitTimeSeconds": true, "RedrivePolicy": true, "FifoQueue": true, "ContentBasedDeduplication": true,
+	"KmsMasterKeyId": true, "KmsDataKeyReusePeriodSeconds": true, "DeduplicationScope": true, "FifoThroughputLimit": true,
+	"RedriveAllowPolicy": true, "SqsManagedSseEnabled": true,
 }
 
 func (s sendRequest) input() SendInput {
@@ -410,6 +478,9 @@ func checkBatch(n int, id func(int) string) error {
 	}
 	seen := map[string]bool{}
 	for i := 0; i < n; i++ {
+		if !batchEntryID.MatchString(id(i)) {
+			return &Error{"InvalidBatchEntryId", "AWS.SimpleQueueService.InvalidBatchEntryId", "A batch entry id can only contain alphanumeric characters, hyphens and underscores. It can be at most 80 letters long."}
+		}
 		if seen[id(i)] {
 			return &Error{"BatchEntryIdsNotDistinct", "AWS.SimpleQueueService.BatchEntryIdsNotDistinct", "Id " + id(i) + " repeated."}
 		}

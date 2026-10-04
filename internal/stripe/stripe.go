@@ -7,8 +7,10 @@
 // (see Outcomes) gets that outcome: "insufficient_funds", "lost_card",
 // "stolen_card", "expired_card", "incorrect_cvc" and "processing_error" fail
 // like those cards, "decline" is a generic decline and "3ds" needs
-// authentication. SetNext picks the next confirmation's outcome instead, for
-// Stripe.js's real ctoken_… ids, which cannot carry a name.
+// authentication. Stripe's own test payment methods (pm_card_visa_chargeDeclined
+// and the like) do what Stripe documents for them. SetNext picks the next
+// confirmation's outcome instead, for Stripe.js's real ctoken_… ids, which
+// cannot carry a name.
 //
 // A POST with an Idempotency-Key runs once: for 24 hours a repeat gets the
 // first answer again, as from Stripe.
@@ -47,12 +49,11 @@ type API struct {
 	next    string
 	// queue holds events not yet given to OnEvent; sending is set while a
 	// goroutine is giving them.
-	queue   []event
+	queue   []Event
 	sending bool
 	// OnEvent is called (from a goroutine) for each event Stripe would send,
-	// one at a time in the order they happened, with the intent or charge as
-	// it was then.
-	OnEvent  func(eventType string, object map[string]any)
+	// one at a time in the order they happened.
+	OnEvent  func(Event)
 	OnChange func()
 
 	keysMu sync.Mutex
@@ -80,7 +81,36 @@ var cardErrors = map[string]struct{ code, declineCode, message string }{
 	"decline":            {"card_declined", "generic_decline", "Your card was declined."},
 }
 
+// testPaymentMethods are Stripe's test payment methods whose outcome is one
+// of Outcomes (https://docs.stripe.com/testing#declined-payments).
+var testPaymentMethods = map[string]string{
+	"pm_card_visa_chargeDeclined":                  "decline",
+	"pm_card_visa_chargeDeclinedInsufficientFunds": "insufficient_funds",
+	"pm_card_visa_chargeDeclinedLostCard":          "lost_card",
+	"pm_card_visa_chargeDeclinedStolenCard":        "stolen_card",
+	"pm_card_chargeDeclinedExpiredCard":            "expired_card",
+	"pm_card_chargeDeclinedIncorrectCvc":           "incorrect_cvc",
+	"pm_card_chargeDeclinedProcessingError":        "processing_error",
+	"pm_card_threeDSecure2Required":                "3ds",
+	"pm_card_authenticationRequired":               "3ds",
+}
+
 const missingPaymentMethod = "You cannot confirm this PaymentIntent because it's missing a payment method. You can either update the PaymentIntent with a payment method and then confirm it again, or confirm it again directly with a payment method or ConfirmationToken."
+
+// Enumerations Stripe checks its parameters against.
+var (
+	captureMethods      = []string{"automatic", "automatic_async", "manual"}
+	cancellationReasons = []string{"duplicate", "fraudulent", "requested_by_customer", "abandoned"}
+)
+
+// confirmOnly are create parameters Stripe accepts only with confirm=true.
+var confirmOnly = []string{"error_on_requires_action", "mandate", "mandate_data", "off_session", "return_url"}
+
+const (
+	minUSDAmount = 50       // $0.50
+	maxAmount    = 99999999 // eight digits
+	maxKeyLength = 255      // idempotency keys
+)
 
 var (
 	intentPath = regexp.MustCompile(`^/v1/payment_intents/([^/]+)$`)
@@ -93,34 +123,52 @@ type reply struct {
 	body   any
 }
 
-// event is one webhook Stripe would send, with its object as it was then.
-type event struct {
-	kind   string
-	object map[string]any
+// Event is one webhook Stripe would send: its object as it was then, what a
+// *.updated event changed, and the API request that caused it.
+type Event struct {
+	Type               string
+	Object             map[string]any
+	PreviousAttributes map[string]any
+	RequestID          string
+	IdempotencyKey     string
 }
 
+// origin is the API request whose events are being made.
+type origin struct{ requestID, idempotencyKey string }
+
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	from := origin{requestID: "req_" + outbox.NewID(14)}
+	w.Header().Set("Request-Id", from.requestID)
 	values, err := readForm(r)
 	if err != nil {
 		send(w, failure(http.StatusBadRequest, apiError("invalid_request_error", "", "", "Invalid request body")))
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if r.Method != http.MethodPost {
+		key = "" // Stripe ignores a key on GET and DELETE
+	}
+	if len(key) > maxKeyLength {
+		send(w, failure(http.StatusBadRequest, apiError("idempotency_error", "", "", fmt.Sprintf("Idempotency keys can be at most %d characters long.", maxKeyLength))))
 		return
 	}
 	if e := validate(r.Method, r.URL.Path, values); e != nil {
 		send(w, failure(http.StatusBadRequest, e))
 		return
 	}
-	run := func() reply { return a.route(r.Method, r.URL.Path, nest(values)) }
-	if key := r.Header.Get("Idempotency-Key"); key != "" && r.Method == http.MethodPost {
+	from.idempotencyKey = key
+	run := func() reply { return a.route(r.Method, r.URL.Path, nest(values), from) }
+	if key != "" {
 		a.idempotent(w, key, r.Method+" "+r.URL.Path+"\n"+values.Encode(), run)
 		return
 	}
 	send(w, run())
 }
 
-func (a *API) route(method, path string, params map[string]any) reply {
+func (a *API) route(method, path string, params map[string]any, from origin) reply {
 	switch {
 	case path == "/v1/payment_intents" && method == http.MethodPost:
-		return a.create(params)
+		return a.create(params, from)
 	case path == "/v1/payment_intents" && method == http.MethodGet:
 		return reply{http.StatusOK, map[string]any{"object": "list", "data": a.List(), "has_more": false, "url": "/v1/payment_intents"}}
 	case intentPath.MatchString(path):
@@ -135,21 +183,39 @@ func (a *API) route(method, path string, params map[string]any) reply {
 		return reply{http.StatusOK, intent}
 	case actionPath.MatchString(path) && method == http.MethodPost:
 		m := actionPath.FindStringSubmatch(path)
-		return a.action(m[1], m[2], params)
+		return a.action(m[1], m[2], params, from)
 	}
 	return failure(http.StatusNotFound, apiError("invalid_request_error", "", "", "Unrecognized request URL ("+method+": "+path+"). localaws emulates PaymentIntents only."))
 }
 
-// validate refuses what Stripe refuses before a create or confirm runs (so
-// it saves nothing against an idempotency key): an empty string for a
-// parameter that cannot be unset, a missing required parameter, a return_url
-// that is not a URL, and confirming a new intent with nothing to pay with.
+// validate refuses what Stripe refuses before a request runs (so it saves
+// nothing against an idempotency key): an empty string for a parameter that
+// cannot be unset, a missing or out-of-range amount, a value outside an
+// enumeration, a return_url that is not a URL, a confirm-only parameter
+// without confirm=true, and confirming a new intent with nothing to pay with.
 func validate(method, path string, values url.Values) map[string]any {
 	if method != http.MethodPost {
 		return nil
 	}
-	create := path == "/v1/payment_intents"
-	if m := actionPath.FindStringSubmatch(path); !create && (m == nil || m[2] != "confirm") {
+	create, action := path == "/v1/payment_intents", ""
+	if m := actionPath.FindStringSubmatch(path); m != nil {
+		action = m[2]
+	}
+	switch action {
+	case "capture":
+		if v, set := values["amount_to_capture"]; set {
+			if _, err := strconv.ParseInt(v[0], 10, 64); err != nil {
+				return invalidInteger("amount_to_capture", v[0])
+			}
+		}
+		return nil
+	case "cancel":
+		if v, set := values["cancellation_reason"]; set && !slices.Contains(cancellationReasons, v[0]) {
+			return invalidEnum("cancellation_reason", cancellationReasons)
+		}
+		return nil
+	}
+	if !create && action != "confirm" {
 		return nil
 	}
 	keys := make([]string, 0, len(values))
@@ -166,12 +232,22 @@ func validate(method, path string, values url.Values) map[string]any {
 		}
 	}
 	if create {
-		if amount, err := strconv.ParseInt(values.Get("amount"), 10, 64); err != nil || amount <= 0 {
-			return apiError("invalid_request_error", "parameter_missing", "amount", "Missing required param: amount.")
+		if e := validAmount(values); e != nil {
+			return e
 		}
 		if values.Get("currency") == "" {
 			return apiError("invalid_request_error", "parameter_missing", "currency", "Missing required param: currency.")
 		}
+		if values.Get("confirm") != "true" {
+			for _, name := range confirmOnly {
+				if hasParam(values, name) {
+					return apiError("invalid_request_error", "", name, fmt.Sprintf("You can only pass `%s` when `confirm` is `true`.", name))
+				}
+			}
+		}
+	}
+	if v, set := values["capture_method"]; set && !slices.Contains(captureMethods, v[0]) {
+		return invalidEnum("capture_method", captureMethods)
 	}
 	if _, set := values["return_url"]; set && !httpURL(values.Get("return_url")) {
 		return apiError("invalid_request_error", "url_invalid", "return_url", "Not a valid URL")
@@ -182,18 +258,59 @@ func validate(method, path string, values url.Values) map[string]any {
 	return nil
 }
 
+// validAmount checks amount as Stripe documents it: a whole number of the
+// currency's smallest unit, at least $0.50 for USD (other currencies' minimums
+// depend on conversion, so they are not checked) and at most eight digits.
+func validAmount(values url.Values) map[string]any {
+	raw, set := values["amount"]
+	if !set {
+		return apiError("invalid_request_error", "parameter_missing", "amount", "Missing required param: amount.")
+	}
+	amount, err := strconv.ParseInt(raw[0], 10, 64)
+	switch {
+	case err != nil:
+		return invalidInteger("amount", raw[0])
+	case strings.EqualFold(values.Get("currency"), "usd") && amount < minUSDAmount:
+		return apiError("invalid_request_error", "amount_too_small", "amount", "Amount must be at least $0.50 usd")
+	case amount < 1:
+		return apiError("invalid_request_error", "amount_too_small", "amount", "Amount must be at least 1.")
+	case amount > maxAmount:
+		return apiError("invalid_request_error", "amount_too_large", "amount", fmt.Sprintf("Amount must be no more than %d.", maxAmount))
+	}
+	return nil
+}
+
+// hasParam reports whether name was sent, alone or as a nested name[…].
+func hasParam(values url.Values, name string) bool {
+	for key := range values {
+		if key == name || strings.HasPrefix(key, name+"[") {
+			return true
+		}
+	}
+	return false
+}
+
+func invalidInteger(param, value string) map[string]any {
+	return apiError("invalid_request_error", "parameter_invalid_integer", param, "Invalid integer: "+value)
+}
+
+func invalidEnum(param string, allowed []string) map[string]any {
+	last := len(allowed) - 1
+	return apiError("invalid_request_error", "", param, fmt.Sprintf("Invalid %s: must be one of %s, or %s", param, strings.Join(allowed[:last], ", "), allowed[last]))
+}
+
 func httpURL(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
-func (a *API) create(params map[string]any) reply {
+func (a *API) create(params map[string]any, from origin) reply {
 	amount, _ := strconv.ParseInt(str(params["amount"]), 10, 64)
 	currency := str(params["currency"])
 	id := "pi_" + outbox.NewID(12)
 	captureMethod := str(params["capture_method"])
 	if captureMethod == "" {
-		captureMethod = "automatic"
+		captureMethod = "automatic_async" // Stripe's default
 	}
 	intent := Intent{
 		"id":                          id,
@@ -201,6 +318,11 @@ func (a *API) create(params map[string]any) reply {
 		"amount":                      amount,
 		"amount_capturable":           0,
 		"amount_received":             0,
+		"application":                 nil,
+		"application_fee_amount":      nil,
+		"automatic_payment_methods":   nil,
+		"canceled_at":                 nil,
+		"cancellation_reason":         nil,
 		"capture_method":              captureMethod,
 		"client_secret":               id + "_secret_" + outbox.NewID(12),
 		"confirmation_method":         "automatic",
@@ -213,27 +335,35 @@ func (a *API) create(params map[string]any) reply {
 		"livemode":                    false,
 		"metadata":                    withMetadata(nil, params["metadata"]),
 		"next_action":                 nil,
+		"on_behalf_of":                nil,
 		"payment_method":              nullable(params["payment_method"]),
 		"payment_method_types":        []string{"card"},
+		"processing":                  nil,
 		"receipt_email":               nullable(params["receipt_email"]),
 		"return_url":                  nullable(params["return_url"]),
+		"review":                      nil,
+		"setup_future_usage":          nil,
+		"shipping":                    nil,
+		"statement_descriptor":        nil,
 		"statement_descriptor_suffix": nullable(params["statement_descriptor_suffix"]),
 		"status":                      "requires_payment_method",
+		"transfer_data":               nil,
+		"transfer_group":              nil,
 	}
 	if intent["payment_method"] != nil {
 		intent["status"] = "requires_confirmation"
 	}
 	a.mu.Lock()
-	events := []event{{"payment_intent.created", clone(intent)}}
+	events := []Event{{Type: "payment_intent.created", Object: clone(intent)}}
 	var cardErr map[string]any
 	if str(params["confirm"]) == "true" {
-		var more []event
+		var more []Event
 		more, cardErr = a.confirmLocked(intent, params)
 		events = append(events, more...)
 	}
 	a.intents[id] = intent
 	a.order = append(a.order, id)
-	a.queueLocked(events)
+	a.queueLocked(events, from)
 	intent = clone(intent)
 	a.mu.Unlock()
 	a.changed()
@@ -246,49 +376,70 @@ func (a *API) create(params map[string]any) reply {
 
 // confirmLocked attempts the payment. It returns the events that causes and,
 // when the card fails, Stripe's card error.
-func (a *API) confirmLocked(intent Intent, params map[string]any) ([]event, map[string]any) {
+func (a *API) confirmLocked(intent Intent, params map[string]any) ([]Event, map[string]any) {
 	token, given := str(params["confirmation_token"]), str(params["payment_method"])
-	pm, source := str(intent["payment_method"]), token+given
+	pm, source := str(intent["payment_method"]), str(intent["payment_method"])
 	switch {
+	case given != "": // a payment_method in the request wins over the token's
+		pm, source = given, given
 	case token != "":
-		pm = "pm_" + outbox.NewID(12) // Stripe makes a payment method from the token
-	case given != "":
-		pm = given
-	default:
-		source = pm
+		pm, source = "pm_"+outbox.NewID(12), token // Stripe makes a payment method from the token
 	}
-	if v := str(params["return_url"]); v != "" {
-		intent["return_url"] = v
+	for _, key := range []string{"return_url", "capture_method", "receipt_email"} {
+		if v := str(params[key]); v != "" {
+			intent[key] = v
+		}
 	}
 	outcome := a.outcomeLocked(source)
 	if outcome == "3ds" {
 		intent["status"], intent["payment_method"] = "requires_action", pm
 		intent["next_action"] = map[string]any{"type": "redirect_to_url", "redirect_to_url": map[string]any{"url": "https://hooks.stripe.com/localaws/3ds", "return_url": intent["return_url"]}}
-		return []event{{"payment_intent.requires_action", clone(intent)}}, nil
+		return []Event{{Type: "payment_intent.requires_action", Object: clone(intent)}}, nil
 	}
 
+	card := testCard()
 	chargeID := "ch_" + outbox.NewID(12)
 	charge := Charge{
-		"id":              chargeID,
-		"object":          "charge",
-		"amount":          intent["amount"],
-		"amount_captured": 0,
-		"amount_refunded": 0,
-		"captured":        false,
-		"created":         time.Now().Unix(),
-		"currency":        intent["currency"],
-		"customer":        intent["customer"],
-		"description":     intent["description"],
-		"failure_code":    nil,
-		"failure_message": nil,
-		"livemode":        false,
-		"metadata":        intent["metadata"],
-		"outcome":         map[string]any{"network_status": "approved_by_network", "reason": nil, "risk_level": "normal", "seller_message": "Payment complete.", "type": "authorized"},
-		"paid":            true,
-		"payment_intent":  intent["id"],
-		"payment_method":  pm,
-		"refunded":        false,
-		"status":          "succeeded",
+		"id":                              chargeID,
+		"object":                          "charge",
+		"amount":                          intent["amount"],
+		"amount_captured":                 0,
+		"amount_refunded":                 0,
+		"application":                     nil,
+		"application_fee":                 nil,
+		"application_fee_amount":          nil,
+		"balance_transaction":             nil,
+		"billing_details":                 map[string]any{"address": map[string]any{"city": nil, "country": nil, "line1": nil, "line2": nil, "postal_code": nil, "state": nil}, "email": nil, "name": nil, "phone": nil},
+		"calculated_statement_descriptor": nil,
+		"captured":                        false,
+		"created":                         time.Now().Unix(),
+		"currency":                        intent["currency"],
+		"customer":                        intent["customer"],
+		"description":                     intent["description"],
+		"disputed":                        false,
+		"failure_balance_transaction":     nil,
+		"failure_code":                    nil,
+		"failure_message":                 nil,
+		"fraud_details":                   map[string]any{},
+		"livemode":                        false,
+		"metadata":                        intent["metadata"],
+		"on_behalf_of":                    nil,
+		"outcome":                         map[string]any{"network_status": "approved_by_network", "reason": nil, "risk_level": "normal", "seller_message": "Payment complete.", "type": "authorized"},
+		"paid":                            true,
+		"payment_intent":                  intent["id"],
+		"payment_method":                  pm,
+		"payment_method_details":          map[string]any{"type": "card", "card": card},
+		"receipt_email":                   intent["receipt_email"],
+		"receipt_number":                  nil,
+		"refunded":                        false,
+		"review":                          nil,
+		"shipping":                        nil,
+		"source_transfer":                 nil,
+		"statement_descriptor":            nil,
+		"statement_descriptor_suffix":     intent["statement_descriptor_suffix"],
+		"status":                          "succeeded",
+		"transfer_data":                   nil,
+		"transfer_group":                  nil,
 	}
 	a.charges[chargeID] = charge
 	intent["latest_charge"], intent["next_action"] = chargeID, nil
@@ -305,31 +456,45 @@ func (a *API) confirmLocked(intent Intent, params map[string]any) ([]event, map[
 		charge["failure_code"], charge["failure_message"] = failed.code, failed.message
 		charge["outcome"] = map[string]any{"network_status": "declined_by_network", "reason": reason, "risk_level": "normal", "seller_message": seller, "type": "issuer_declined"}
 		cardErr := apiError("card_error", failed.code, "", failed.message)
-		cardErr["charge"], cardErr["payment_method"] = chargeID, paymentMethod(pm)
+		cardErr["charge"], cardErr["payment_method"] = chargeID, paymentMethod(pm, card)
 		if failed.declineCode != "" {
 			cardErr["decline_code"] = failed.declineCode
 		}
 		// Stripe detaches the failed card; it stays on last_payment_error.
 		intent["status"], intent["payment_method"], intent["last_payment_error"] = "requires_payment_method", nil, cardErr
-		return []event{{"charge.failed", clone(charge)}, {"payment_intent.payment_failed", clone(intent)}}, cardErr
+		return []Event{{Type: "charge.failed", Object: clone(charge)}, {Type: "payment_intent.payment_failed", Object: clone(intent)}}, cardErr
 	}
 
 	intent["payment_method"], intent["last_payment_error"] = pm, nil
-	if intent["capture_method"] == "manual" {
+	switch intent["capture_method"] {
+	case "manual":
 		intent["status"], intent["amount_capturable"] = "requires_capture", intent["amount"]
-		return []event{{"charge.succeeded", clone(charge)}, {"payment_intent.amount_capturable_updated", clone(intent)}}, nil
+		return []Event{{Type: "charge.succeeded", Object: clone(charge)}, {Type: "payment_intent.amount_capturable_updated", Object: clone(intent)}}, nil
+	case "automatic_async":
+		// The capture finishes in the background: the charge has no balance
+		// transaction until a later charge.updated
+		// (https://docs.stripe.com/payments/payment-intents/asynchronous-capture).
+		charge["captured"], charge["amount_captured"] = true, intent["amount"]
+		intent["status"], intent["amount_received"] = "succeeded", intent["amount"]
+		events := []Event{{Type: "charge.succeeded", Object: clone(charge)}, {Type: "payment_intent.succeeded", Object: clone(intent)}}
+		charge["balance_transaction"] = "txn_" + outbox.NewID(12)
+		return append(events, Event{Type: "charge.updated", Object: clone(charge), PreviousAttributes: map[string]any{"balance_transaction": nil}}), nil
 	}
-	charge["captured"], charge["amount_captured"] = true, intent["amount"]
+	charge["captured"], charge["amount_captured"], charge["balance_transaction"] = true, intent["amount"], "txn_"+outbox.NewID(12)
 	intent["status"], intent["amount_received"] = "succeeded", intent["amount"]
-	return []event{{"charge.succeeded", clone(charge)}, {"payment_intent.succeeded", clone(intent)}}, nil
+	return []Event{{Type: "charge.succeeded", Object: clone(charge)}, {Type: "payment_intent.succeeded", Object: clone(intent)}}, nil
 }
 
 // outcomeLocked is what a confirmation does: the outcome SetNext chose, used
-// up here, else the first one the token or payment method names.
+// up here, else the outcome of a Stripe test payment method, else the first
+// one the token or payment method names.
 func (a *API) outcomeLocked(source string) string {
 	if next := a.next; next != "" {
 		a.next = ""
 		return next
+	}
+	if o, ok := testPaymentMethods[source]; ok {
+		return o
 	}
 	for _, o := range Outcomes {
 		if strings.Contains(source, o) {
@@ -339,16 +504,15 @@ func (a *API) outcomeLocked(source string) string {
 	return "succeed"
 }
 
-// paymentMethod is the card a confirmation used, as a card error shows it.
-// Every local card is a test Visa.
-func paymentMethod(id string) map[string]any {
-	return map[string]any{
-		"id":       id,
-		"object":   "payment_method",
-		"type":     "card",
-		"livemode": false,
-		"card":     map[string]any{"brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": time.Now().Year() + 3, "country": "US"},
-	}
+// testCard is the card every local confirmation uses: a test Visa.
+func testCard() map[string]any {
+	return map[string]any{"brand": "visa", "country": "US", "exp_month": 12, "exp_year": time.Now().Year() + 3, "funding": "credit", "last4": "4242", "network": "visa"}
+}
+
+// paymentMethod is the payment method a confirmation used, as a card error
+// shows it.
+func paymentMethod(id string, card map[string]any) map[string]any {
+	return map[string]any{"id": id, "object": "payment_method", "type": "card", "livemode": false, "card": card}
 }
 
 // SetNext makes the next confirmation have outcome, whatever its token.
@@ -382,6 +546,9 @@ func (a *API) update(id string, params map[string]any) reply {
 		if md, set := params["metadata"]; set {
 			intent["metadata"] = withMetadata(intent["metadata"], md)
 		}
+		// Any update clears the last payment error
+		// (https://docs.stripe.com/api/payment_intents/object#payment_intent_object-last_payment_error).
+		intent["last_payment_error"] = nil
 		intent = clone(intent)
 	}
 	a.mu.Unlock()
@@ -392,7 +559,7 @@ func (a *API) update(id string, params map[string]any) reply {
 	return reply{http.StatusOK, intent}
 }
 
-func (a *API) action(id, action string, params map[string]any) reply {
+func (a *API) action(id, action string, params map[string]any, from origin) reply {
 	a.mu.Lock()
 	intent, ok := a.intents[id]
 	if !ok {
@@ -401,55 +568,66 @@ func (a *API) action(id, action string, params map[string]any) reply {
 	}
 	status := intent["status"]
 	var (
-		events  []event
-		refusal string
+		events  []Event
+		refusal map[string]any
 		cardErr map[string]any
 	)
+	unexpected := func(message string) map[string]any {
+		return apiError("invalid_request_error", "payment_intent_unexpected_state", "", message)
+	}
 	switch action {
 	case "capture":
 		if status != "requires_capture" {
-			refusal = fmt.Sprintf("This PaymentIntent could not be captured because it has a status of %s. Only a PaymentIntent with one of the following statuses may be captured: requires_capture.", status)
+			refusal = unexpected(fmt.Sprintf("This PaymentIntent could not be captured because it has a status of %s. Only a PaymentIntent with one of the following statuses may be captured: requires_capture.", status))
 			break
 		}
-		received := intent["amount"]
+		capturable := whole(intent["amount_capturable"])
+		received := capturable
 		if v := str(params["amount_to_capture"]); v != "" {
-			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-				received = n
-			}
+			received, _ = strconv.ParseInt(v, 10, 64)
+		}
+		if received > capturable {
+			refusal = apiError("invalid_request_error", "amount_too_large", "amount_to_capture", fmt.Sprintf("The amount to capture (%d) must be less than or equal to the amount capturable (%d).", received, capturable))
+			break
 		}
 		intent["status"], intent["amount_capturable"], intent["amount_received"] = "succeeded", 0, received
 		if charge, ok := a.charges[str(intent["latest_charge"])]; ok {
-			charge["captured"], charge["amount_captured"] = true, received
-			events = append(events, event{"charge.captured", clone(charge)})
+			charge["captured"], charge["amount_captured"], charge["balance_transaction"] = true, received, "txn_"+outbox.NewID(12)
+			events = append(events, Event{Type: "charge.captured", Object: clone(charge)})
 		}
-		events = append(events, event{"payment_intent.succeeded", clone(intent)})
+		events = append(events, Event{Type: "payment_intent.succeeded", Object: clone(intent)})
 	case "cancel":
 		if status == "succeeded" || status == "canceled" {
-			refusal = fmt.Sprintf("You cannot cancel this PaymentIntent because it has a status of %s.", status)
+			refusal = unexpected(fmt.Sprintf("You cannot cancel this PaymentIntent because it has a status of %s.", status))
 			break
+		}
+		// Canceling a hold refunds what was capturable
+		// (https://docs.stripe.com/api/payment_intents/cancel).
+		if charge, ok := a.charges[str(intent["latest_charge"])]; ok && status == "requires_capture" {
+			charge["refunded"], charge["amount_refunded"] = true, intent["amount_capturable"]
+			events = append(events, Event{Type: "charge.refunded", Object: clone(charge)})
 		}
 		intent["status"], intent["amount_capturable"] = "canceled", 0
 		intent["cancellation_reason"] = nullable(params["cancellation_reason"])
 		intent["canceled_at"] = time.Now().Unix()
-		events = []event{{"payment_intent.canceled", clone(intent)}}
+		events = append(events, Event{Type: "payment_intent.canceled", Object: clone(intent)})
 	case "confirm":
 		if status != "requires_payment_method" && status != "requires_confirmation" && status != "requires_action" {
-			refusal = fmt.Sprintf("This PaymentIntent's status is %s, so it cannot be confirmed.", status)
+			refusal = unexpected(fmt.Sprintf("This PaymentIntent's status is %s, so it cannot be confirmed.", status))
 			break
 		}
 		if str(params["confirmation_token"]) == "" && str(params["payment_method"]) == "" && str(intent["payment_method"]) == "" {
-			refusal = missingPaymentMethod
+			refusal = unexpected(missingPaymentMethod)
 			break
 		}
 		events, cardErr = a.confirmLocked(intent, params)
 	}
-	a.queueLocked(events)
+	a.queueLocked(events, from)
 	intent = clone(intent)
 	a.mu.Unlock()
-	if refusal != "" {
-		e := apiError("invalid_request_error", "payment_intent_unexpected_state", "", refusal)
-		e["payment_intent"] = intent
-		return failure(http.StatusBadRequest, e)
+	if refusal != nil {
+		refusal["payment_intent"] = intent
+		return failure(http.StatusBadRequest, refusal)
 	}
 	a.changed()
 	logx.Printf("stripe", "PaymentIntent %s %s → %s", id, action, intent["status"])
@@ -460,10 +638,14 @@ func (a *API) action(id, action string, params map[string]any) reply {
 }
 
 // queueLocked passes events to OnEvent in a goroutine, after any still
-// waiting, so a request's events never overtake an earlier request's.
-func (a *API) queueLocked(events []event) {
+// waiting, so a request's events never overtake an earlier request's. Each
+// names the request that caused it, as Stripe's do.
+func (a *API) queueLocked(events []Event, from origin) {
 	if a.OnEvent == nil || len(events) == 0 {
 		return
+	}
+	for i := range events {
+		events[i].RequestID, events[i].IdempotencyKey = from.requestID, from.idempotencyKey
 	}
 	a.queue = append(a.queue, events...)
 	if !a.sending {
@@ -484,7 +666,7 @@ func (a *API) deliver() {
 		}
 		a.mu.Unlock()
 		for _, e := range batch {
-			a.OnEvent(e.kind, e.object)
+			a.OnEvent(e)
 		}
 	}
 }
@@ -503,8 +685,8 @@ const keyLifetime = 24 * time.Hour
 
 // idempotent runs a keyed POST once and answers repeats with the same
 // parameters from that run. A repeat that arrives while the first is still
-// running waits for it: Stripe answers 409 and the SDKs retry, to the same
-// effect.
+// running gets a 409 that is not saved, so the SDKs' retry later gets the
+// first answer (https://docs.stripe.com/api/idempotent_requests).
 func (a *API) idempotent(w http.ResponseWriter, key, fingerprint string, run func() reply) {
 	w.Header().Set("Idempotency-Key", key)
 	a.keysMu.Lock()
@@ -530,7 +712,12 @@ func (a *API) idempotent(w http.ResponseWriter, key, fingerprint string, run fun
 		send(w, failure(http.StatusBadRequest, apiError("idempotency_error", "", "", "Keys for idempotent requests can only be used with the same parameters they were first used with. Try using a key other than '"+key+"' if you meant to execute a different request.")))
 		return
 	}
-	<-first.done
+	select {
+	case <-first.done:
+	default:
+		send(w, failure(http.StatusConflict, apiError("invalid_request_error", "idempotency_key_in_use", "", "There is currently another in-progress request using this idempotency key. Try again later.")))
+		return
+	}
 	w.Header().Set("Idempotent-Replayed", "true")
 	write(w, first.status, first.body)
 }
@@ -738,6 +925,19 @@ func str(v any) string {
 	return s
 }
 
+// whole reads an amount, which is a float64 once restored from JSON.
+func whole(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
+}
+
 func nullable(v any) any {
 	if s, ok := v.(string); ok && s != "" {
 		return s
@@ -789,7 +989,6 @@ func send(w http.ResponseWriter, r reply) { write(w, r.status, r.encode()) }
 
 func write(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Request-Id", "req_"+outbox.NewID(8))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -174,9 +175,18 @@ func (b *Bus) RunNow(ctx context.Context, function string) ([]*lambda.Result, er
 	return results, nil
 }
 
-// Matches applies an EventBridge event pattern to an event.
+// Matches applies an EventBridge event pattern to an event, with the
+// comparison operators EventBridge documents
+// (https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-create-pattern-operators.html).
 func Matches(pattern map[string]any, event map[string]any) bool {
 	for key, want := range pattern {
+		if key == "$or" {
+			alternatives, _ := want.([]any)
+			if !matchesOneOf(alternatives, event) {
+				return false
+			}
+			continue
+		}
 		value, present := event[key]
 		switch w := want.(type) {
 		case map[string]any:
@@ -195,6 +205,15 @@ func Matches(pattern map[string]any, event map[string]any) bool {
 	return true
 }
 
+func matchesOneOf(alternatives []any, event map[string]any) bool {
+	for _, alternative := range alternatives {
+		if p, ok := alternative.(map[string]any); ok && Matches(p, event) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesAny(options []any, value any, present bool) bool {
 	values := []any{value}
 	if list, ok := value.([]any); ok {
@@ -203,7 +222,9 @@ func matchesAny(options []any, value any, present bool) bool {
 	for _, option := range options {
 		if rule, ok := option.(map[string]any); ok {
 			if exists, ok := rule["exists"].(bool); ok {
-				if exists == present {
+				// exists only sees leaf nodes; an object is not one.
+				_, isObject := value.(map[string]any)
+				if (exists && present && !isObject) || (!exists && !present) {
 					return true
 				}
 				continue
@@ -221,29 +242,12 @@ func matchesAny(options []any, value any, present bool) bool {
 	return false
 }
 
+var stringOps = []string{"prefix", "suffix", "equals-ignore-case", "wildcard"}
+
 func matchOne(option, value any) bool {
 	rule, isRule := option.(map[string]any)
 	if !isRule {
 		return equal(option, value)
-	}
-	s, isString := value.(string)
-	if prefix, ok := rule["prefix"]; ok {
-		if p, ok := prefix.(string); ok {
-			return isString && strings.HasPrefix(s, p)
-		}
-		if m, ok := prefix.(map[string]any); ok {
-			p, _ := m["equals-ignore-case"].(string)
-			return isString && strings.HasPrefix(strings.ToLower(s), strings.ToLower(p))
-		}
-	}
-	if suffix, ok := rule["suffix"].(string); ok {
-		return isString && strings.HasSuffix(s, suffix)
-	}
-	if v, ok := rule["equals-ignore-case"].(string); ok {
-		return isString && strings.EqualFold(s, v)
-	}
-	if pattern, ok := rule["wildcard"].(string); ok {
-		return isString && wildcard(pattern, s)
 	}
 	if but, ok := rule["anything-but"]; ok {
 		switch b := but.(type) {
@@ -274,6 +278,52 @@ func matchOne(option, value any) bool {
 		}
 		return true
 	}
+	if cidr, ok := rule["cidr"].(string); ok {
+		s, _ := value.(string)
+		_, network, err := net.ParseCIDR(cidr)
+		ip := net.ParseIP(s)
+		return err == nil && ip != nil && network.Contains(ip)
+	}
+	s, isString := value.(string)
+	for _, op := range stringOps {
+		if operand, ok := rule[op]; ok {
+			return isString && stringOp(op, operand, s)
+		}
+	}
+	return false
+}
+
+// stringOp applies a string operator. Its operand is a string, a list of
+// strings (as anything-but takes them), or, for prefix and suffix,
+// {"equals-ignore-case": string}.
+func stringOp(op string, operand any, s string) bool {
+	switch o := operand.(type) {
+	case []any:
+		for _, x := range o {
+			if stringOp(op, x, s) {
+				return true
+			}
+		}
+	case map[string]any:
+		v, ok := o["equals-ignore-case"].(string)
+		switch {
+		case ok && op == "prefix":
+			return strings.HasPrefix(strings.ToLower(s), strings.ToLower(v))
+		case ok && op == "suffix":
+			return strings.HasSuffix(strings.ToLower(s), strings.ToLower(v))
+		}
+	case string:
+		switch op {
+		case "prefix":
+			return strings.HasPrefix(s, o)
+		case "suffix":
+			return strings.HasSuffix(s, o)
+		case "equals-ignore-case":
+			return strings.EqualFold(s, o)
+		case "wildcard":
+			return wildcard(o, s)
+		}
+	}
 	return false
 }
 
@@ -297,10 +347,26 @@ func equal(a, b any) bool {
 	return fmt.Sprint(a) == fmt.Sprint(b) && fmt.Sprintf("%T", a) == fmt.Sprintf("%T", b)
 }
 
+// wildcard matches s against pattern, where * stands for any run of
+// characters and \* and \\ for a literal * and \.
 func wildcard(pattern, s string) bool {
-	parts := strings.Split(pattern, "*")
+	var parts []string
+	var part strings.Builder
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case c == '\\' && i+1 < len(pattern) && (pattern[i+1] == '*' || pattern[i+1] == '\\'):
+			part.WriteByte(pattern[i+1])
+			i++
+		case c == '*':
+			parts = append(parts, part.String())
+			part.Reset()
+		default:
+			part.WriteByte(c)
+		}
+	}
+	parts = append(parts, part.String())
 	if len(parts) == 1 {
-		return pattern == s
+		return parts[0] == s
 	}
 	if !strings.HasPrefix(s, parts[0]) {
 		return false

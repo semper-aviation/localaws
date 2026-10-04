@@ -3,12 +3,14 @@ package outbox_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/logx"
@@ -69,6 +71,15 @@ func TestSlack(t *testing.T) {
 			{"a section over 3000 characters", `[{"type":"divider"},{"type":"section","text":{"type":"mrkdwn","text":"` + strings.Repeat("s", 3001) + `"}}]`, "must be less than 3001 characters [json-pointer:/blocks/1/text/text]"},
 			{"an empty section", `[{"type":"section","text":{"type":"mrkdwn","text":""}}]`, "must be more than 0 characters [json-pointer:/blocks/0/text/text]"},
 			{"more than 50 blocks", "[" + strings.TrimSuffix(strings.Repeat(`{"type":"divider"},`, 51), ",") + "]", "no more than 50 items allowed [json-pointer:/blocks]"},
+			{"a section with neither text nor fields", `[{"type":"section"}]`, "missing required field: text [json-pointer:/blocks/0]"},
+			{"a section with more than 10 fields", `[{"type":"section","fields":[` + strings.TrimSuffix(strings.Repeat(`{"type":"mrkdwn","text":"f"},`, 11), ",") + `]}]`, "no more than 10 items allowed [json-pointer:/blocks/0/fields]"},
+			{"a section field over 2000 characters", `[{"type":"section","fields":[{"type":"mrkdwn","text":"` + strings.Repeat("f", 2001) + `"}]}]`, "must be less than 2001 characters [json-pointer:/blocks/0/fields/0/text]"},
+			{"a header with mrkdwn text", `[{"type":"header","text":{"type":"mrkdwn","text":"*Trip*"}}]`, "must be a valid enum value [json-pointer:/blocks/0/text/type]"},
+			{"a header with empty text", `[{"type":"header","text":{"type":"plain_text","text":""}}]`, "must be more than 0 characters [json-pointer:/blocks/0/text/text]"},
+			{"a context block with no elements", `[{"type":"context","elements":[]}]`, "missing required field: elements [json-pointer:/blocks/0]"},
+			{"a context block with more than 10 elements", `[{"type":"context","elements":[` + strings.TrimSuffix(strings.Repeat(`{"type":"mrkdwn","text":"c"},`, 11), ",") + `]}]`, "no more than 10 items allowed [json-pointer:/blocks/0/elements]"},
+			{"a context element over 3000 characters", `[{"type":"context","elements":[{"type":"plain_text","text":"` + strings.Repeat("c", 3001) + `"}]}]`, "must be less than 3001 characters [json-pointer:/blocks/0/elements/0/text]"},
+			{"a block_id over 255 characters", `[{"type":"divider","block_id":"` + strings.Repeat("b", 256) + `"}]`, "must be less than 256 characters [json-pointer:/blocks/0/block_id]"},
 		}
 		for _, c := range cases {
 			before := len(store.List(outbox.Slack, 0))
@@ -83,16 +94,46 @@ func TestSlack(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects a message with no text or blocks", func(t *testing.T) {
-		_, out := serve(api, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"ops"}`)
-		if out["error"] != "no_text" {
+	t.Run("accepts a section whose fields stand in for its text", func(t *testing.T) {
+		blocks := `[{"type":"section","fields":[{"type":"mrkdwn","text":"*Tail*"},{"type":"plain_text","text":"N123AB"}]}]`
+		_, out := serve(api, "POST", "/_slack/api/chat.postMessage", "application/x-www-form-urlencoded", url.Values{"channel": {"ops"}, "blocks": {blocks}}.Encode())
+		if out["ok"] != true {
 			t.Fatalf("%v", out)
 		}
 	})
 
-	t.Run("in strict mode answers channel_not_found and not_in_channel", func(t *testing.T) {
-		strict := slack.New(outbox.New(10), []slack.Channel{{Name: "ops"}, {Name: "finance", NotMember: true}}, true)
-		for channel, want := range map[string]any{"ops": true, "#nowhere": "channel_not_found", "finance": "not_in_channel"} {
+	t.Run("refuses messages Slack would refuse", func(t *testing.T) {
+		cases := []struct {
+			name, body, want string
+		}{
+			{"no text or blocks", `{"channel":"ops"}`, "no_text"},
+			{"blocks that are not an array", `{"channel":"ops","blocks":{"type":"divider"}}`, "invalid_blocks_format"},
+			{"more than 100 attachments", `{"channel":"ops","attachments":[` + strings.TrimSuffix(strings.Repeat(`{"text":"a"},`, 101), ",") + `]}`, "too_many_attachments"},
+		}
+		for _, c := range cases {
+			before := len(store.List(outbox.Slack, 0))
+			_, out := serve(api, "POST", "/_slack/api/chat.postMessage", "application/json", c.body)
+			if out["ok"] != false || out["error"] != c.want {
+				t.Errorf("%s: %v", c.name, out)
+			}
+			if len(store.List(outbox.Slack, 0)) != before {
+				t.Errorf("%s: captured a refused message", c.name)
+			}
+		}
+	})
+
+	t.Run("truncates text over 40000 characters instead of refusing it", func(t *testing.T) {
+		_, out := serve(api, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"ops","text":"`+strings.Repeat("é", 40001)+`"}`)
+		message, _ := out["message"].(map[string]any)
+		text, _ := message["text"].(string)
+		if out["ok"] != true || len([]rune(text)) != 40000 {
+			t.Fatalf("ok %v, %d characters", out["ok"], len([]rune(text)))
+		}
+	})
+
+	t.Run("in strict mode answers channel_not_found, not_in_channel and is_archived", func(t *testing.T) {
+		strict := slack.New(outbox.New(10), []slack.Channel{{Name: "ops"}, {Name: "finance", NotMember: true}, {Name: "old-ops", Archived: true}}, true)
+		for channel, want := range map[string]any{"ops": true, "#nowhere": "channel_not_found", "finance": "not_in_channel", "old-ops": "is_archived"} {
 			_, out := serve(strict, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"`+channel+`","text":"x"}`)
 			got := out["ok"]
 			if got != true {
@@ -101,6 +142,65 @@ func TestSlack(t *testing.T) {
 			if got != want {
 				t.Errorf("%s: %v", channel, out)
 			}
+		}
+	})
+
+	t.Run("pages conversations.list", func(t *testing.T) {
+		paged := slack.New(outbox.New(10), []slack.Channel{{Name: "alpha"}, {Name: "bravo", Archived: true}, {Name: "charlie"}}, false)
+		list := func(form url.Values) map[string]any {
+			_, out := serve(paged, "POST", "/_slack/api/conversations.list", "application/x-www-form-urlencoded", form.Encode())
+			return out
+		}
+		names := func(out map[string]any) string {
+			var got []string
+			for _, c := range out["channels"].([]any) {
+				got = append(got, c.(map[string]any)["name"].(string))
+			}
+			return strings.Join(got, ",")
+		}
+
+		first := list(url.Values{"limit": {"2"}})
+		cursor := first["response_metadata"].(map[string]any)["next_cursor"].(string)
+		if names(first) != "alpha,bravo" || cursor == "" {
+			t.Fatalf("first page %v", first)
+		}
+		second := list(url.Values{"limit": {"2"}, "cursor": {cursor}})
+		if names(second) != "charlie" || second["response_metadata"].(map[string]any)["next_cursor"] != "" {
+			t.Fatalf("second page %v", second)
+		}
+		// exclude_archived filters the page after it is taken.
+		if got := names(list(url.Values{"limit": {"2"}, "exclude_archived": {"true"}})); got != "alpha" {
+			t.Fatalf("excluding archived: %s", got)
+		}
+		for _, c := range []struct{ name, form, want string }{
+			{"a cursor it did not hand out", "cursor=bm90LWEtY3Vyc29y", "invalid_cursor"},
+			{"a limit that is not a number", "limit=lots", "invalid_limit"},
+		} {
+			_, out := serve(paged, "POST", "/_slack/api/conversations.list", "application/x-www-form-urlencoded", c.form)
+			if out["error"] != c.want {
+				t.Errorf("%s: %v", c.name, out)
+			}
+		}
+	})
+
+	t.Run("requires a length to hand out an upload URL", func(t *testing.T) {
+		_, out := serve(api, "POST", "/_slack/api/files.getUploadURLExternal", "application/x-www-form-urlencoded", url.Values{"filename": {"dlq.json"}}.Encode())
+		if out["ok"] != false || out["error"] != "invalid_arguments" {
+			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("keeps an upload whose share was refused", func(t *testing.T) {
+		strict := slack.New(outbox.New(10), []slack.Channel{{ID: "C0OPS0000A", Name: "ops"}, {ID: "C0FIN0000A", Name: "finance", NotMember: true}}, true)
+		_, step1 := serve(strict, "POST", "/_slack/api/files.getUploadURLExternal", "application/x-www-form-urlencoded", url.Values{"filename": {"a.txt"}, "length": {"1"}}.Encode())
+		fileID := step1["file_id"].(string)
+		serve(strict, "POST", strings.TrimPrefix(step1["upload_url"].(string), "http://example.com"), "application/octet-stream", "a")
+		files := `[{"id":"` + fileID + `"}]`
+
+		_, refused := serve(strict, "POST", "/_slack/api/files.completeUploadExternal", "application/x-www-form-urlencoded", url.Values{"files": {files}, "channel_id": {"C0FIN0000A"}}.Encode())
+		_, shared := serve(strict, "POST", "/_slack/api/files.completeUploadExternal", "application/x-www-form-urlencoded", url.Values{"files": {files}, "channel_id": {"C0OPS0000A"}}.Encode())
+		if refused["error"] != "not_in_channel" || shared["ok"] != true {
+			t.Fatalf("refused %v, then %v", refused, shared)
 		}
 	})
 
@@ -165,12 +265,51 @@ func TestTwilio(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects a To number Twilio cannot route", func(t *testing.T) {
-		rec, out := send(url.Values{"To": {"555-0100"}, "From": {"+15005550001"}, "Body": {"hi"}})
-		if rec.Code != 400 || out["code"] != float64(21211) {
-			t.Fatalf("%d %v", rec.Code, out)
+	t.Run("a Messaging Service send from one of its numbers starts queued", func(t *testing.T) {
+		_, out := send(url.Values{"To": {"+15005550006"}, "MessagingServiceSid": {"MG0000000000000000000000000000000"}, "From": {"+15005550007"}, "Body": {"hi"}})
+		if out["status"] != "queued" || out["from"] != "+15005550007" || out["messaging_service_sid"] != "MG0000000000000000000000000000000" {
+			t.Fatalf("%v", out)
 		}
 	})
+
+	t.Run("reports queued, sent and delivered for a Messaging Service send, sent and delivered otherwise", func(t *testing.T) {
+		service := strings.Join(twilio.DeliveryCallbacks(outbox.Item{Meta: map[string]string{"status": "accepted"}}), ",")
+		number := strings.Join(twilio.DeliveryCallbacks(outbox.Item{Meta: map[string]string{"status": "queued"}}), ",")
+		if service != "queued,sent,delivered" || number != "sent,delivered" {
+			t.Fatalf("Messaging Service %s, number %s", service, number)
+		}
+	})
+
+	rejections := []struct {
+		name string
+		form url.Values
+		code float64
+	}{
+		{"no To", url.Values{"From": {"+15005550006"}, "Body": {"hi"}}, 21604},
+		{"no From or MessagingServiceSid", url.Values{"To": {"+15005550006"}, "Body": {"hi"}}, 21603},
+		{"no Body, MediaUrl or ContentSid", url.Values{"To": {"+15005550006"}, "From": {"+15005550006"}}, 21602},
+		{"a To Twilio cannot route", url.Values{"To": {"555-0100"}, "From": {"+15005550006"}, "Body": {"hi"}}, 21211},
+		{"a Body over 1600 characters", url.Values{"To": {"+15005550006"}, "From": {"+15005550006"}, "Body": {strings.Repeat("b", 1601)}}, 21617},
+		{"ContentVariables that are not JSON", url.Values{"To": {"+15005550006"}, "From": {"MG0000000000000000000000000000000"}, "ContentSid": {"HX1"}, "ContentVariables": {"{1:Ada}"}}, 21656},
+		// Twilio's magic test numbers.
+		{"the invalid test number", url.Values{"To": {"+15005550001"}, "From": {"+15005550006"}, "Body": {"hi"}}, 21211},
+		{"the unroutable test number", url.Values{"To": {"+15005550002"}, "From": {"+15005550006"}, "Body": {"hi"}}, 21612},
+		{"the test number without international permission", url.Values{"To": {"+15005550003"}, "From": {"+15005550006"}, "Body": {"hi"}}, 21408},
+		{"the unsubscribed test number", url.Values{"To": {"+15005550004"}, "From": {"MG0000000000000000000000000000000"}, "ContentSid": {"HX1"}}, 21610},
+		{"the test number that cannot receive SMS", url.Values{"To": {"+15005550009"}, "From": {"+15005550006"}, "Body": {"hi"}}, 21614},
+	}
+	for _, c := range rejections {
+		t.Run("rejects "+c.name, func(t *testing.T) {
+			before := len(store.List(outbox.SMS, 0))
+			rec, out := send(c.form)
+			if rec.Code != 400 || out["code"] != c.code || out["status"] != float64(400) || out["more_info"] != fmt.Sprintf("https://www.twilio.com/docs/errors/%d", int(c.code)) {
+				t.Fatalf("%d %v", rec.Code, out)
+			}
+			if len(store.List(outbox.SMS, 0)) != before {
+				t.Fatal("captured a rejected message")
+			}
+		})
+	}
 
 	cases := []struct {
 		number, country, e164, national, problem string
@@ -178,6 +317,7 @@ func TestTwilio(t *testing.T) {
 		{"5555550100", "US", "+15555550100", "(555) 555-0100", ""},
 		{"(555) 555-0100", "US", "+15555550100", "(555) 555-0100", ""},
 		{"15555550100", "US", "+15555550100", "(555) 555-0100", ""},
+		{"5555550100", "CA", "+15555550100", "(555) 555-0100", ""},
 		{"+447700900123", "", "+447700900123", "+447700900123", ""},
 		{"555-0100", "US", "", "", "TOO_SHORT"},
 		{"+1 555 0100", "US", "", "", "TOO_SHORT"},
@@ -188,15 +328,37 @@ func TestTwilio(t *testing.T) {
 	}
 	for _, c := range cases {
 		_, got := serve(api, "GET", "/_twilio/lookups/v2/PhoneNumbers/"+url.PathEscape(c.number)+"?CountryCode="+c.country, "", "")
+		if _, ok := got["sms_pumping_risk"]; !ok {
+			t.Errorf("lookup %q: a field is missing: %v", c.number, got)
+		}
 		if c.problem == "" {
-			if got["valid"] != true || got["phone_number"] != c.e164 || got["national_format"] != c.national {
+			if got["valid"] != true || got["phone_number"] != c.e164 || got["national_format"] != c.national || got["validation_errors"] != nil {
 				t.Errorf("lookup %q: %v", c.number, got)
 			}
 			continue
 		}
 		errs, _ := got["validation_errors"].([]any)
-		if got["valid"] != false || len(errs) != 1 || errs[0] != c.problem {
+		if got["valid"] != false || len(errs) != 1 || errs[0] != c.problem || got["phone_number"] != c.number {
 			t.Errorf("lookup %q: %v, want %s", c.number, got, c.problem)
+		}
+		if got["country_code"] != nil || got["calling_country_code"] != nil || got["national_format"] != nil {
+			t.Errorf("lookup %q: an invalid number has a country or national format: %v", c.number, got)
+		}
+	}
+
+	countries := []struct {
+		number, country string
+		code, calling   any
+	}{
+		{"5555550100", "US", "US", "1"},
+		{"5555550100", "CA", "CA", "1"},
+		{"+15555550100", "GB", "US", "1"},
+		{"+447700900123", "GB", "GB", nil},
+	}
+	for _, c := range countries {
+		_, got := serve(api, "GET", "/_twilio/lookups/v2/PhoneNumbers/"+url.PathEscape(c.number)+"?CountryCode="+c.country, "", "")
+		if got["country_code"] != c.code || got["calling_country_code"] != c.calling {
+			t.Errorf("lookup %q in %s: country %v, calling code %v", c.number, c.country, got["country_code"], got["calling_country_code"])
 		}
 	}
 }
@@ -239,12 +401,79 @@ func TestSendGrid(t *testing.T) {
 		})
 	}
 
+	// A send that passes every check, varied one field at a time below.
+	const from, to, plain = `"from":{"email":"support@example.test"}`, `"personalizations":[{"to":[{"email":"a@example.test"}]}]`, `"content":[{"type":"text/plain","value":"x"}]`
+	mail := func(fields ...string) string { return "{" + strings.Join(fields, ",") + "}" }
+	tooLate := fmt.Sprint(time.Now().Add(73 * time.Hour).Unix())
+	thousandAndOne := make([]string, 1001)
+	for i := range thousandAndOne {
+		thousandAndOne[i] = fmt.Sprintf(`{"email":"r%d@example.test"}`, i)
+	}
+
+	refusals := []struct {
+		name, body, field string
+	}{
+		{"no subject and no template", mail(from, to, plain), "subject"},
+		{"more than 1000 recipients", mail(from, `"personalizations":[{"to":[`+strings.Join(thousandAndOne, ",")+`]}]`, `"subject":"s"`, plain), "personalizations"},
+		{"an empty content value", mail(from, to, `"subject":"s"`, `"content":[{"type":"text/html","value":""}]`), "content.0.value"},
+		{"text/html before text/plain", mail(from, to, `"subject":"s"`, `"content":[{"type":"text/html","value":"<p>x</p>"},{"type":"text/plain","value":"x"}]`), "content.1.type"},
+		{"more than 10 categories", mail(from, to, `"subject":"s"`, plain, `"categories":["1","2","3","4","5","6","7","8","9","10","11"]`), "categories"},
+		{"a category over 255 characters", mail(from, to, `"subject":"s"`, plain, `"categories":["`+strings.Repeat("c", 256)+`"]`), "categories"},
+		{"a category given twice", mail(from, to, `"subject":"s"`, plain, `"categories":["quotes","quotes"]`), "categories"},
+		{"a non-ASCII category", mail(from, to, `"subject":"s"`, plain, `"categories":["café"]`), "categories"},
+		{"empty custom_args", mail(from, to, `"subject":"s"`, plain, `"custom_args":{}`), "custom_args"},
+		{"empty personalization custom_args", mail(from, `"personalizations":[{"to":[{"email":"a@example.test"}],"custom_args":{}}]`, `"subject":"s"`, plain), "personalizations.0.custom_args"},
+		{"a send_at more than 72 hours ahead", mail(from, to, `"subject":"s"`, plain, `"send_at":`+tooLate), "send_at"},
+		{"a personalization send_at more than 72 hours ahead", mail(from, `"personalizations":[{"to":[{"email":"a@example.test"}],"send_at":`+tooLate+`}]`, `"subject":"s"`, plain), "personalizations.0.send_at"},
+		{"both reply_to and reply_to_list", mail(from, to, `"subject":"s"`, plain, `"reply_to":{"email":"r@example.test"}`, `"reply_to_list":[{"email":"q@example.test"}]`), "reply_to_list"},
+		{"an attachment that is not base64", mail(from, to, `"subject":"s"`, plain, `"attachments":[{"content":"not base64!","filename":"a.pdf"}]`), "attachments.0.content"},
+		{"an attachment with no filename", mail(from, to, `"subject":"s"`, plain, `"attachments":[{"content":"JVBERi0="}]`), "attachments.0.filename"},
+		{"an attachment disposition other than inline or attachment", mail(from, to, `"subject":"s"`, plain, `"attachments":[{"content":"JVBERi0=","filename":"a.pdf","disposition":"download"}]`), "attachments.0.disposition"},
+	}
+	for _, c := range refusals {
+		t.Run("refuses "+c.name, func(t *testing.T) {
+			before := len(store.List(outbox.Mail, 0))
+			rec, out := serve(api, "POST", "/v3/mail/send", "application/json", c.body)
+			errs, _ := out["errors"].([]any)
+			if rec.Code != 400 || len(errs) != 1 || errs[0].(map[string]any)["field"] != c.field {
+				t.Fatalf("%d %v", rec.Code, out)
+			}
+			if len(store.List(outbox.Mail, 0)) != before {
+				t.Fatal("caught a refused send")
+			}
+		})
+	}
+
+	accepted := []struct {
+		name, body string
+	}{
+		{"no message subject when every personalization has one", mail(from, `"personalizations":[{"to":[{"email":"a@example.test"}],"subject":"one"},{"to":[{"email":"b@example.test"}],"subject":"two"}]`, plain)},
+		{"text/plain, then text/html, then another type", mail(from, to, `"subject":"s"`, `"content":[{"type":"text/plain","value":"x"},{"type":"text/html","value":"<p>x</p>"},{"type":"text/calendar","value":"BEGIN:VCALENDAR"}]`)},
+		{"a base64 attachment shown inline", mail(from, to, `"subject":"s"`, plain, `"attachments":[{"content":"JVBERi0=","filename":"a.pdf","disposition":"inline","content_id":"logo"}]`)},
+		{"a send_at within 72 hours", mail(from, to, `"subject":"s"`, plain, `"send_at":`+fmt.Sprint(time.Now().Add(71*time.Hour).Unix()))},
+	}
+	for _, c := range accepted {
+		t.Run("accepts "+c.name, func(t *testing.T) {
+			if rec, _ := serve(api, "POST", "/v3/mail/send", "application/json", c.body); rec.Code != 202 {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+
+	t.Run("answers 413 for a send over 30MB", func(t *testing.T) {
+		rec, _ := serve(api, "POST", "/v3/mail/send", "application/json", strings.Repeat(" ", 30*1024*1024+1))
+		if rec.Code != 413 {
+			t.Fatalf("%d", rec.Code)
+		}
+	})
+
 	verdicts := map[string]string{
 		"ops@example.com":         "Valid",
 		"invalid.person@acme.com": "Invalid",
 		"someone@acme.invalid":    "Invalid",
 		"someone@localhost":       "Invalid",
 		"no-at-sign":              "Invalid",
+		"risky.person@acme.com":   "Risky",
 	}
 	for email, want := range verdicts {
 		_, out := serve(api, "POST", "/v3/validations/email", "application/json", `{"email":"`+email+`"}`)
@@ -252,12 +481,34 @@ func TestSendGrid(t *testing.T) {
 			t.Errorf("%s: verdict %v, want %s", email, got, want)
 		}
 	}
+
+	t.Run("answers email validation with the documented result fields", func(t *testing.T) {
+		validate := func(body string) (map[string]any, map[string]any) {
+			var out struct {
+				Result map[string]any `json:"result"`
+			}
+			rec, _ := serve(api, "POST", "/v3/validations/email", "application/json", body)
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			checks, _ := out.Result["checks"].(map[string]any)
+			domain, _ := checks["domain"].(map[string]any)
+			return out.Result, domain
+		}
+		result, domain := validate(`{"email":"Pilot@Acme.com","source":"signup"}`)
+		if result["local"] != "Pilot" || result["host"] != "Acme.com" || result["source"] != "signup" || domain["has_valid_address_syntax"] != true || domain["has_mx_or_a_record"] != true {
+			t.Fatalf("%v", result)
+		}
+		result, domain = validate(`{"email":"no-at-sign"}`)
+		if _, ok := result["source"]; ok || domain["has_valid_address_syntax"] != false {
+			t.Fatalf("%v", result)
+		}
+	})
 }
 
 func TestPush(t *testing.T) {
 	logx.SetQuiet(true)
 	store := outbox.New(10)
-	_, out := serve(&push.API{Outbox: store}, "POST", "/_push/send-multicast", "application/json",
+	api := &push.API{Outbox: store}
+	_, out := serve(api, "POST", "/_push/send-multicast", "application/json",
 		`{"tokens":["device-1","invalid-2","invalid-argument-3","mismatched-4","internal-error-5"],"notification":{"title":"Empty leg","body":"KTEB → KPBI"}}`)
 	responses := out["responses"].([]any)
 	if out["successCount"] != float64(1) || out["failureCount"] != float64(4) || responses[0].(map[string]any)["success"] != true {
@@ -273,6 +524,43 @@ func TestPush(t *testing.T) {
 	if item, _ := store.Find(outbox.Push, "latest"); item.Subject != "Empty leg — KTEB → KPBI" {
 		t.Fatalf("%+v", item)
 	}
+
+	tokens := make([]string, 501)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf(`"device-%d"`, i)
+	}
+	refusals := []struct {
+		name, body, want string
+	}{
+		{"no tokens", `{"tokens":[],"notification":{"title":"t"}}`, "messaging/invalid-argument"},
+		{"more than 500 tokens", `{"tokens":[` + strings.Join(tokens, ",") + `],"notification":{"title":"t"}}`, "messaging/invalid-argument"},
+		{"a data value that is not a string", `{"tokens":["device-1"],"data":{"quoteId":42}}`, "messaging/invalid-payload"},
+	}
+	for _, c := range refusals {
+		t.Run("refuses "+c.name, func(t *testing.T) {
+			before := len(store.List(outbox.Push, 0))
+			rec, out := serve(api, "POST", "/_push/send-multicast", "application/json", c.body)
+			if message, _ := out["error"].(string); rec.Code != 400 || !strings.HasPrefix(message, c.want+":") {
+				t.Fatalf("%d %v", rec.Code, out)
+			}
+			if len(store.List(outbox.Push, 0)) != before {
+				t.Fatal("captured a refused send")
+			}
+		})
+	}
+
+	t.Run("fails every token when a data key is reserved", func(t *testing.T) {
+		_, out := serve(api, "POST", "/_push/send-multicast", "application/json", `{"tokens":["device-1","device-2"],"data":{"google.c.a.e":"1"}}`)
+		responses := out["responses"].([]any)
+		if out["successCount"] != float64(0) || out["failureCount"] != float64(2) {
+			t.Fatalf("%v", out)
+		}
+		for i, r := range responses {
+			if r.(map[string]any)["error"].(map[string]any)["code"] != "messaging/invalid-argument" {
+				t.Errorf("token %d: %v", i, r)
+			}
+		}
+	})
 }
 
 func TestHooks(t *testing.T) {

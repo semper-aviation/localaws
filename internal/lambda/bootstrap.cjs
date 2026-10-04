@@ -9,6 +9,11 @@ const { pathToFileURL } = require('node:url')
 
 const RUNTIME = `http://${process.env.AWS_LAMBDA_RUNTIME_API}/2018-06-01/runtime`
 let currentRequestId = null
+// The request id of an async handler whose promise hasn't settled.
+let pendingAsync = null
+
+// Set by the managed runtime, so it names the Node actually running.
+process.env.AWS_EXECUTION_ENV = `AWS_Lambda_nodejs${process.versions.node.split('.')[0]}.x`
 
 const post = (suffix, body, headers = {}) =>
   fetch(`${RUNTIME}${suffix}`, {
@@ -82,6 +87,7 @@ const runHandler = (handler, event, context) =>
     const callback = (error, result) => {
       if (settled) return
       settled = true
+      pendingAsync = null
       if (error !== null && error !== undefined) reject(error)
       else resolve(result)
     }
@@ -91,6 +97,7 @@ const runHandler = (handler, event, context) =>
     try {
       const returned = handler(event, context, callback)
       if (returned && typeof returned.then === 'function') {
+        pendingAsync = context.awsRequestId
         returned.then(result => callback(null, result), callback)
       } else if (handler.length < 3) {
         callback(null, returned)
@@ -114,6 +121,20 @@ const crash = async (error, type) => {
 process.on('uncaughtException', error => crash(error, 'Runtime.UncaughtException'))
 process.on('unhandledRejection', error => crash(error, 'Runtime.UnhandledPromiseRejection'))
 
+// The event loop emptied while an async handler's promise was still pending
+// (one that can never settle). Lambda's runtime fails the invocation with
+// Runtime.NodejsExit rather than let Node exit quietly.
+// https://docs.aws.amazon.com/lambda/latest/dg/troubleshooting-invocation.html#troubleshooting-invocation-nodejs-exit
+process.on('beforeExit', () => {
+  if (!pendingAsync) return
+  const requestId = pendingAsync
+  pendingAsync = null
+  const error = new Error('Lambda runtime client detected an unexpected Node.js exit code.')
+  error.name = 'Runtime.NodejsExit'
+  console.error(`${error.name}:`, error.message)
+  reportError(`/invocation/${requestId}/error`, error).finally(() => process.exit(1))
+})
+
 const main = async () => {
   let handler
   try {
@@ -130,6 +151,10 @@ const main = async () => {
     const deadline = Number(next.headers.get('lambda-runtime-deadline-ms'))
     const raw = await next.text()
     currentRequestId = requestId
+    // Changes with each invocation, as in Lambda.
+    const traceId = next.headers.get('lambda-runtime-trace-id')
+    if (traceId) process.env._X_AMZN_TRACE_ID = traceId
+    else delete process.env._X_AMZN_TRACE_ID
 
     const clientContext = next.headers.get('lambda-runtime-client-context')
     const context = {

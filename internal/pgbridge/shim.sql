@@ -1,5 +1,7 @@
--- localaws's stand-in for the RDS aws_lambda extension, with the same
--- signatures for aws_lambda.invoke and aws_commons.create_lambda_function_arn.
+-- localaws's stand-in for the RDS aws_lambda extension, with the overloads
+-- and result columns RDS documents for aws_lambda.invoke and
+-- aws_commons.create_lambda_function_arn
+-- (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL-Lambda-functions.html).
 -- It records each payload and notifies localaws, which invokes the function.
 --
 -- Like RDS, it raises (aborting the statement that fired the trigger) when
@@ -9,10 +11,34 @@
 -- postgres.immediate, the row is written over a dblink loopback connection
 -- instead, so, as on RDS, the function can run before the commit and a
 -- rolled-back write still fires.
+--
+-- It never waits for the function: every call returns what an Event call
+-- returns (status 202, no payload), and a DryRun call returns 204 without
+-- invoking anything.
 
 CREATE SCHEMA IF NOT EXISTS aws_commons;
 CREATE SCHEMA IF NOT EXISTS aws_lambda;
 CREATE SCHEMA IF NOT EXISTS localaws;
+
+DO $$
+BEGIN
+  CREATE TYPE aws_commons._lambda_function_arn_1 AS (function_name text, region text);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END
+$$;
+
+-- Earlier versions of this shim (and no-op test stubs) declared
+-- invoke(text, json, text) returning void and a create_lambda_function_arn
+-- returning text. RDS has neither, and they would make calls ambiguous.
+DROP FUNCTION IF EXISTS aws_lambda.invoke(text, json, text);
+DO $$
+BEGIN
+  IF (SELECT prorettype FROM pg_proc
+      WHERE oid = to_regprocedure('aws_commons.create_lambda_function_arn(text, text)')) = 'text'::regtype THEN
+    DROP FUNCTION aws_commons.create_lambda_function_arn(text, text);
+  END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS localaws.lambda_invocations (
   id              bigserial PRIMARY KEY,
@@ -48,25 +74,25 @@ LANGUAGE sql STABLE AS $$
   SELECT value FROM localaws.settings WHERE key = setting_key
 $$;
 
--- Must match FunctionName in bridge.go: a full ARN, the "<name>:<region>"
--- create_lambda_function_arn returns, or a bare name.
+-- Must match FunctionName in bridge.go. A trigger names a function the ways
+-- Lambda accepts (a name, a partial or full ARN, any of them with a
+-- qualifier), and the shim may append ":<region>"; function names contain
+-- no colon, so the name ends at the first one.
 CREATE OR REPLACE FUNCTION localaws.function_name(arn text) RETURNS text
 LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE
-    WHEN starts_with(arn, 'arn:') AND strpos(arn, ':function:') > 0
-      THEN split_part(substr(arn, strpos(arn, ':function:') + length(':function:')), ':', 1)
-    WHEN strpos(arn, ':') > 0
-      THEN regexp_replace(arn, ':[^:]*$', '')
-    ELSE arn
-  END
+  SELECT split_part(
+    CASE WHEN strpos(arn, ':function:') > 0
+      THEN substr(arn, strpos(arn, ':function:') + length(':function:'))
+      ELSE arn
+    END, ':', 1)
 $$;
 
 CREATE OR REPLACE FUNCTION aws_commons.create_lambda_function_arn(
   function_name text,
-  region text
-) RETURNS text
+  region text DEFAULT NULL
+) RETURNS aws_commons._lambda_function_arn_1
 LANGUAGE sql IMMUTABLE AS $$
-  SELECT function_name || ':' || region
+  SELECT ROW($1, $2)::aws_commons._lambda_function_arn_1
 $$;
 
 CREATE OR REPLACE PROCEDURE localaws.record_invocation(
@@ -121,19 +147,52 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE FUNCTION aws_lambda.invoke(
-  arn text,
+-- The body of every aws_lambda.invoke overload.
+CREATE OR REPLACE FUNCTION localaws.invoke(
+  function_name text,
+  region text,
   payload json,
-  invocation_type text
-) RETURNS void
+  invocation_type text,
+  log_type text,
+  qualifier text,
+  OUT status_code integer,
+  OUT executed_version text,
+  OUT log_result text
+)
 LANGUAGE plpgsql AS $$
 DECLARE
-  fn text := localaws.function_name(arn);
+  -- What the function is recorded as: the name or ARN, with the region
+  -- appended when one was given apart from a name.
+  target text := CASE WHEN region IS NULL OR function_name LIKE 'arn:%'
+                   THEN function_name ELSE function_name || ':' || region END;
+  fn text := localaws.function_name(function_name);
+  name_qualifier text := nullif(split_part(
+    CASE WHEN strpos(function_name, ':function:') > 0
+      THEN substr(function_name, strpos(function_name, ':function:') + length(':function:'))
+      ELSE function_name
+    END, ':', 2), '');
   env text := localaws.setting('environment');
   payload_bytes integer := octet_length(payload::text);
-  -- Lambda's request limits: 1 MB for an async (Event) invoke, 6 MB otherwise.
-  max_bytes integer := CASE WHEN invocation_type = 'Event' THEN 1048576 ELSE 6291456 END;
+  max_bytes integer;
 BEGIN
+  -- Lambda's values, case-sensitive; a NULL leaves Lambda's default.
+  invocation_type := coalesce(invocation_type, 'RequestResponse');
+  IF invocation_type NOT IN ('RequestResponse', 'Event', 'DryRun') THEN
+    RAISE EXCEPTION 'aws_lambda.invoke: invocation_type must be RequestResponse, Event or DryRun (case-sensitive), not %', invocation_type;
+  END IF;
+  IF coalesce(log_type, 'None') NOT IN ('None', 'Tail') THEN
+    RAISE EXCEPTION 'aws_lambda.invoke: log_type must be None or Tail (case-sensitive), not %', log_type;
+  END IF;
+  -- RDS raises when region or qualifier contradicts function_name.
+  IF region IS NOT NULL AND function_name LIKE 'arn:%' AND region <> split_part(function_name, ':', 4) THEN
+    RAISE EXCEPTION 'aws_lambda.invoke: region % conflicts with the region in %', region, function_name;
+  END IF;
+  IF qualifier IS NOT NULL AND name_qualifier IS NOT NULL AND qualifier <> name_qualifier THEN
+    RAISE EXCEPTION 'aws_lambda.invoke: qualifier % conflicts with the qualifier in %', qualifier, function_name;
+  END IF;
+
+  -- Lambda's request limits: 1 MB for an async (Event) invoke, 6 MB otherwise.
+  max_bytes := CASE WHEN invocation_type = 'Event' THEN 1048576 ELSE 6291456 END;
   IF payload_bytes > max_bytes THEN
     RAISE EXCEPTION 'RequestEntityTooLargeException: the % payload for % is % bytes; Lambda accepts at most %',
       invocation_type, fn, payload_bytes, max_bytes;
@@ -142,14 +201,23 @@ BEGIN
   IF EXISTS (SELECT 1 FROM localaws.functions)
      AND NOT EXISTS (SELECT 1 FROM localaws.functions f
                      WHERE f.name = fn OR f.name = fn || '-' || env) THEN
-    RAISE EXCEPTION 'ResourceNotFoundException: Function not found: %', arn
+    RAISE EXCEPTION 'ResourceNotFoundException: Function not found: %', target
       USING HINT = 'localaws knows the functions in its manifest and postgres.externalFunctions.';
   END IF;
+
+  -- Lambda answers 204 to a DryRun, 202 to an Event and 200 to a
+  -- RequestResponse; the shim does not wait, so a RequestResponse call gets
+  -- what an Event call gets.
+  IF invocation_type = 'DryRun' THEN
+    status_code := 204;
+    RETURN;
+  END IF;
+  status_code := 202;
 
   IF localaws.setting('dispatch') = 'immediate' THEN
     BEGIN
       PERFORM localaws.loopback_exec(format('CALL localaws.record_invocation(%L, %L, %L)',
-        arn, payload::text, invocation_type));
+        target, payload::text, invocation_type));
       RETURN;
     EXCEPTION WHEN OTHERS THEN
       RAISE NOTICE 'localaws: could not record the invocation of % outside this transaction (%); it runs after this transaction commits instead',
@@ -157,6 +225,76 @@ BEGIN
     END;
   END IF;
 
-  CALL localaws.record_invocation(arn, payload, invocation_type);
+  CALL localaws.record_invocation(target, payload, invocation_type);
 END
+$$;
+
+CREATE OR REPLACE FUNCTION aws_lambda.invoke(
+  IN function_name text,
+  IN payload json,
+  IN region text DEFAULT NULL,
+  IN invocation_type text DEFAULT 'RequestResponse',
+  IN log_type text DEFAULT 'None',
+  IN context json DEFAULT NULL,
+  IN qualifier varchar(128) DEFAULT NULL,
+  OUT status_code integer,
+  OUT payload json,
+  OUT executed_version text,
+  OUT log_result text
+)
+LANGUAGE sql AS $$
+  SELECT r.status_code, NULL::json, r.executed_version, r.log_result
+  FROM localaws.invoke($1, $3, $2, $4, $5, $7) r
+$$;
+
+CREATE OR REPLACE FUNCTION aws_lambda.invoke(
+  IN function_name aws_commons._lambda_function_arn_1,
+  IN payload json,
+  IN invocation_type text DEFAULT 'RequestResponse',
+  IN log_type text DEFAULT 'None',
+  IN context json DEFAULT NULL,
+  IN qualifier varchar(128) DEFAULT NULL,
+  OUT status_code integer,
+  OUT payload json,
+  OUT executed_version text,
+  OUT log_result text
+)
+LANGUAGE sql AS $$
+  SELECT r.status_code, NULL::json, r.executed_version, r.log_result
+  FROM localaws.invoke(($1).function_name, ($1).region, $2, $3, $4, $6) r
+$$;
+
+CREATE OR REPLACE FUNCTION aws_lambda.invoke(
+  IN function_name text,
+  IN payload jsonb,
+  IN region text DEFAULT NULL,
+  IN invocation_type text DEFAULT 'RequestResponse',
+  IN log_type text DEFAULT 'None',
+  IN context jsonb DEFAULT NULL,
+  IN qualifier varchar(128) DEFAULT NULL,
+  OUT status_code integer,
+  OUT payload jsonb,
+  OUT executed_version text,
+  OUT log_result text
+)
+LANGUAGE sql AS $$
+  SELECT r.status_code, NULL::jsonb, r.executed_version, r.log_result
+  FROM localaws.invoke($1, $3, $2::json, $4, $5, $7) r
+$$;
+
+CREATE OR REPLACE FUNCTION aws_lambda.invoke(
+  IN function_name aws_commons._lambda_function_arn_1,
+  IN payload jsonb,
+  IN invocation_type text DEFAULT 'RequestResponse',
+  IN log_type text DEFAULT 'None',
+  IN context jsonb DEFAULT NULL,
+  IN qualifier varchar(128) DEFAULT NULL,
+  OUT status_code integer,
+  OUT payload jsonb,
+  OUT executed_version text,
+  OUT log_result text
+)
+LANGUAGE sql AS $$
+  SELECT r.status_code, NULL::jsonb, r.executed_version, r.log_result
+  FROM localaws.invoke(($1).function_name, ($1).region, $2::json, $3, $4, $6) r
 $$;

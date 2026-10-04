@@ -3,10 +3,10 @@
 package esm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/semper-aviation/localaws/internal/lambda"
@@ -43,6 +43,16 @@ func (p *Poller) Start(ctx context.Context, mappings []Mapping) {
 		}
 		if m.Pollers <= 0 {
 			m.Pollers = 1
+		}
+		if cfg, ok := p.Engine.Config(m.Queue); ok {
+			// The batching window applies only to standard queues.
+			if cfg.Fifo {
+				m.BatchingWindow = 0
+			}
+			if spec, ok := p.Lambda.Spec(m.Function); ok && spec.Timeout > cfg.VisibilityTimeout {
+				logx.Warnf("sqs→"+m.Function, "its timeout (%s) is longer than %s's visibility timeout (%s); Lambda refuses to create this event source mapping",
+					spec.Timeout, m.Queue, cfg.VisibilityTimeout)
+			}
 		}
 		for i := 0; i < m.Pollers; i++ {
 			go p.run(ctx, m)
@@ -106,15 +116,18 @@ type eventAttribute struct {
 	DataType         string   `json:"dataType"`
 }
 
+// eventOverhead is the bytes of {"Records":[]} around the records.
+const eventOverhead = len(`{"Records":[]}`)
+
 func (p *Poller) deliver(ctx context.Context, m Mapping, batch []sqs.Delivery) {
-	records := make([]sqsRecord, 0, len(batch))
+	records := make([][]byte, 0, len(batch))
 	for _, d := range batch {
 		attrs := map[string]eventAttribute{}
 		for name, a := range d.Attributes {
 			attrs[name] = eventAttribute{StringValue: a.StringValue, BinaryValue: a.BinaryValue, StringListValues: []string{}, BinaryListValues: []string{}, DataType: a.DataType}
 		}
 		system := sqs.SystemAttributes(d.Message, []string{"All"}, p.Account)
-		records = append(records, sqsRecord{
+		record, _ := json.Marshal(sqsRecord{
 			MessageID:              d.ID,
 			ReceiptHandle:          d.ReceiptHandle,
 			Body:                   d.Body,
@@ -126,8 +139,24 @@ func (p *Poller) deliver(ctx context.Context, m Mapping, batch []sqs.Delivery) {
 			EventSourceARN:         p.Engine.ARN(m.Queue),
 			AWSRegion:              p.Region,
 		})
+		records = append(records, record)
 	}
-	payload, _ := json.Marshal(map[string]any{"Records": records})
+	// Lambda puts no more records in one event than fit a synchronous
+	// invocation's payload; the rest go in the next.
+	// https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html
+	for start := 0; start < len(records); {
+		end, size := start+1, eventOverhead+len(records[start])
+		for end < len(records) && size+1+len(records[end]) <= lambda.MaxSyncPayloadBytes {
+			size += 1 + len(records[end])
+			end++
+		}
+		p.invoke(ctx, m, batch[start:end], records[start:end])
+		start = end
+	}
+}
+
+func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, records [][]byte) {
+	payload := append(append([]byte(`{"Records":[`), bytes.Join(records, []byte(","))...), "]}"...)
 	source := "sqs " + m.Queue
 	if len(batch) == 1 {
 		source += " (receive #" + strconv.Itoa(batch[0].ReceiveCount) + ")"
@@ -145,15 +174,17 @@ func (p *Poller) deliver(ctx context.Context, m Mapping, batch []sqs.Delivery) {
 		return
 	}
 
-	failed := batchItemFailures(res.Payload)
-	if len(failed) > 0 && !m.ReportBatchItemFailures {
+	var failedIDs map[string]bool
+	if m.ReportBatchItemFailures {
+		var ok bool
+		if failedIDs, ok = batchItemFailures(res.Payload, batch); !ok {
+			logx.Warnf(m.Function, "returned a batchItemFailures entry with an empty, missing or unknown itemIdentifier; Lambda fails the whole batch")
+			p.retryLater(m, batch)
+			return
+		}
+	} else if n := listedFailures(res.Payload); n > 0 {
 		logx.Warnf(m.Function, "returned batchItemFailures for %d record(s), but its event source mapping does not enable ReportBatchItemFailures. "+
-			"Lambda ignores the list and deletes the whole batch, so those records are NOT retried and never reach the DLQ.", len(failed))
-		failed = nil
-	}
-	failedIDs := map[string]bool{}
-	for _, id := range failed {
-		failedIDs[id] = true
+			"Lambda ignores the list and deletes the whole batch, so those records are NOT retried and never reach the DLQ.", n)
 	}
 	var retry []sqs.Delivery
 	for _, d := range batch {
@@ -186,22 +217,40 @@ func (p *Poller) retryLater(m Mapping, batch []sqs.Delivery) {
 		len(batch), m.Queue, wait, batch[0].ReceiveCount, cfg.MaxReceiveCount, next)
 }
 
-// batchItemFailures reads a partial-batch response; null and non-object
-// responses mean "all succeeded", as in Lambda.
-func batchItemFailures(payload []byte) []string {
+// batchItemFailures reads a partial batch response: the message ids to
+// retry, or ok=false when the response fails the whole batch. A null or empty
+// response or list is complete success; an entry whose itemIdentifier is
+// missing, null, empty or not a message in the batch is complete failure.
+// https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html
+// The docs don't cover a response that isn't an object, or a list that isn't
+// one of objects; those keep counting as success.
+func batchItemFailures(payload []byte, batch []sqs.Delivery) (map[string]bool, bool) {
 	var resp struct {
-		BatchItemFailures []struct {
-			ItemIdentifier string `json:"itemIdentifier"`
-		} `json:"batchItemFailures"`
+		BatchItemFailures []map[string]json.RawMessage `json:"batchItemFailures"`
 	}
 	if err := json.Unmarshal(payload, &resp); err != nil {
-		return nil
+		return nil, true
 	}
-	var ids []string
-	for _, f := range resp.BatchItemFailures {
-		if strings.TrimSpace(f.ItemIdentifier) != "" {
-			ids = append(ids, f.ItemIdentifier)
+	inBatch := map[string]bool{}
+	for _, d := range batch {
+		inBatch[d.ID] = true
+	}
+	failed := map[string]bool{}
+	for _, entry := range resp.BatchItemFailures {
+		var id string
+		if err := json.Unmarshal(entry["itemIdentifier"], &id); err != nil || !inBatch[id] {
+			return nil, false
 		}
+		failed[id] = true
 	}
-	return ids
+	return failed, true
+}
+
+// listedFailures counts the entries of a batchItemFailures list.
+func listedFailures(payload []byte) int {
+	var resp struct {
+		BatchItemFailures []json.RawMessage `json:"batchItemFailures"`
+	}
+	_ = json.Unmarshal(payload, &resp)
+	return len(resp.BatchItemFailures)
 }

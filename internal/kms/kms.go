@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,15 +62,32 @@ type kmsError struct {
 
 func (e *kmsError) Error() string { return e.code + ": " + e.message }
 
-// keyARN turns whatever the code passed (id, alias, ARN) into an ARN.
+// keyARN turns whatever the code passed (key id, key ARN, alias name or
+// alias ARN) into the key ARN, which is what KMS reports as KeyId in every
+// response. With no aliases to look up, an alias stands for a key whose id
+// is derived from the alias, so it is the same after a restart.
 func (a *API) keyARN(keyID string) string {
-	if strings.HasPrefix(keyID, "arn:") {
-		return keyID
+	partition, region, account, resource := "aws", a.Region, a.Account, keyID
+	if parts := strings.SplitN(keyID, ":", 6); len(parts) == 6 && parts[0] == "arn" {
+		partition, region, account, resource = parts[1], parts[3], parts[4], parts[5]
 	}
-	if strings.HasPrefix(keyID, "alias/") {
-		return fmt.Sprintf("arn:aws:kms:%s:%s:%s", a.Region, a.Account, keyID)
+	switch {
+	case strings.HasPrefix(resource, "alias/"):
+		sum := sha256.Sum256([]byte(region + ":" + account + ":" + resource))
+		h := hex.EncodeToString(sum[:16])
+		resource = fmt.Sprintf("key/%s-%s-%s-%s-%s", h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+	case !strings.HasPrefix(resource, "key/"):
+		resource = "key/" + resource
 	}
-	return fmt.Sprintf("arn:aws:kms:%s:%s:key/%s", a.Region, a.Account, keyID)
+	return fmt.Sprintf("arn:%s:kms:%s:%s:%s", partition, region, account, resource)
+}
+
+// keyMaterialID stands for the 64-hex-digit KeyMaterialId KMS returns for a
+// symmetric key.
+func (a *API) keyMaterialID(keyARN string) string {
+	mac := hmac.New(sha256.New, a.master)
+	mac.Write([]byte("key-material:" + keyARN))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func (a *API) dataKey(keyARN string) []byte {
@@ -121,6 +139,9 @@ func (a *API) Encrypt(keyID string, plaintext []byte, ctx map[string]string) ([]
 
 // Decrypt reverses Encrypt.
 func (a *API) Decrypt(blob []byte, keyID string, ctx map[string]string) ([]byte, string, error) {
+	if len(blob) == 0 || len(blob) > 6144 {
+		return nil, "", &kmsError{"ValidationException", "CiphertextBlob must be 1 to 6144 bytes"}
+	}
 	invalid := &kmsError{"InvalidCiphertextException", "The ciphertext is not one localaws produced (data encrypted by real KMS cannot be decrypted locally), or the encryption context does not match."}
 	r := bytes.NewReader(blob)
 	head := make([]byte, len(magic))
@@ -135,11 +156,13 @@ func (a *API) Decrypt(blob []byte, keyID string, ctx map[string]string) ([]byte,
 	if _, err := io.ReadFull(r, arnBytes); err != nil {
 		return nil, "", invalid
 	}
-	arn := string(arnBytes)
+	// Blobs written before aliases resolved to a key hold the alias ARN.
+	stored := string(arnBytes)
+	arn := a.keyARN(stored)
 	if keyID != "" && a.keyARN(keyID) != arn {
 		return nil, "", &kmsError{"IncorrectKeyException", "The key ID in the request does not identify the key that encrypted the ciphertext."}
 	}
-	gcm, err := newGCM(a.dataKey(arn))
+	gcm, err := newGCM(a.dataKey(stored))
 	if err != nil {
 		return nil, "", err
 	}
@@ -166,61 +189,105 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "TrentService.")
 	var req struct {
-		KeyID             string            `json:"KeyId"`
-		Plaintext         []byte            `json:"Plaintext"`
-		CiphertextBlob    []byte            `json:"CiphertextBlob"`
-		EncryptionContext map[string]string `json:"EncryptionContext"`
-		KeySpec           string            `json:"KeySpec"`
-		NumberOfBytes     int               `json:"NumberOfBytes"`
+		KeyID               string            `json:"KeyId"`
+		Plaintext           []byte            `json:"Plaintext"`
+		CiphertextBlob      []byte            `json:"CiphertextBlob"`
+		EncryptionContext   map[string]string `json:"EncryptionContext"`
+		EncryptionAlgorithm string            `json:"EncryptionAlgorithm"`
+		KeySpec             string            `json:"KeySpec"`
+		NumberOfBytes       *int              `json:"NumberOfBytes"`
+		DryRun              bool              `json:"DryRun"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil && err != io.EOF {
 		writeError(w, &kmsError{"SerializationException", err.Error()})
 		return
 	}
+	if len(req.KeyID) > 2048 {
+		writeError(w, &kmsError{"ValidationException", "KeyId must be at most 2048 characters"})
+		return
+	}
+	var out map[string]any
+	var err error
 	switch action {
 	case "Encrypt":
-		blob, arn, err := a.Encrypt(req.KeyID, req.Plaintext, req.EncryptionContext)
-		if err != nil {
-			writeError(w, err)
-			return
+		if err = checkAlgorithm(req.EncryptionAlgorithm); err != nil {
+			break
 		}
-		writeJSON(w, map[string]any{"CiphertextBlob": blob, "KeyId": arn, "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"})
+		var blob []byte
+		var arn string
+		if blob, arn, err = a.Encrypt(req.KeyID, req.Plaintext, req.EncryptionContext); err == nil {
+			out = map[string]any{"CiphertextBlob": blob, "KeyId": arn, "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"}
+		}
 	case "Decrypt":
-		plaintext, arn, err := a.Decrypt(req.CiphertextBlob, req.KeyID, req.EncryptionContext)
-		if err != nil {
-			writeError(w, err)
-			return
+		if err = checkAlgorithm(req.EncryptionAlgorithm); err != nil {
+			break
 		}
-		writeJSON(w, map[string]any{"Plaintext": plaintext, "KeyId": arn, "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"})
+		var plaintext []byte
+		var arn string
+		if plaintext, arn, err = a.Decrypt(req.CiphertextBlob, req.KeyID, req.EncryptionContext); err == nil {
+			out = map[string]any{"Plaintext": plaintext, "KeyId": arn, "KeyMaterialId": a.keyMaterialID(arn), "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"}
+		}
 	case "GenerateDataKey":
-		size := req.NumberOfBytes
-		switch req.KeySpec {
-		case "AES_256":
-			size = 32
-		case "AES_128":
-			size = 16
-		}
-		if size <= 0 || size > 1024 {
-			writeError(w, &kmsError{"ValidationException", "Specify KeySpec or NumberOfBytes"})
-			return
+		var size int
+		if size, err = dataKeySize(req.KeySpec, req.NumberOfBytes); err != nil {
+			break
 		}
 		plaintext := make([]byte, size)
 		_, _ = rand.Read(plaintext)
-		blob, arn, err := a.Encrypt(req.KeyID, plaintext, req.EncryptionContext)
-		if err != nil {
-			writeError(w, err)
-			return
+		var blob []byte
+		var arn string
+		if blob, arn, err = a.Encrypt(req.KeyID, plaintext, req.EncryptionContext); err == nil {
+			out = map[string]any{"CiphertextBlob": blob, "Plaintext": plaintext, "KeyId": arn, "KeyMaterialId": a.keyMaterialID(arn)}
 		}
-		writeJSON(w, map[string]any{"CiphertextBlob": blob, "Plaintext": plaintext, "KeyId": arn})
 	case "DescribeKey":
 		arn := a.keyARN(req.KeyID)
-		writeJSON(w, map[string]any{"KeyMetadata": map[string]any{
+		out = map[string]any{"KeyMetadata": map[string]any{
 			"KeyId": arn[strings.LastIndex(arn, "/")+1:], "Arn": arn, "Enabled": true, "KeyState": "Enabled",
 			"KeyUsage": "ENCRYPT_DECRYPT", "KeySpec": "SYMMETRIC_DEFAULT", "Origin": "AWS_KMS", "AWSAccountId": a.Account,
-		}})
+		}}
 	default:
-		writeError(w, &kmsError{"UnsupportedOperationException", "localaws implements Encrypt, Decrypt, GenerateDataKey and DescribeKey"})
+		err = &kmsError{"UnsupportedOperationException", "localaws implements Encrypt, Decrypt, GenerateDataKey and DescribeKey"}
 	}
+	switch {
+	case err != nil:
+		writeError(w, err)
+	case req.DryRun:
+		// A dry run that would have succeeded answers with this error.
+		writeError(w, &kmsError{"DryRunOperationException", "The request was rejected because the DryRun parameter was specified."})
+	default:
+		writeJSON(w, out)
+	}
+}
+
+// checkAlgorithm accepts the one algorithm a symmetric key supports.
+func checkAlgorithm(algorithm string) error {
+	switch algorithm {
+	case "", "SYMMETRIC_DEFAULT":
+		return nil
+	case "RSAES_OAEP_SHA_1", "RSAES_OAEP_SHA_256", "SM2PKE":
+		return &kmsError{"InvalidKeyUsageException", algorithm + " is not valid for a symmetric encryption KMS key"}
+	}
+	return &kmsError{"ValidationException", "EncryptionAlgorithm must be SYMMETRIC_DEFAULT, RSAES_OAEP_SHA_1, RSAES_OAEP_SHA_256 or SM2PKE"}
+}
+
+// dataKeySize applies GenerateDataKey's rule: KeySpec or NumberOfBytes
+// (1 to 1024), not both.
+func dataKeySize(keySpec string, numberOfBytes *int) (int, error) {
+	switch {
+	case keySpec != "" && numberOfBytes != nil:
+		return 0, &kmsError{"ValidationException", "Specify either KeySpec or NumberOfBytes, not both"}
+	case keySpec == "AES_256":
+		return 32, nil
+	case keySpec == "AES_128":
+		return 16, nil
+	case keySpec != "":
+		return 0, &kmsError{"ValidationException", "KeySpec must be AES_256 or AES_128"}
+	case numberOfBytes == nil:
+		return 0, &kmsError{"ValidationException", "Specify either KeySpec or NumberOfBytes"}
+	case *numberOfBytes < 1 || *numberOfBytes > 1024:
+		return 0, &kmsError{"ValidationException", "NumberOfBytes must be 1 to 1024"}
+	}
+	return *numberOfBytes, nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -233,8 +300,13 @@ func writeError(w http.ResponseWriter, err error) {
 	if !errors.As(err, &ke) {
 		ke = &kmsError{"KMSInternalException", err.Error()}
 	}
+	status := http.StatusBadRequest
+	switch ke.code {
+	case "KMSInternalException", "DependencyTimeoutException", "KeyUnavailableException":
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
 	w.Header().Set("x-amzn-ErrorType", ke.code)
-	w.WriteHeader(http.StatusBadRequest)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"__type": ke.code, "message": ke.message})
 }

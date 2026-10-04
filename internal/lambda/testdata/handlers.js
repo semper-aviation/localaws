@@ -55,3 +55,14 @@ exports.failOnce = async event => {
   }
   return 'second attempt ok'
 }
+
+exports.countRecords = async event => event.Records.length
+
+exports.neverSettles = () => new Promise(() => {})
+
+exports.runtimeEnv = async () => ({
+  executionEnv: process.env.AWS_EXECUTION_ENV,
+  initializationType: process.env.AWS_LAMBDA_INITIALIZATION_TYPE,
+  runtimeDir: process.env.LAMBDA_RUNTIME_DIR,
+  traceId: process.env._X_AMZN_TRACE_ID,
+})

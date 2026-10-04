@@ -97,9 +97,18 @@ func TestSend(t *testing.T) {
 		if req.path != "/lambda-url/payments-hook-sandbox/" {
 			t.Fatalf("posted to %s", req.path)
 		}
-		ts, v1, ok := strings.Cut(strings.TrimPrefix(req.headers.Get("Stripe-Signature"), "t="), ",v1=")
-		if !ok || v1 != hmacHex("whsec_from_env", ts+"."+req.body) {
+		sig := map[string]string{}
+		for _, part := range strings.Split(req.headers.Get("Stripe-Signature"), ",") {
+			k, v, _ := strings.Cut(part, "=")
+			sig[k] = v
+		}
+		if sig["v1"] != hmacHex("whsec_from_env", sig["t"]+"."+req.body) {
 			t.Fatalf("Stripe-Signature %q does not verify with whsec_from_env", req.headers.Get("Stripe-Signature"))
+		}
+		// stripe-node ignores every scheme but v1, so a test v0 must not be
+		// one it would accept.
+		if len(sig["v0"]) != 64 || sig["v0"] == sig["v1"] {
+			t.Fatalf("Stripe-Signature %q has no separate test-mode v0", req.headers.Get("Stripe-Signature"))
 		}
 		var event struct {
 			Type string `json:"type"`
@@ -119,20 +128,48 @@ func TestSend(t *testing.T) {
 			map[string][]string{"payments-hook-sandbox": {"HOOK_SECRET=whsec_from_env"}})
 		charge := map[string]any{"id": "ch_1", "object": "charge", "captured": false, "payment_intent": "pi_1"}
 
-		res, err := s.StripeEvent(context.Background(), "charge.succeeded", charge)
+		res, err := s.StripeEvent(context.Background(), stripe.Event{Type: "charge.succeeded", Object: charge})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var event map[string]any
+		_ = json.Unmarshal([]byte((*got)[0].body), &event)
+		data, _ := event["data"].(map[string]any)
+		object, _ := data["object"].(map[string]any)
+		if res.Event != "charge.succeeded" || event["type"] != "charge.succeeded" || object["id"] != "ch_1" || object["captured"] != false {
+			t.Fatalf("event %s", (*got)[0].body)
+		}
+		if _, has := data["previous_attributes"]; has {
+			t.Fatalf("a non-update event has previous_attributes: %s", (*got)[0].body)
+		}
+	})
+
+	t.Run("an automatic Stripe event names the request that caused it and what an update changed", func(t *testing.T) {
+		s, _, got := newTestSender(t,
+			map[string]config.WebhookTarget{"stripe": {Function: "payments-hook", SecretEnv: "HOOK_SECRET"}},
+			map[string][]string{"payments-hook-sandbox": {"HOOK_SECRET=whsec_from_env"}})
+
+		_, err := s.StripeEvent(context.Background(), stripe.Event{
+			Type: "charge.updated", Object: map[string]any{"id": "ch_1", "balance_transaction": "txn_1"},
+			PreviousAttributes: map[string]any{"balance_transaction": nil}, RequestID: "req_1", IdempotencyKey: "key-1",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		var event struct {
-			Type string `json:"type"`
 			Data struct {
-				Object map[string]any `json:"object"`
+				PreviousAttributes map[string]any `json:"previous_attributes"`
 			} `json:"data"`
+			Request map[string]any `json:"request"`
 		}
 		_ = json.Unmarshal([]byte((*got)[0].body), &event)
-		if res.Event != "charge.succeeded" || event.Type != "charge.succeeded" || event.Data.Object["id"] != "ch_1" || event.Data.Object["captured"] != false {
-			t.Fatalf("event %s", (*got)[0].body)
+		if v, has := event.Data.PreviousAttributes["balance_transaction"]; !has || v != nil {
+			t.Fatalf("previous_attributes %v", event.Data.PreviousAttributes)
+		}
+		if event.Request["id"] != "req_1" || event.Request["idempotency_key"] != "key-1" {
+			t.Fatalf("request %v", event.Request)
 		}
 	})
 
@@ -155,6 +192,25 @@ func TestSend(t *testing.T) {
 		}
 		if item, _ := store.Get(sms.ID); item.Meta["status"] != "undelivered" {
 			t.Fatalf("SMS status %q", item.Meta["status"])
+		}
+	})
+
+	t.Run("reports a Twilio send's own number and the carrier's receipt date", func(t *testing.T) {
+		s, store, got := newTestSender(t,
+			map[string]config.WebhookTarget{"twilio": {Function: "sms-hook", SecretEnv: "TOKEN", URLEnv: "CALLBACK_URL"}},
+			map[string][]string{"sms-hook": {"TOKEN=tw-token", "CALLBACK_URL=https://hooks.example.test/twilio"}})
+		store.Add(outbox.Item{Kind: outbox.SMS, From: "+15005550001", To: []string{"+15005550009"}, Meta: map[string]string{"sid": "SM7", "accountSid": "AC7"}, Payload: json.RawMessage(`{}`)})
+
+		send(t, s, Request{Provider: "twilio", Event: "sent", Ref: "SM7"})
+		send(t, s, Request{Provider: "twilio", Event: "delivered", Ref: "SM7"})
+
+		sent, _ := url.ParseQuery((*got)[0].body)
+		delivered, _ := url.ParseQuery((*got)[1].body)
+		if sent.Get("From") != "+15005550001" || sent.Has("RawDlrDoneDate") || sent.Has("ErrorCode") {
+			t.Fatalf("sent %s", (*got)[0].body)
+		}
+		if done := delivered.Get("RawDlrDoneDate"); len(done) != 10 || strings.Trim(done, "0123456789") != "" {
+			t.Fatalf("delivered %s", (*got)[1].body)
 		}
 	})
 
@@ -233,6 +289,44 @@ func TestSend(t *testing.T) {
 			cc, _ := e["emailCc"].([]any)
 			if e["email"] != w.email || e["referenceKeyId"] != w.ref || e["trackable"] != true || e["environment"] != "sandbox" || len(cc) != len(w.cc) {
 				t.Errorf("event %d: %v", i, e)
+			}
+		}
+	})
+
+	t.Run("gives each SendGrid event type its own fields", func(t *testing.T) {
+		s, store, got := newTestSender(t,
+			map[string]config.WebhookTarget{"sendgrid": {Function: "mail-hook"}},
+			map[string][]string{"mail-hook": nil})
+		store.Add(outbox.Item{Kind: outbox.Mail, Payload: json.RawMessage(`{"categories":["quotes"],"personalizations":[{"to":[{"email":"a@example.test"}]}]}`)})
+		cases := []struct {
+			event  string
+			want   map[string]any
+			absent []string
+		}{
+			{"delivered", map[string]any{"response": "250 OK"}, []string{"reason", "type"}},
+			{"bounce", map[string]any{"type": "bounce", "status": "5.0.0", "reason": "500 unknown recipient"}, nil},
+			{"dropped", map[string]any{"reason": "Bounced Address", "status": "5.0.0"}, []string{"type"}},
+			{"deferred", map[string]any{"response": "400 try again later", "attempt": "1"}, nil},
+			{"open", map[string]any{"sg_machine_open": false}, []string{"smtp-id"}},
+			{"click", map[string]any{"url": "https://example.com/"}, []string{"smtp-id"}},
+		}
+		for i, c := range cases {
+			send(t, s, Request{Provider: "sendgrid", Event: c.event})
+			var events []map[string]any
+			_ = json.Unmarshal([]byte((*got)[i].body), &events)
+			e := events[0]
+			if category, _ := e["category"].([]any); len(category) != 1 || category[0] != "quotes" {
+				t.Errorf("%s: category %v", c.event, e["category"])
+			}
+			for k, v := range c.want {
+				if e[k] != v {
+					t.Errorf("%s: %s is %v, want %v", c.event, k, e[k], v)
+				}
+			}
+			for _, k := range c.absent {
+				if _, ok := e[k]; ok {
+					t.Errorf("%s: has %s", c.event, k)
+				}
 			}
 		}
 	})

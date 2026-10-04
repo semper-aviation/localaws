@@ -171,7 +171,8 @@ func doctor(local *config.Local, manifest *config.Manifest, cl *client) error {
 		} else {
 			defer conn.Close(ctx)
 			var body string
-			_ = conn.QueryRow(ctx, `SELECT coalesce((SELECT prosrc FROM pg_proc WHERE proname = 'invoke' AND pronamespace = to_regnamespace('aws_lambda')), '')`).Scan(&body)
+			// aws_lambda.invoke has several overloads, as on RDS.
+			_ = conn.QueryRow(ctx, `SELECT coalesce(string_agg(prosrc, ' '), '') FROM pg_proc WHERE proname = 'invoke' AND pronamespace = to_regnamespace('aws_lambda')`).Scan(&body)
 			switch {
 			case strings.Contains(body, "localaws"):
 				c.ok("%s has the trigger shim", pgbridge.Redacted(url))

@@ -2,13 +2,22 @@ package s3
 
 import (
 	"bufio"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStoreKeys(t *testing.T) {
@@ -127,5 +136,410 @@ func TestParseRange(t *testing.T) {
 		if ok != c.ok || (ok && (start != c.start || end != c.end)) {
 			t.Errorf("parseRange(%q) = %d-%d %v", c.header, start, end, ok)
 		}
+	}
+}
+
+// testAPI is an API over a fresh store with bucket "b", which sends
+// EventBridge notifications to events.
+type testAPI struct {
+	*API
+	events []map[string]any
+}
+
+func newTestAPI(t *testing.T) *testAPI {
+	t.Helper()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.CreateBucket("b")
+	api := &testAPI{}
+	api.API = &API{Store: store, Region: "us-east-2", Account: "000000000000", EventBridge: map[string]bool{"b": true},
+		Notify: func(e map[string]any) { api.events = append(api.events, e) }}
+	return api
+}
+
+func (a *testAPI) do(method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, req)
+	return rec
+}
+
+// errorCode is the <Code> of an S3 error response ("" for none).
+func errorCode(rec *httptest.ResponseRecorder) string {
+	var e struct {
+		Code string `xml:"Code"`
+	}
+	_ = xml.Unmarshal(rec.Body.Bytes(), &e)
+	return e.Code
+}
+
+func md5Base64(s string) string {
+	sum := md5.Sum([]byte(s))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func TestPutObjectValidation(t *testing.T) {
+	tags := func(n int) string {
+		var parts []string
+		for i := 0; i < n; i++ {
+			parts = append(parts, fmt.Sprintf("k%d=v", i))
+		}
+		return strings.Join(parts, "&")
+	}
+	cases := []struct {
+		name     string
+		key      string
+		headers  map[string]string
+		status   int
+		code     string
+		existing bool
+	}{
+		{"a matching Content-MD5 is stored", "k", map[string]string{"Content-MD5": md5Base64("body")}, 200, "", false},
+		{"a Content-MD5 of other bytes is BadDigest", "k", map[string]string{"Content-MD5": md5Base64("other")}, 400, "BadDigest", false},
+		{"a Content-MD5 that is not an MD5 is InvalidDigest", "k", map[string]string{"Content-MD5": "bm90LW1kNQ=="}, 400, "InvalidDigest", false},
+		{"a key over 1,024 bytes is KeyTooLongError", strings.Repeat("k/", 512) + "k", nil, 400, "KeyTooLongError", false},
+		{"2 KB of user metadata is stored", "k", map[string]string{"x-amz-meta-big": strings.Repeat("v", 2045)}, 200, "", false},
+		{"user metadata over 2 KB is MetadataTooLarge", "k", map[string]string{"x-amz-meta-big": strings.Repeat("v", 2046)}, 400, "MetadataTooLarge", false},
+		{"ten tags are stored", "k", map[string]string{"x-amz-tagging": tags(10)}, 200, "", false},
+		{"eleven tags are InvalidTag", "k", map[string]string{"x-amz-tagging": tags(11)}, 400, "InvalidTag", false},
+		{"a tag key used twice is InvalidTag", "k", map[string]string{"x-amz-tagging": "a=1&a=2"}, 400, "InvalidTag", false},
+		{"a tag key over 128 characters is InvalidTag", "k", map[string]string{"x-amz-tagging": strings.Repeat("a", 129) + "=1"}, 400, "InvalidTag", false},
+		{"a tag value over 256 characters is InvalidTag", "k", map[string]string{"x-amz-tagging": "a=" + strings.Repeat("v", 257)}, 400, "InvalidTag", false},
+		{"If-None-Match * writes a new key", "k", map[string]string{"If-None-Match": "*"}, 200, "", false},
+		{"If-None-Match * refuses an existing key", "k", map[string]string{"If-None-Match": "*"}, 412, "PreconditionFailed", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			api := newTestAPI(t)
+			if c.existing {
+				api.do("PUT", "/b/"+c.key, "old", nil)
+			}
+			rec := api.do("PUT", "/b/"+c.key, "body", c.headers)
+			if rec.Code != c.status || errorCode(rec) != c.code {
+				t.Fatalf("got %d %q, want %d %q: %s", rec.Code, errorCode(rec), c.status, c.code, rec.Body)
+			}
+			// A refused write leaves what was there before.
+			get := api.do("GET", "/b/"+c.key, "", nil)
+			switch {
+			case c.status == 200 && get.Body.String() != "body":
+				t.Errorf("stored %q, want body", get.Body)
+			case c.status != 200 && c.existing && get.Body.String() != "old":
+				t.Errorf("stored %q after a refused write, want old", get.Body)
+			case c.status != 200 && !c.existing && get.Code != 404:
+				t.Errorf("stored %q after a refused write, want nothing", get.Body)
+			}
+		})
+	}
+}
+
+func TestTagCount(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/b/tagged", "x", map[string]string{"x-amz-tagging": "team=ops&env=sandbox"})
+	if got := api.do("HEAD", "/b/tagged", "", nil).Header().Get("x-amz-tagging-count"); got != "2" {
+		t.Fatalf("x-amz-tagging-count = %q, want 2", got)
+	}
+	api.do("PUT", "/b/untagged", "x", nil)
+	if got := api.do("HEAD", "/b/untagged", "", nil).Header().Get("x-amz-tagging-count"); got != "" {
+		t.Fatalf("x-amz-tagging-count = %q for an untagged object", got)
+	}
+}
+
+func TestGetObjectPreconditions(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/b/k", "body", nil)
+	etag := `"` + func() string { sum := md5.Sum([]byte("body")); return hex.EncodeToString(sum[:]) }() + `"`
+	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
+	future := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	cases := []struct {
+		name    string
+		headers map[string]string
+		status  int
+	}{
+		{"If-Match with the ETag", map[string]string{"If-Match": etag}, 200},
+		{"If-Match with the ETag in a list", map[string]string{"If-Match": `"other", ` + etag}, 200},
+		{"If-Match with another ETag", map[string]string{"If-Match": `"other"`}, 412},
+		{"If-Match true wins over If-Unmodified-Since false", map[string]string{"If-Match": etag, "If-Unmodified-Since": past}, 200},
+		{"If-Unmodified-Since before the write", map[string]string{"If-Unmodified-Since": past}, 412},
+		{"If-Unmodified-Since after the write", map[string]string{"If-Unmodified-Since": future}, 200},
+		{"If-None-Match with the ETag", map[string]string{"If-None-Match": etag}, 304},
+		{"If-None-Match with another ETag", map[string]string{"If-None-Match": `"other"`}, 200},
+		{"If-None-Match false wins over If-Modified-Since true", map[string]string{"If-None-Match": etag, "If-Modified-Since": past}, 304},
+		{"If-Modified-Since after the write", map[string]string{"If-Modified-Since": future}, 304},
+		{"If-Modified-Since before the write", map[string]string{"If-Modified-Since": past}, 200},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := api.do("GET", "/b/k?response-content-type=text%2Fplain", "", c.headers)
+			if rec.Code != c.status {
+				t.Fatalf("status %d, want %d: %s", rec.Code, c.status, rec.Body)
+			}
+			// Response-header overrides belong to a successful response only.
+			if got := rec.Header().Get("Content-Type"); (c.status == 200) != (got == "text/plain") {
+				t.Errorf("Content-Type %q with status %d", got, rec.Code)
+			}
+		})
+	}
+}
+
+func TestPresignedURLExpiry(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/b/k", "body", nil)
+	signedAt := time.Now().Add(-2 * time.Hour).UTC().Format("20060102T150405Z")
+	cases := []struct {
+		name, method, expires string
+		status                int
+	}{
+		{"a GET within its expiry", "GET", "86400", 200},
+		{"a GET past its expiry", "GET", "3600", 403},
+		{"a HEAD past its expiry", "HEAD", "3600", 403},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rec := api.do(c.method, "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date="+signedAt+"&X-Amz-Expires="+c.expires+"&X-Amz-Signature=abc", "", nil)
+			if rec.Code != c.status {
+				t.Fatalf("status %d, want %d", rec.Code, c.status)
+			}
+			if c.status == 403 && c.method == "GET" && errorCode(rec) != "AccessDenied" {
+				t.Errorf("code %q, want AccessDenied", errorCode(rec))
+			}
+		})
+	}
+}
+
+func TestSubresourcesAreNotImplemented(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/b/k", "body", nil)
+	for _, c := range []struct{ method, target string }{
+		{"PUT", "/b/k?tagging"},
+		{"DELETE", "/b/k?tagging"},
+		{"GET", "/b/k?acl"},
+		{"DELETE", "/b?policy"},
+		{"PUT", "/b?versioning"},
+		{"GET", "/b?versions"},
+	} {
+		if rec := api.do(c.method, c.target, "<Tagging/>", nil); rec.Code != 501 || errorCode(rec) != "NotImplemented" {
+			t.Errorf("%s %s = %d %q, want 501 NotImplemented", c.method, c.target, rec.Code, errorCode(rec))
+		}
+	}
+	if got := api.do("GET", "/b/k", "", nil).Body.String(); got != "body" {
+		t.Errorf("the object reads %q, want it untouched", got)
+	}
+}
+
+func TestMultipartUpload(t *testing.T) {
+	big := strings.Repeat("a", 5<<20)
+	start := func(api *testAPI) string {
+		var out struct {
+			UploadID string `xml:"UploadId"`
+		}
+		_ = xml.Unmarshal(api.do("POST", "/b/big?uploads", "", nil).Body.Bytes(), &out)
+		return out.UploadID
+	}
+	part := func(api *testAPI, id string, n int, body string) string {
+		return api.do("PUT", fmt.Sprintf("/b/big?uploadId=%s&partNumber=%d", id, n), body, nil).Header().Get("ETag")
+	}
+	complete := func(parts ...string) string {
+		var b strings.Builder
+		b.WriteString("<CompleteMultipartUpload>")
+		for i := 0; i+1 < len(parts); i += 2 {
+			fmt.Fprintf(&b, "<Part><PartNumber>%s</PartNumber><ETag>%s</ETag></Part>", parts[i], parts[i+1])
+		}
+		b.WriteString("</CompleteMultipartUpload>")
+		return b.String()
+	}
+
+	t.Run("completes with every part but the last at least 5 MiB", func(t *testing.T) {
+		api := newTestAPI(t)
+		id := start(api)
+		e1, e2 := part(api, id, 1, big), part(api, id, 2, "tail")
+		rec := api.do("POST", "/b/big?uploadId="+id, complete("1", e1, "2", e2), nil)
+		var out struct {
+			ETag string `xml:"ETag"`
+		}
+		_ = xml.Unmarshal(rec.Body.Bytes(), &out)
+		if rec.Code != 200 || !strings.HasSuffix(out.ETag, `-2"`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if got := api.do("HEAD", "/b/big", "", nil).Header().Get("Content-Length"); got != fmt.Sprint(5<<20+4) {
+			t.Fatalf("Content-Length %s", got)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		body   func(e1, e2 string) string
+		header map[string]string
+		status int
+		code   string
+	}{
+		{"a part other than the last under 5 MiB is EntityTooSmall", func(e1, e2 string) string { return complete("2", e2, "3", e2) }, nil, 400, "EntityTooSmall"},
+		{"an ETag that is not the part's is InvalidPart", func(e1, e2 string) string { return complete("1", e1, "2", `"0123"`) }, nil, 400, "InvalidPart"},
+		{"a part never uploaded is InvalidPart", func(e1, e2 string) string { return complete("1", e1, "4", e2) }, nil, 400, "InvalidPart"},
+		{"parts out of order are InvalidPartOrder", func(e1, e2 string) string { return complete("2", e2, "1", e1) }, nil, 400, "InvalidPartOrder"},
+		{"a part listed twice is InvalidPartOrder", func(e1, e2 string) string { return complete("1", e1, "1", e1) }, nil, 400, "InvalidPartOrder"},
+		{"no parts is MalformedXML", func(e1, e2 string) string { return complete() }, nil, 400, "MalformedXML"},
+		{"a size other than x-amz-mp-object-size is InvalidRequest", func(e1, e2 string) string { return complete("1", e1, "2", e2) }, map[string]string{"x-amz-mp-object-size": "7"}, 400, "InvalidRequest"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			api := newTestAPI(t)
+			id := start(api)
+			e1, e2 := part(api, id, 1, big), part(api, id, 2, "tail")
+			part(api, id, 3, "tail")
+			rec := api.do("POST", "/b/big?uploadId="+id, c.body(e1, e2), c.header)
+			if rec.Code != c.status || errorCode(rec) != c.code {
+				t.Fatalf("got %d %q, want %d %q", rec.Code, errorCode(rec), c.status, c.code)
+			}
+		})
+	}
+
+	t.Run("an unknown upload is NoSuchUpload", func(t *testing.T) {
+		api := newTestAPI(t)
+		rec := api.do("POST", "/b/big?uploadId=nope", complete("1", `"x"`), nil)
+		if rec.Code != 404 || errorCode(rec) != "NoSuchUpload" {
+			t.Fatalf("got %d %q", rec.Code, errorCode(rec))
+		}
+	})
+
+	t.Run("a part whose Content-MD5 does not match is BadDigest", func(t *testing.T) {
+		api := newTestAPI(t)
+		id := start(api)
+		rec := api.do("PUT", "/b/big?uploadId="+id+"&partNumber=1", "tail", map[string]string{"Content-MD5": md5Base64("other")})
+		if rec.Code != 400 || errorCode(rec) != "BadDigest" {
+			t.Fatalf("got %d %q", rec.Code, errorCode(rec))
+		}
+	})
+}
+
+func TestListObjects(t *testing.T) {
+	api := newTestAPI(t)
+	for _, key := range []string{"a/1", "a/2", "b/1", "c", "x%20y"} {
+		api.do("PUT", "/b/"+key, "x", nil)
+	}
+	type listing struct {
+		Contents []struct {
+			Key   string `xml:"Key"`
+			Owner *struct {
+				ID string `xml:"ID"`
+			} `xml:"Owner"`
+		} `xml:"Contents"`
+		CommonPrefixes []struct {
+			Prefix string `xml:"Prefix"`
+		} `xml:"CommonPrefixes"`
+		IsTruncated           bool   `xml:"IsTruncated"`
+		NextContinuationToken string `xml:"NextContinuationToken"`
+		StartAfter            string `xml:"StartAfter"`
+		KeyCount              int    `xml:"KeyCount"`
+	}
+	list := func(query string) listing {
+		var out listing
+		_ = xml.Unmarshal(api.do("GET", "/b?"+query, "", nil).Body.Bytes(), &out)
+		return out
+	}
+	names := func(l listing) []string {
+		var out []string
+		for _, p := range l.CommonPrefixes {
+			out = append(out, p.Prefix+" (prefix)")
+		}
+		for _, c := range l.Contents {
+			out = append(out, c.Key)
+		}
+		return out
+	}
+
+	t.Run("a common prefix not after start-after is left out", func(t *testing.T) {
+		if got := names(list("list-type=2&delimiter=/&start-after=a/1")); !reflect.DeepEqual(got, []string{"b/ (prefix)", "c", "x y"}) {
+			t.Fatalf("listed %q", got)
+		}
+	})
+
+	t.Run("pages of one walk the common prefixes and keys once each", func(t *testing.T) {
+		var got []string
+		query := "list-type=2&delimiter=/&max-keys=1"
+		for i := 0; i < 10; i++ {
+			page := list(query)
+			got = append(got, names(page)...)
+			if !page.IsTruncated {
+				break
+			}
+			query = "list-type=2&delimiter=/&max-keys=1&continuation-token=" + url.QueryEscape(page.NextContinuationToken)
+		}
+		if !reflect.DeepEqual(got, []string{"a/ (prefix)", "b/ (prefix)", "c", "x y"}) {
+			t.Fatalf("listed %q", got)
+		}
+	})
+
+	t.Run("encoding-type=url encodes StartAfter too", func(t *testing.T) {
+		if got := list("list-type=2&encoding-type=url&start-after=x%20a").StartAfter; got != "x+a" {
+			t.Fatalf("StartAfter = %q, want x+a", got)
+		}
+	})
+
+	t.Run("ListObjects gives each object its owner; ListObjectsV2 only with fetch-owner", func(t *testing.T) {
+		for query, want := range map[string]bool{"": true, "list-type=2": false, "list-type=2&fetch-owner=true": true} {
+			l := list(query)
+			if has := len(l.Contents) > 0 && l.Contents[0].Owner != nil && l.Contents[0].Owner.ID == "000000000000"; has != want {
+				t.Errorf("%q: owner present = %v, want %v", query, has, want)
+			}
+		}
+	})
+}
+
+func TestDeleteObjects(t *testing.T) {
+	objects := func(n int) string {
+		var b strings.Builder
+		b.WriteString("<Delete>")
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "<Object><Key>k%d</Key></Object>", i)
+		}
+		b.WriteString("</Delete>")
+		return b.String()
+	}
+	for _, c := range []struct {
+		name   string
+		body   string
+		status int
+		code   string
+	}{
+		{"1,000 keys are deleted", objects(1000), 200, ""},
+		{"more than 1,000 keys are MalformedXML", objects(1001), 400, "MalformedXML"},
+		{"no keys are MalformedXML", objects(0), 400, "MalformedXML"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := newTestAPI(t).do("POST", "/b?delete", c.body, nil)
+			if rec.Code != c.status || errorCode(rec) != c.code {
+				t.Fatalf("got %d %q, want %d %q", rec.Code, errorCode(rec), c.status, c.code)
+			}
+		})
+	}
+}
+
+func TestEventBridgeNotifications(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/b/a+b.json", "body", nil)
+	api.do("POST", "/b?delete", "<Delete><Object><Key>a+b.json</Key></Object></Delete>", nil)
+	if len(api.events) != 2 {
+		t.Fatalf("%d events, want 2", len(api.events))
+	}
+	created, deleted := api.events[0]["detail"].(map[string]any), api.events[1]["detail"].(map[string]any)
+	if created["event-version"] != "1.2" || created["reason"] != "PutObject" || created["deletion-type"] != nil {
+		t.Errorf("Object Created detail %v", created)
+	}
+	object := created["object"].(map[string]any)
+	if object["key"] != "a%2Bb.json" || object["size"] != int64(4) || object["etag"] != "841a2d689ad86bd1611447453c22c6fc" {
+		t.Errorf("Object Created object %v", object)
+	}
+	// S3 reports DeleteObject for any API delete, and an unversioned
+	// delete as permanent, without size or etag.
+	if deleted["reason"] != "DeleteObject" || deleted["deletion-type"] != "Permanently Deleted" || deleted["event-version"] != "1.2" {
+		t.Errorf("Object Deleted detail %v", deleted)
+	}
+	if object := deleted["object"].(map[string]any); object["size"] != nil || object["etag"] != nil {
+		t.Errorf("Object Deleted object %v", object)
 	}
 }

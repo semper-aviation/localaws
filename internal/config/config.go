@@ -169,11 +169,12 @@ type Slack struct {
 }
 
 // SlackChannel is a channel name (and optional id). Member false makes
-// posting answer not_in_channel.
+// posting answer not_in_channel; Archived makes it answer is_archived.
 type SlackChannel struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Member *bool  `json:"member"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Member   *bool  `json:"member"`
+	Archived bool   `json:"archived"`
 }
 
 // HubSpot configures the CRM fake.
