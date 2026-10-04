@@ -55,7 +55,13 @@ type upload struct {
 	filename string
 	data     []byte
 	uploaded bool
+	created  time.Time
 }
+
+// uploadLifetime is how long a file from files.getUploadURLExternal waits
+// for files.completeUploadExternal before it is dropped. Slack does not
+// document its own; this keeps abandoned uploads from piling up.
+const uploadLifetime = time.Hour
 
 // New returns a Slack fake that knows the configured channels.
 func New(store *outbox.Store, channels []Channel, strict bool) *API {
@@ -66,13 +72,31 @@ func New(store *outbox.Store, channels []Channel, strict bool) *API {
 		}
 		a.channels[c.ID] = c
 	}
-	// Channels the code posted to before a restart.
+	if strict {
+		return a // strict knows only the configured channels
+	}
+	// Channels the code posted to before a restart, unless configured: a
+	// configured channel keeps its flags, whether matched by id or by name.
 	for _, it := range store.List(outbox.Slack, 0) {
-		if id, name := it.Meta["channelId"], it.Meta["channel"]; id != "" && name != "" {
-			a.channels[id] = Channel{ID: id, Name: name}
+		id, name := it.Meta["channelId"], it.Meta["channel"]
+		if id == "" || name == "" {
+			continue
 		}
+		if _, known := a.channels[id]; known || a.namedLocked(name) {
+			continue
+		}
+		a.channels[id] = Channel{ID: id, Name: name}
 	}
 	return a
+}
+
+func (a *API) namedLocked(name string) bool {
+	for _, c := range a.channels {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // channelID gives a channel name a stable, Slack-shaped id.
@@ -180,21 +204,18 @@ func (a *API) listConversations(w http.ResponseWriter, params map[string]any) {
 		}
 		offset = n
 	}
-	a.mu.Lock()
-	all := make([]Channel, 0, len(a.channels))
-	for _, c := range a.channels {
-		all = append(all, c)
+	all := a.channelList()
+	if offset > len(all) { // a cursor never points past the end
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_cursor"})
+		return
 	}
-	a.mu.Unlock()
-	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
-
-	end, next := min(offset+limit, len(all)), ""
+	end, next := offset+min(limit, len(all)-offset), ""
 	if end < len(all) {
 		next = base64.StdEncoding.EncodeToString([]byte("offset:" + strconv.Itoa(end)))
 	}
 	excludeArchived := param(params, "exclude_archived") == "true" || param(params, "exclude_archived") == "1"
 	list := []map[string]any{}
-	for _, c := range all[min(offset, end):end] {
+	for _, c := range all[offset:end] {
 		if excludeArchived && c.Archived {
 			continue
 		}
@@ -206,6 +227,18 @@ func (a *API) listConversations(w http.ResponseWriter, params map[string]any) {
 		})
 	}
 	writeJSON(w, map[string]any{"ok": true, "channels": list, "response_metadata": map[string]string{"next_cursor": next}})
+}
+
+// channelList is every channel, by name.
+func (a *API) channelList() []Channel {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	all := make([]Channel, 0, len(a.channels))
+	for _, c := range a.channels {
+		all = append(all, c)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	return all
 }
 
 func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
@@ -371,27 +404,46 @@ func (a *API) getUploadURL(w http.ResponseWriter, r *http.Request, params map[st
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
 		return
 	}
+	id := a.newUpload(filename)
+	writeJSON(w, map[string]any{"ok": true, "upload_url": "http://" + r.Host + "/_slack/upload/" + id, "file_id": id})
+}
+
+func (a *API) newUpload(filename string) string {
 	id := fmt.Sprintf("F0LOCAL%06d", a.seq.Add(1)%1000000)
 	a.mu.Lock()
-	a.uploads[id] = &upload{filename: filename}
-	a.mu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "upload_url": "http://" + r.Host + "/_slack/upload/" + id, "file_id": id})
+	defer a.mu.Unlock()
+	a.expireUploadsLocked(time.Now())
+	a.uploads[id] = &upload{filename: filename, created: time.Now()}
+	return id
+}
+
+func (a *API) expireUploadsLocked(now time.Time) {
+	for id, up := range a.uploads {
+		if now.Sub(up.created) > uploadLifetime {
+			delete(a.uploads, id)
+		}
+	}
 }
 
 // receiveUpload is step 2: the bytes, posted to the URL from step 1.
 func (a *API) receiveUpload(w http.ResponseWriter, r *http.Request, id string) {
 	data, err := io.ReadAll(io.LimitReader(r.Body, 50*1024*1024))
-	a.mu.Lock()
-	up, ok := a.uploads[id]
-	if ok && err == nil {
-		up.data, up.uploaded = fileContent(r.Header.Get("Content-Type"), data), true
-	}
-	a.mu.Unlock()
-	if !ok || err != nil {
+	if err != nil || !a.storeUpload(id, fileContent(r.Header.Get("Content-Type"), data)) {
 		http.Error(w, "upload not found", http.StatusNotFound)
 		return
 	}
 	fmt.Fprintf(w, "OK - %d", len(data))
+}
+
+func (a *API) storeUpload(id string, data []byte) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.expireUploadsLocked(time.Now())
+	up, ok := a.uploads[id]
+	if ok {
+		up.data, up.uploaded = data, true
+	}
+	return ok
 }
 
 // fileContent takes the file out of a multipart body (the SDK sends one
@@ -412,16 +464,27 @@ func fileContent(contentType string, body []byte) []byte {
 	return content
 }
 
+// fileRef is one entry of files.completeUploadExternal's files.
+type fileRef struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
 // completeUpload is step 3: share the uploaded files in a channel, which is
 // what lands in the outbox.
 func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
-	var files []struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-	}
+	var files []fileRef
 	if raw, ok := decodeJSONString(params["files"]).([]any); ok {
 		encoded, _ := json.Marshal(raw)
 		_ = json.Unmarshal(encoded, &files)
+	}
+	seen := map[string]bool{}
+	for _, f := range files {
+		if seen[f.ID] { // each file is shared once
+			writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
+			return
+		}
+		seen[f.ID] = true
 	}
 	if len(files) == 0 {
 		writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
@@ -439,32 +502,11 @@ func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
 			return
 		}
 	}
-	type shared struct {
-		ID       string `json:"id"`
-		Title    string `json:"title"`
-		Filename string `json:"filename"`
-		Size     int    `json:"size"`
-		Content  string `json:"content,omitempty"`
+	out, ok := a.takeUploads(files)
+	if !ok {
+		writeJSON(w, map[string]any{"ok": false, "error": "file_not_found"})
+		return
 	}
-	var out []shared
-	a.mu.Lock()
-	for _, f := range files {
-		if up, ok := a.uploads[f.ID]; !ok || !up.uploaded {
-			a.mu.Unlock()
-			writeJSON(w, map[string]any{"ok": false, "error": "file_not_found"})
-			return
-		}
-	}
-	for _, f := range files {
-		up := a.uploads[f.ID]
-		entry := shared{ID: f.ID, Title: f.Title, Filename: up.filename, Size: len(up.data)}
-		if utf8.Valid(up.data) && len(up.data) <= 256*1024 {
-			entry.Content = string(up.data)
-		}
-		out = append(out, entry)
-		delete(a.uploads, f.ID)
-	}
-	a.mu.Unlock()
 	answer := make([]map[string]string, len(out))
 	titles := make([]string, len(out))
 	for i, f := range out {
@@ -491,6 +533,38 @@ func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
 	})
 	logx.Printf("slack", "caught file upload to #%s: %s", resolved.Name, strings.Join(titles, ", "))
 	writeJSON(w, map[string]any{"ok": true, "files": answer})
+}
+
+type sharedFile struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Filename string `json:"filename"`
+	Size     int    `json:"size"`
+	Content  string `json:"content,omitempty"`
+}
+
+// takeUploads removes the uploaded files, all or none: false when one was
+// never uploaded or has expired.
+func (a *API) takeUploads(files []fileRef) ([]sharedFile, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.expireUploadsLocked(time.Now())
+	for _, f := range files {
+		if up, ok := a.uploads[f.ID]; !ok || !up.uploaded {
+			return nil, false
+		}
+	}
+	out := make([]sharedFile, 0, len(files))
+	for _, f := range files {
+		up := a.uploads[f.ID]
+		entry := sharedFile{ID: f.ID, Title: f.Title, Filename: up.filename, Size: len(up.data)}
+		if utf8.Valid(up.data) && len(up.data) <= 256*1024 {
+			entry.Content = string(up.data)
+		}
+		out = append(out, entry)
+		delete(a.uploads, f.ID)
+	}
+	return out, true
 }
 
 // readParams accepts both encodings the Web API takes: form fields (the
@@ -562,11 +636,13 @@ func firstBlockText(blocks any) string {
 	return "(blocks)"
 }
 
+// truncate keeps the first n characters, never splitting one.
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(runes[:n]) + "…"
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

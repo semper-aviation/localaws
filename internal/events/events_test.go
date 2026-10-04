@@ -1,8 +1,14 @@
 package events
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
+	"time"
+
+	"github.com/semper-aviation/localaws/internal/logx"
+	"github.com/semper-aviation/localaws/internal/schedule"
+	"github.com/semper-aviation/localaws/internal/sqs"
 )
 
 func decode(t *testing.T, s string) map[string]any {
@@ -55,6 +61,11 @@ func TestMatches(t *testing.T) {
 		{"exists does not see an intermediate node", `{"detail":{"object":[{"exists":true}]}}`, event("b", "k"), false},
 		{"null matches null", `{"v":[null]}`, `{"v":null}`, true},
 		{"null does not match an empty string", `{"v":[null]}`, `{"v":""}`, false},
+		{"exists false under a missing object", `{"detail":{"request":{"user":[{"exists":false}]}}}`, event("b", "k"), true},
+		{"exists true under a missing object", `{"detail":{"request":{"user":[{"exists":true}]}}}`, event("b", "k"), false},
+		{"exists false under a missing top-level object", `{"other":{"x":[{"exists":false}]}}`, event("b", "k"), true},
+		{"exists false on an intermediate node", `{"detail":{"object":[{"exists":false}]}}`, event("b", "k"), true},
+		{"a value under a missing object", `{"detail":{"request":{"user":["u"]}}}`, event("b", "k"), false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -62,5 +73,69 @@ func TestMatches(t *testing.T) {
 				t.Fatalf("Matches = %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+// An event built in Go, as S3 builds its notifications: the object size is an
+// int64, where a pattern's numbers decode as float64.
+func TestMatchesGoNumbers(t *testing.T) {
+	event := func(size any) map[string]any {
+		return map[string]any{"source": "aws.s3", "detail": map[string]any{"object": map[string]any{"key": "k", "size": size}}}
+	}
+	cases := []struct {
+		name, pattern string
+		size          any
+		want          bool
+	}{
+		{"numeric range on an int64", `{"detail":{"object":{"size":[{"numeric":[">",1,"<=",3]}]}}}`, int64(3), true},
+		{"numeric range excludes an int64", `{"detail":{"object":{"size":[{"numeric":[">",5]}]}}}`, int64(3), false},
+		{"exact number on an int64", `{"detail":{"object":{"size":[3]}}}`, int64(3), true},
+		{"exact number on another int64", `{"detail":{"object":{"size":[4]}}}`, int64(3), false},
+		{"anything-but 0 excludes a 0-byte object", `{"detail":{"object":{"size":[{"anything-but":[0]}]}}}`, int64(0), false},
+		{"anything-but 0 keeps a 3-byte object", `{"detail":{"object":{"size":[{"anything-but":[0]}]}}}`, int64(3), true},
+		{"anything-but a single 0", `{"detail":{"object":{"size":[{"anything-but":0}]}}}`, int64(0), false},
+		{"numeric on an int", `{"detail":{"object":{"size":[{"numeric":["=",3]}]}}}`, 3, true},
+		{"numeric on a json.Number", `{"detail":{"object":{"size":[{"numeric":["<",10]}]}}}`, json.Number("3"), true},
+		{"a string is not a number", `{"detail":{"object":{"size":[3]}}}`, "3", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Matches(decode(t, c.pattern), event(c.size)); got != c.want {
+				t.Fatalf("Matches = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFifoQueueTarget(t *testing.T) {
+	logx.SetQuiet(true)
+	engine := sqs.NewEngine("000000000000", "us-east-2", func(n string) string { return n })
+	engine.Create(sqs.QueueConfig{Name: "events.fifo"})
+	bus := &Bus{Engine: engine}
+	bus.Add(&Rule{Name: "uploads", Pattern: map[string]any{"source": []any{"aws.s3"}}, Enabled: true, Targets: []Target{{Queue: "events.fifo"}}})
+	event := map[string]any{"id": "7bf73129-1428-4cd3-a780-95db273d1602", "source": "aws.s3", "detail-type": "Object Created"}
+	bus.Put(event)
+	bus.Put(event) // EventBridge retrying the same event
+	got, err := engine.Receive(context.Background(), "events.fifo", 10, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].GroupID != "uploads" || got[0].DeduplicationID != "7bf73129-1428-4cd3-a780-95db273d1602" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestNextSlot(t *testing.T) {
+	everyMinute, err := schedule.Parse("cron(* * * * ? *)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	early := slot.Add(-2 * time.Millisecond) // the timer woke before the wall clock reached the slot
+	if got := nextSlot(everyMinute, early, slot); !got.Equal(slot.Add(time.Minute)) {
+		t.Fatalf("after firing %s at %s: next %s, want %s", slot, early, got, slot.Add(time.Minute))
+	}
+	if got := nextSlot(everyMinute, early, time.Time{}); !got.Equal(slot) {
+		t.Fatalf("before any fire: next %s, want %s", got, slot)
 	}
 }

@@ -40,3 +40,35 @@ func TestCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseVariables(t *testing.T) {
+	local := []string{"localhost", "127.0.0.1", "::1"}
+	cases := []struct {
+		key, value string
+		violates   bool
+	}{
+		{"PGHOST", "localhost", false},
+		{"PGHOST", "/var/run/postgresql", false},
+		{"PGHOST", "db.prod.internal", true},
+		{"PGHOST", "localhost,db.prod.internal", true},
+		{"DATABASE_URL", "postgres://u:p@localhost:5432/app", false},
+		{"DATABASE_URL", "postgresql://u:p@[::1]:5432/app", false},
+		{"DATABASE_URL", "postgres:///app?host=/tmp", false},
+		{"DATABASE_URL", "postgres://u:p@prod.rds.amazonaws.com:5432/app", true},
+		{"DATABASE_URL", "postgres://u:p@localhost/app?host=prod.rds.amazonaws.com", true},
+		{"DATABASE_URL", "host=prod.rds.amazonaws.com dbname=app", true},
+		{"DATABASE_URL", "host=127.0.0.1 dbname=app", false},
+	}
+	for _, c := range cases {
+		got := len(Check(map[string]string{c.key: c.value}, local, nil)) > 0
+		if got != c.violates {
+			t.Errorf("%s=%s: violation %v, want %v", c.key, c.value, got, c.violates)
+		}
+	}
+}
+
+func TestUnknown(t *testing.T) {
+	if got := Unknown([]string{"database-not-local", "stripe-live", "environment-prod"}); !reflect.DeepEqual(got, []string{"stripe-live"}) {
+		t.Fatalf("Unknown = %v, want [stripe-live]", got)
+	}
+}

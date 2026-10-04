@@ -204,6 +204,34 @@ func TestPaymentIntents(t *testing.T) {
 		}
 	})
 
+	t.Run("an update applies the amount and payment method a later confirmation uses", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", unconfirmed())
+		id := intent["id"].(string)
+		code, updated := post(t, api, "/v1/payment_intents/"+id, url.Values{"amount": {"20000"}, "payment_method": {"pm_card_visa"}, "capture_method": {"automatic"}, "metadata[note]": {"x"}})
+		if code != 200 || updated["amount"] != float64(20000) || updated["payment_method"] != "pm_card_visa" || updated["capture_method"] != "automatic" || updated["status"] != "requires_confirmation" {
+			t.Fatalf("%d %v", code, updated)
+		}
+		code, confirmed := post(t, api, "/v1/payment_intents/"+id+"/confirm", url.Values{})
+		if code != 200 || confirmed["status"] != "succeeded" || confirmed["amount_received"] != float64(20000) {
+			t.Fatalf("%d %v", code, confirmed)
+		}
+	})
+
+	t.Run("an update refuses an amount Stripe would", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", unconfirmed())
+		for value, want := range map[string]string{"49": "amount_too_small", "12.5": "parameter_invalid_integer", "": "parameter_invalid_empty"} {
+			code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string), url.Values{"amount": {value}})
+			if code != 400 || at(out, "error", "code") != want {
+				t.Errorf("amount %q: %d %v", value, code, out)
+			}
+		}
+		if got, _ := api.Get(intent["id"].(string)); got["amount"] != int64(12345) {
+			t.Fatalf("amount %v", got["amount"])
+		}
+	})
+
 	t.Run("an update clears the last payment error", func(t *testing.T) {
 		api := New()
 		_, declined := post(t, api, "/v1/payment_intents", hold("ctoken_decline"))
@@ -355,16 +383,28 @@ func TestValidation(t *testing.T) {
 	}{
 		{"a cancellation_reason Stripe does not have", "cancel", "cancellation_reason", "changed_mind", nil},
 		{"an amount_to_capture in fractions of a cent", "capture", "amount_to_capture", "100.5", "parameter_invalid_integer"},
+		{"an amount_to_capture of 0", "capture", "amount_to_capture", "0", "parameter_invalid_integer"},
+		{"a negative amount_to_capture", "capture", "amount_to_capture", "-5", "parameter_invalid_integer"},
+		{"an update with a parameter Stripe does not take", "", "amount_to_refund", "100", "parameter_unknown"},
+		{"an update of the amount once held", "", "amount", "500", "payment_intent_unexpected_state"},
 	}
 	for _, tc := range actions {
 		t.Run("refuses "+tc.name+" and leaves the intent", func(t *testing.T) {
 			api := New()
 			_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
-			code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/"+tc.action, url.Values{tc.param: {tc.value}})
-			if code != 400 || at(out, "error", "type") != "invalid_request_error" || at(out, "error", "code") != tc.code || at(out, "error", "param") != tc.param {
+			path := "/v1/payment_intents/" + intent["id"].(string)
+			if tc.action != "" {
+				path += "/" + tc.action
+			}
+			param := any(tc.param)
+			if tc.code == "payment_intent_unexpected_state" {
+				param = nil
+			}
+			code, out := post(t, api, path, url.Values{tc.param: {tc.value}})
+			if code != 400 || at(out, "error", "type") != "invalid_request_error" || at(out, "error", "code") != tc.code || at(out, "error", "param") != param {
 				t.Fatalf("%d %v", code, out)
 			}
-			if got, _ := api.Get(intent["id"].(string)); got["status"] != "requires_capture" {
+			if got, _ := api.Get(intent["id"].(string)); got["status"] != "requires_capture" || got["amount"] != int64(12345) {
 				t.Fatalf("the intent changed: %v", got)
 			}
 		})
@@ -386,6 +426,18 @@ func TestValidation(t *testing.T) {
 		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/confirm", url.Values{})
 		want := "You cannot confirm this PaymentIntent because it's missing a payment method. You can either update the PaymentIntent with a payment method and then confirm it again, or confirm it again directly with a payment method or ConfirmationToken."
 		if code != 400 || at(out, "error", "code") != "payment_intent_unexpected_state" || at(out, "error", "message") != want || at(out, "error", "payment_intent", "status") != "requires_payment_method" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("a repeated parameter is checked and used with its last value, as Stripe reads it", func(t *testing.T) {
+		form := hold("ctoken_ok")
+		form["amount"] = []string{"1", "5000"}
+		if code, out := post(t, New(), "/v1/payment_intents", form); code != 200 || out["amount"] != float64(5000) || out["amount_capturable"] != float64(5000) {
+			t.Fatalf("%d %v", code, out)
+		}
+		form["amount"] = []string{"5000", "1"}
+		if code, out := post(t, New(), "/v1/payment_intents", form); code != 400 || at(out, "error", "code") != "amount_too_small" {
 			t.Fatalf("%d %v", code, out)
 		}
 	})
@@ -844,17 +896,37 @@ func TestIdempotency(t *testing.T) {
 }
 
 func TestFormNesting(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("metadata[a]=1&metadata[b][c]=2&payment_method_types[0]=card&payment_method_types[1]=link&expand[]=latest_charge"))
-	values, err := readForm(req)
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name, body string
+		want       map[string]any
+	}{
+		{"maps, indexed lists and appended lists",
+			"metadata[a]=1&metadata[b][c]=2&payment_method_types[0]=card&payment_method_types[1]=link&expand[]=latest_charge",
+			map[string]any{
+				"metadata":             map[string]any{"a": "1", "b": map[string]any{"c": "2"}},
+				"payment_method_types": []any{"card", "link"},
+				"expand":               []any{"latest_charge"},
+			}},
+		{"metadata keys that are numbers", "metadata[0]=zero&metadata[123]=n",
+			map[string]any{"metadata": map[string]any{"0": "zero", "123": "n"}}},
+		{"metadata mixing number and name keys", "metadata[0]=zero&metadata[tripId]=t1",
+			map[string]any{"metadata": map[string]any{"0": "zero", "tripId": "t1"}}},
+		{"nested metadata keys that are numbers", "payment_method_data[metadata][7]=x",
+			map[string]any{"payment_method_data": map[string]any{"metadata": map[string]any{"7": "x"}}}},
+		{"more than ten list items, in index order", "items[2]=c&items[10]=k&items[0]=a&items[1]=b&items[3]=d&items[4]=e&items[5]=f&items[6]=g&items[7]=h&items[8]=i&items[9]=j",
+			map[string]any{"items": []any{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}}},
+		{"a list of objects", "items[0][price]=p1&items[1][price]=p2&items[1][quantity]=2",
+			map[string]any{"items": []any{map[string]any{"price": "p1"}, map[string]any{"price": "p2", "quantity": "2"}}}},
+		{"a repeated parameter, taking the last value", "amount=5000&amount=1&expand[]=a&expand[]=b",
+			map[string]any{"amount": "1", "expand": []any{"a", "b"}}},
 	}
-	want := map[string]any{
-		"metadata":             map[string]any{"a": "1", "b": map[string]any{"c": "2"}},
-		"payment_method_types": []any{"card", "link"},
-		"expand":               []any{"latest_charge"},
-	}
-	if got := nest(values); !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %#v", got)
+	for _, c := range cases {
+		values, err := readForm(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(c.body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := nest(values); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %#v", c.name, got)
+		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 type captured struct {
 	path    string
+	query   string
 	headers http.Header
 	body    string
 }
@@ -43,7 +44,7 @@ func newTestSender(t *testing.T, targets map[string]config.WebhookTarget, functi
 	var got []captured
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		got = append(got, captured{path: r.URL.Path, headers: r.Header.Clone(), body: string(body)})
+		got = append(got, captured{path: r.URL.Path, query: r.URL.RawQuery, headers: r.Header.Clone(), body: string(body)})
 		_, _ = w.Write([]byte(`{"received":true}`))
 	}))
 	t.Cleanup(srv.Close)
@@ -192,6 +193,41 @@ func TestSend(t *testing.T) {
 		}
 		if item, _ := store.Get(sms.ID); item.Meta["status"] != "undelivered" {
 			t.Fatalf("SMS status %q", item.Meta["status"])
+		}
+	})
+
+	t.Run("posts a Twilio status callback to the message's own StatusCallback, signed over it with its query string", func(t *testing.T) {
+		const statusCallback = "https://abc123.lambda-url.us-east-1.on.aws/twilio/status?leg=7&env=sandbox"
+		s, store, got := newTestSender(t,
+			map[string]config.WebhookTarget{"twilio": {Function: "sms-hook", SecretEnv: "TOKEN", URLEnv: "CALLBACK_URL"}},
+			map[string][]string{"sms-hook": {"TOKEN=tw-token", "CALLBACK_URL=https://hooks.example.test/twilio"}})
+		store.Add(outbox.Item{Kind: outbox.SMS, To: []string{"+15005550009"}, Meta: map[string]string{"sid": "SM9", "accountSid": "AC9", "statusCallback": statusCallback}, Payload: json.RawMessage(`{}`)})
+
+		send(t, s, Request{Provider: "twilio", Event: "sent", Ref: "SM9"})
+
+		req := (*got)[0]
+		form, _ := url.ParseQuery(req.body)
+		if req.path != "/lambda-url/sms-hook/twilio/status" || req.query != "leg=7&env=sandbox" {
+			t.Fatalf("posted to %s?%s", req.path, req.query)
+		}
+		if req.headers.Get("X-Twilio-Signature") != twilioSignature("tw-token", statusCallback, form) {
+			t.Fatal("X-Twilio-Signature is not signed over the StatusCallback")
+		}
+	})
+
+	t.Run("posts a Twilio status callback on this machine to that URL, with no urlEnv needed", func(t *testing.T) {
+		s, store, got := newTestSender(t,
+			map[string]config.WebhookTarget{"twilio": {Function: "sms-hook", SecretEnv: "TOKEN"}},
+			map[string][]string{"sms-hook": {"TOKEN=tw-token"}})
+		statusCallback := s.BaseURL + "/_hooks/sms-status?trip=42"
+		store.Add(outbox.Item{Kind: outbox.SMS, To: []string{"+15005550009"}, Meta: map[string]string{"sid": "SM8", "accountSid": "AC8", "statusCallback": statusCallback}, Payload: json.RawMessage(`{}`)})
+
+		send(t, s, Request{Provider: "twilio", Event: "delivered", Ref: "SM8"})
+
+		req := (*got)[0]
+		form, _ := url.ParseQuery(req.body)
+		if req.path != "/_hooks/sms-status" || req.query != "trip=42" || req.headers.Get("X-Twilio-Signature") != twilioSignature("tw-token", statusCallback, form) {
+			t.Fatalf("posted to %s?%s", req.path, req.query)
 		}
 	})
 

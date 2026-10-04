@@ -2,15 +2,20 @@ package replay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
 
@@ -227,5 +232,359 @@ func TestURL(t *testing.T) {
 	}
 	if !IsLocal("http://127.0.0.1:4566/_replay/X") || IsLocal("http://localhost:5000/api") {
 		t.Error("IsLocal must only match localaws's own replay URLs")
+	}
+}
+
+// serve sends one request through the proxy.
+func serve(p *Proxy, method, target, body string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
+	return rec
+}
+
+func TestSavedModes(t *testing.T) {
+	logx.SetQuiet(true)
+	newProxy := func(configured string) *Proxy {
+		p, _ := New(t.TempDir())
+		p.Add(Service{Var: "X", Upstream: "https://example.com", Mode: configured})
+		return p
+	}
+	snapshot := func(p *Proxy) []byte {
+		raw, _ := json.Marshal(p.Snapshot())
+		return raw
+	}
+	mode := func(p *Proxy) string { return p.Services()[0]["mode"].(string) }
+
+	running := newProxy(Auto)
+	if got := string(snapshot(running)); got != "{}" {
+		t.Fatalf("configured modes were saved: %s", got)
+	}
+	_ = running.SetMode("X", Record)
+	saved := snapshot(running)
+
+	t.Run("a runtime mode survives a restart while the config is unchanged", func(t *testing.T) {
+		p := newProxy(Auto)
+		if err := p.Restore(saved); err != nil || mode(p) != Record {
+			t.Fatalf("mode %s, %v", mode(p), err)
+		}
+	})
+	t.Run("a config edit since the runtime change wins", func(t *testing.T) {
+		p := newProxy(Replay)
+		_ = p.Restore(saved)
+		if mode(p) != Replay {
+			t.Fatalf("mode %s; the saved override pinned it", mode(p))
+		}
+	})
+	t.Run("an old snapshot of every mode pins nothing", func(t *testing.T) {
+		p := newProxy(Replay)
+		_ = p.Restore([]byte(`{"X":"record"}`))
+		if mode(p) != Replay {
+			t.Fatalf("mode %s", mode(p))
+		}
+	})
+	t.Run("reset leaves nothing to save", func(t *testing.T) {
+		p := newProxy(Auto)
+		_ = p.SetMode("X", Passthrough)
+		p.Reset()
+		if got := string(snapshot(p)); got != "{}" || mode(p) != Auto {
+			t.Fatalf("after reset: %s, mode %s", got, mode(p))
+		}
+	})
+}
+
+func TestUnrecordedStatuses(t *testing.T) {
+	logx.SetQuiet(true)
+	var hits atomic.Int32
+	var status atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(int(status.Load()))
+		fmt.Fprintf(w, `{"status":%d}`, status.Load())
+	}))
+	defer upstream.Close()
+	newProxy := func(mode string) *Proxy {
+		p, _ := New(t.TempDir())
+		p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: mode})
+		return p
+	}
+
+	for _, tc := range []struct {
+		status    int
+		wantCalls int32
+	}{
+		{401, 2}, {403, 2}, {407, 2}, {408, 2}, {429, 2}, {500, 2}, {503, 2},
+		{200, 1}, {404, 1}, {400, 1},
+	} {
+		t.Run(fmt.Sprintf("auto mode and a %d", tc.status), func(t *testing.T) {
+			hits.Store(0)
+			status.Store(int32(tc.status))
+			p := newProxy(Auto)
+			for i := 0; i < 2; i++ {
+				if rec := serve(p, "GET", "/_replay/X/quote", ""); rec.Code != tc.status {
+					t.Fatalf("answered %d", rec.Code)
+				}
+			}
+			if hits.Load() != tc.wantCalls {
+				t.Fatalf("%d upstream calls, want %d", hits.Load(), tc.wantCalls)
+			}
+		})
+	}
+
+	t.Run("record mode keeps the good recording when the service throttles", func(t *testing.T) {
+		p := newProxy(Record)
+		status.Store(200)
+		serve(p, "GET", "/_replay/X/quote", "")
+		status.Store(429)
+		if rec := serve(p, "GET", "/_replay/X/quote", ""); rec.Code != 429 {
+			t.Fatalf("the caller got %d, not the live 429", rec.Code)
+		}
+		_ = p.SetMode("X", Replay)
+		if rec := serve(p, "GET", "/_replay/X/quote", ""); rec.Code != 200 || rec.Body.String() != `{"status":200}` {
+			t.Fatalf("the recording became %d %s", rec.Code, rec.Body)
+		}
+	})
+}
+
+func TestResponseHeaders(t *testing.T) {
+	logx.SetQuiet(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("X-Amzn-ErrorType", "ThrottlingException")
+		h.Set("x-amzn-RequestId", "req-1")
+		h.Set("Retry-After", "7")
+		h.Add("Set-Cookie", "a=1")
+		h.Add("Set-Cookie", "b=2")
+		h.Set("X-Ratelimit-Remaining", "0")
+		h.Set("Connection", "X-Hop")
+		h.Set("X-Hop", "per-connection")
+		switch r.URL.Path {
+		case "/gzip":
+			if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+				t.Errorf("the transport did not ask for gzip")
+			}
+			h.Set("Content-Encoding", "gzip")
+			zw := gzip.NewWriter(w)
+			_, _ = zw.Write([]byte(`{"zipped":true}`))
+			_ = zw.Close()
+		case "/br":
+			h.Set("Content-Encoding", "br")
+			_, _ = w.Write([]byte{0x8b, 0xff, 0x01, 0x02})
+		default:
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte(`{"message":"slow down"}`))
+		}
+	}))
+	defer upstream.Close()
+	newProxy := func(mode string) *Proxy {
+		p, _ := New(t.TempDir())
+		p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: mode})
+		return p
+	}
+
+	t.Run("passthrough passes every end-to-end header", func(t *testing.T) {
+		rec := serve(newProxy(Passthrough), "POST", "/_replay/X/converse", "{}")
+		h := rec.Header()
+		if rec.Code != 429 || h.Get("X-Amzn-Errortype") != "ThrottlingException" || h.Get("X-Amzn-Requestid") != "req-1" || h.Get("Retry-After") != "7" || h.Get("X-Ratelimit-Remaining") != "0" || len(h.Values("Set-Cookie")) != 2 {
+			t.Fatalf("%d %v", rec.Code, h)
+		}
+		if h.Get("X-Hop") != "" || h.Get("Connection") != "" {
+			t.Fatalf("passed on hop-by-hop headers: %v", h)
+		}
+	})
+
+	t.Run("a recording keeps the headers callers act on, not cookies", func(t *testing.T) {
+		p := newProxy(Record)
+		serve(p, "GET", "/_replay/X/br", "")
+		_ = p.SetMode("X", Replay)
+		rec := serve(p, "GET", "/_replay/X/br", "")
+		h := rec.Header()
+		if h.Get("X-Amzn-Errortype") != "ThrottlingException" || h.Get("X-Amzn-Requestid") != "req-1" || h.Get("Retry-After") != "7" || h.Get("Content-Type") != "application/json" {
+			t.Fatalf("replayed headers %v", h)
+		}
+		if h.Get("Set-Cookie") != "" {
+			t.Fatalf("recorded a cookie: %v", h)
+		}
+		if h.Get("Content-Encoding") != "br" || !bytes.Equal(rec.Body.Bytes(), []byte{0x8b, 0xff, 0x01, 0x02}) {
+			t.Fatalf("an encoded body lost its encoding: %v %x", h, rec.Body.Bytes())
+		}
+	})
+
+	t.Run("a body the transport decoded is not labelled gzip", func(t *testing.T) {
+		rec := serve(newProxy(Passthrough), "GET", "/_replay/X/gzip", "")
+		if rec.Header().Get("Content-Encoding") != "" || rec.Body.String() != `{"zipped":true}` {
+			t.Fatalf("%v %q", rec.Header(), rec.Body)
+		}
+	})
+
+	t.Run("an old recording still plays back", func(t *testing.T) {
+		dir := t.TempDir()
+		p, _ := New(dir)
+		p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: Replay})
+		old := `{"recordedAt":"2026-01-02T00:00:00Z","method":"GET","path":"/old","status":200,"headers":{"Content-Type":"text/plain","Etag":"\"v1\""},"response":"hello"}`
+		file := filepath.Join(dir, "X", cassetteKey("GET", "/old", "", "", nil, true)+".json")
+		_ = os.MkdirAll(filepath.Dir(file), 0o755)
+		_ = os.WriteFile(file, []byte(old), 0o644)
+		rec := serve(p, "GET", "/_replay/X/old", "")
+		if rec.Code != 200 || rec.Body.String() != "hello" || rec.Header().Get("Etag") != `"v1"` {
+			t.Fatalf("%d %v %q", rec.Code, rec.Header(), rec.Body)
+		}
+	})
+}
+
+func TestUpstreamURLs(t *testing.T) {
+	logx.SetQuiet(true)
+	var hits atomic.Int32
+	var seen atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		seen.Store(r.RequestURI)
+		_, _ = w.Write([]byte(r.RequestURI))
+	}))
+	defer upstream.Close()
+	newProxy := func(base string) *Proxy {
+		p, _ := New(t.TempDir())
+		p.Add(Service{Var: "X", Upstream: base, Mode: Auto})
+		return p
+	}
+
+	t.Run("escaped characters in the path reach the service as sent", func(t *testing.T) {
+		rec := serve(newProxy(upstream.URL+"/v3"), "GET", "/_replay/X/files/a%2Fb%3Fc%23d%25e?q=1", "")
+		if rec.Code != 200 || seen.Load() != "/v3/files/a%2Fb%3Fc%23d%25e?q=1" {
+			t.Fatalf("%d, upstream saw %v", rec.Code, seen.Load())
+		}
+	})
+	t.Run("an escaped slash is a different recording from a slash", func(t *testing.T) {
+		hits.Store(0)
+		p := newProxy(upstream.URL)
+		serve(p, "GET", "/_replay/X/files/a%2Fb", "")
+		serve(p, "GET", "/_replay/X/files/a/b", "")
+		if hits.Load() != 2 {
+			t.Fatalf("%d upstream calls", hits.Load())
+		}
+	})
+	t.Run("an upstream with a query keeps the path before it", func(t *testing.T) {
+		serve(newProxy(upstream.URL+"/api?key=k"), "GET", "/_replay/X/estimate?a=1", "")
+		if seen.Load() != "/api/estimate?key=k&a=1" {
+			t.Fatalf("upstream saw %v", seen.Load())
+		}
+	})
+}
+
+func TestRecordingFiles(t *testing.T) {
+	logx.SetQuiet(true)
+	var hits atomic.Int32
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-release
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	p, _ := New(dir)
+	p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: Auto})
+
+	var wg sync.WaitGroup
+	codes := make([]int, 8)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			codes[i] = serve(p, "GET", "/_replay/X/quote", "").Code
+		}(i)
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	for i, code := range codes {
+		if code != 200 {
+			t.Fatalf("request %d answered %d", i, code)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("concurrent identical requests made %d upstream calls", hits.Load())
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, "X"))
+	if len(entries) != 1 {
+		t.Fatalf("files left: %v", entries)
+	}
+	info, _ := entries[0].Info()
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("recording mode %v", info.Mode().Perm())
+	}
+}
+
+func TestSizeLimits(t *testing.T) {
+	logx.SetQuiet(true)
+	defer func(req, res int) { maxRequestBody, maxResponseBody = req, res }(maxRequestBody, maxResponseBody)
+	maxRequestBody, maxResponseBody = 16, 16
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(strings.Repeat("x", len(r.URL.Path))))
+	}))
+	defer upstream.Close()
+	dir := t.TempDir()
+	p, _ := New(dir)
+	p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: Auto})
+
+	if rec := serve(p, "POST", "/_replay/X/a", strings.Repeat("b", 17)); rec.Code != http.StatusRequestEntityTooLarge || hits.Load() != 0 {
+		t.Fatalf("an oversized request: %d, %d upstream calls", rec.Code, hits.Load())
+	}
+	if rec := serve(p, "POST", "/_replay/X/a", strings.Repeat("b", 16)); rec.Code != 200 {
+		t.Fatalf("a request at the limit: %d %s", rec.Code, rec.Body)
+	}
+	rec := serve(p, "GET", "/_replay/X/a-path-over-16-chars", "")
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "over") {
+		t.Fatalf("an oversized response: %d %s", rec.Code, rec.Body)
+	}
+	if n := countRecordings(filepath.Join(dir, "X")); n != 1 {
+		t.Fatalf("%d recordings; the oversized response was recorded", n)
+	}
+}
+
+func TestHeaderTimeout(t *testing.T) {
+	logx.SetQuiet(true)
+	defer func(d time.Duration) { headerTimeout = d }(headerTimeout)
+	headerTimeout = 100 * time.Millisecond
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow-headers" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte("first "))
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write([]byte("last"))
+	}))
+	defer upstream.Close()
+	p, _ := New(t.TempDir())
+	p.Add(Service{Var: "X", Upstream: upstream.URL, Mode: Passthrough})
+
+	if rec := serve(p, "GET", "/_replay/X/stream", ""); rec.Code != 200 || rec.Body.String() != "first last" {
+		t.Fatalf("a slow body was cut off: %d %q", rec.Code, rec.Body)
+	}
+	if rec := serve(p, "GET", "/_replay/X/slow-headers", ""); rec.Code != http.StatusBadGateway {
+		t.Fatalf("slow headers: %d", rec.Code)
+	}
+}
+
+func TestClear(t *testing.T) {
+	dir := t.TempDir()
+	p, _ := New(dir)
+	p.Add(Service{Var: "X", Upstream: "https://example.com"})
+	file := filepath.Join(dir, "X", "get-1.json")
+	_ = save(file, Cassette{Status: 200})
+	if err := p.Clear(""); err == nil {
+		t.Fatal("an empty name was accepted")
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("an empty name deleted recordings: %v", err)
+	}
+	if err := p.Clear("all"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("all kept %s", file)
 	}
 }

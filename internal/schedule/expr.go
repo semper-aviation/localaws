@@ -167,13 +167,13 @@ func (c *cron) parseDayOfWeek(field string) error {
 
 func fill(set []bool, field string, lo, hi int, names map[string]int, steps bool) error {
 	for _, part := range strings.Split(field, ",") {
-		step := 1
+		step, stepped := 1, false
 		if base, s, ok := strings.Cut(part, "/"); ok {
 			n, err := strconv.Atoi(s)
 			if !steps || err != nil || n <= 0 {
 				return fmt.Errorf("bad step %q", part)
 			}
-			step, part = n, base
+			step, stepped, part = n, true, base
 		}
 		from, to := lo, hi
 		switch {
@@ -192,8 +192,9 @@ func fill(set []bool, field string, lo, hi int, names map[string]int, steps bool
 			if err != nil {
 				return err
 			}
+			// N/step runs from N to the field's end; a bare N is just N.
 			from = v
-			if step == 1 {
+			if !stepped {
 				to = v
 			}
 		}

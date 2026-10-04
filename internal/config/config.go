@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/semper-aviation/localaws/internal/hooks"
+	"github.com/semper-aviation/localaws/internal/replay"
 )
 
 // ManifestSchemaVersion is the manifest format this localaws reads.
@@ -244,7 +247,8 @@ type Schedules struct {
 }
 
 type Postgres struct {
-	Enabled              bool     `json:"enabled"`
+	// Enabled defaults to true; serve --no-postgres turns it off for a run.
+	Enabled              *bool    `json:"enabled"`
 	URL                  string   `json:"url"`
 	AllowedHosts         []string `json:"allowedHosts"`
 	PendingMaxAgeMinutes int      `json:"pendingMaxAgeMinutes"`
@@ -292,6 +296,18 @@ func Load(path string) (*Local, *Manifest, error) {
 			return nil, nil, fmt.Errorf("%s: hubspot.associationTypes.%s needs a \"<fromType>/<toType>\" key and a defaultTypeId", abs, pair)
 		}
 	}
+	// Checked here, not when used: an unknown mode used to act like record
+	// and call the real service.
+	for name, r := range local.Replay {
+		if err := replay.CheckMode(r.Mode); err != nil {
+			return nil, nil, fmt.Errorf("%s: replay.%s.%w", abs, name, err)
+		}
+	}
+	for name, h := range local.Hooks {
+		if err := hooks.CheckStatus(h.Status); err != nil {
+			return nil, nil, fmt.Errorf("%s: hooks.%s.%w", abs, name, err)
+		}
+	}
 	manifestRaw, err := os.ReadFile(local.Manifest)
 	if err != nil {
 		hint := ""
@@ -313,12 +329,18 @@ func Load(path string) (*Local, *Manifest, error) {
 }
 
 // Find walks up from the working directory to localaws.json (or
-// tools/localaws/localaws.json).
+// tools/localaws/localaws.json), no further than the repository root, or
+// the home directory outside a repository. The file runs commands, so one
+// planted above them (in /tmp, say) must not be picked up.
 func Find() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		return "", err
 	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	stop := searchBoundary(dir)
 	for {
 		for _, candidate := range []string{
 			filepath.Join(dir, "localaws.json"),
@@ -329,11 +351,35 @@ func Find() (string, error) {
 			}
 		}
 		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", fmt.Errorf("no localaws.json (or tools/localaws/localaws.json) in the working directory or above it; pass --config")
+		if dir == stop || parent == dir {
+			return "", fmt.Errorf("no localaws.json (or tools/localaws/localaws.json) between the working directory and %s; pass --config", stop)
 		}
 		dir = parent
 	}
+}
+
+// searchBoundary is the nearest directory at or above dir holding .git; else
+// the home directory when dir is inside it; else dir itself.
+func searchBoundary(dir string) string {
+	for d := dir; ; {
+		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+			return d
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(home); err == nil {
+			home = resolved
+		}
+		if rel, err := filepath.Rel(home, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return home
+		}
+	}
+	return dir
 }
 
 func (l *Local) applyDefaults() {
@@ -366,6 +412,10 @@ func (l *Local) applyDefaults() {
 	}
 	if len(l.Postgres.AllowedHosts) == 0 {
 		l.Postgres.AllowedHosts = []string{"localhost", "127.0.0.1", "::1"}
+	}
+	if l.Postgres.Enabled == nil {
+		on := true
+		l.Postgres.Enabled = &on
 	}
 	if l.Postgres.PendingMaxAgeMinutes == 0 {
 		l.Postgres.PendingMaxAgeMinutes = 15

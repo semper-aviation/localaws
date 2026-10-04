@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/semper-aviation/localaws/internal/logx"
 )
 
 const (
@@ -27,6 +30,9 @@ const (
 
 var (
 	errNoSuchBucket   = errors.New("NoSuchBucket")
+	errInvalidBucket  = errors.New("InvalidBucketName")
+	errOutsideRoot    = errors.New("path resolves outside the S3 data directory")
+	errExists         = errors.New("PreconditionFailed")
 	errNoSuchKey      = errors.New("NoSuchKey")
 	errNoSuchUpload   = errors.New("NoSuchUpload")
 	errBadDigest      = errors.New("BadDigest")
@@ -106,7 +112,14 @@ func migrateCase(root string) error {
 			}
 		}
 		if encoded := encodeSegment(decodeSegment(name)); encoded != name {
-			if err := os.Rename(path, filepath.Join(filepath.Dir(path), encoded+suffix)); err != nil {
+			target := filepath.Join(filepath.Dir(path), encoded+suffix)
+			// Both names on disk means both were written; renaming would
+			// replace one with the other.
+			if _, err := os.Lstat(target); err == nil {
+				logx.Warnf("s3", "not renaming %s: %s already exists", path, target)
+				continue
+			}
+			if err := os.Rename(path, target); err != nil {
 				return err
 			}
 		}
@@ -117,15 +130,81 @@ func migrateCase(root string) error {
 // Root is the directory buckets live in.
 func (s *Store) Root() string { return s.root }
 
+// ValidBucketName applies S3's general purpose bucket naming rules
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucketnamingrules.html).
+// A name that passes is also a single safe path segment.
+func ValidBucketName(name string) bool {
+	if len(name) < 3 || len(name) > 63 || strings.Contains(name, "..") || net.ParseIP(name) != nil {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		alnum := c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		if !alnum && (c != '.' && c != '-' || i == 0 || i == len(name)-1) {
+			return false
+		}
+	}
+	for _, prefix := range []string{"xn--", "sthree-", "amzn-s3-demo-"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	for _, suffix := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"} {
+		if strings.HasSuffix(name, suffix) {
+			return false
+		}
+	}
+	return true
+}
+
+// bucketDir is a bucket's directory, refusing a name S3 would refuse (which
+// covers every name that is not one path segment under root).
+func (s *Store) bucketDir(name string) (string, error) {
+	if !ValidBucketName(name) {
+		return "", errInvalidBucket
+	}
+	return s.inside(filepath.Join(s.root, name))
+}
+
+// inside returns path when it is below root. Names and keys are validated
+// or escaped before they get here; this is the backstop.
+func (s *Store) inside(path string) (string, error) {
+	rel, err := filepath.Rel(s.root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", errOutsideRoot
+	}
+	return path, nil
+}
+
 // CreateBucket makes a bucket (no error if it exists).
 func (s *Store) CreateBucket(name string) error {
-	return os.MkdirAll(filepath.Join(s.root, name), 0o755)
+	dir, err := s.bucketDir(name)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o755)
 }
 
 // BucketExists reports whether a bucket exists.
 func (s *Store) BucketExists(name string) bool {
-	info, err := os.Stat(filepath.Join(s.root, name))
+	dir, err := s.bucketDir(name)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(dir)
 	return err == nil && info.IsDir()
+}
+
+// checkBucket is errInvalidBucket for a bad name, errNoSuchBucket for a
+// missing bucket.
+func (s *Store) checkBucket(name string) error {
+	if !ValidBucketName(name) {
+		return errInvalidBucket
+	}
+	if !s.BucketExists(name) {
+		return errNoSuchBucket
+	}
+	return nil
 }
 
 // Buckets lists bucket names.
@@ -136,7 +215,7 @@ func (s *Store) Buckets() ([]string, error) {
 	}
 	var names []string
 	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+		if e.IsDir() && ValidBucketName(e.Name()) {
 			names = append(names, e.Name())
 		}
 	}
@@ -152,7 +231,11 @@ func (s *Store) DeleteBucket(name string) error {
 	if len(keys) > 0 {
 		return errors.New("BucketNotEmpty")
 	}
-	return os.RemoveAll(filepath.Join(s.root, name))
+	dir, err := s.bucketDir(name)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 func encodeSegment(seg string) string {
@@ -194,21 +277,22 @@ func decodeSegment(seg string) string {
 	return decoded
 }
 
-func (s *Store) basePath(bucket, key string) string {
+// paths are the files holding an object's bytes and its metadata. Each key
+// segment is escaped, so "..", "/x" and `a\b` stay inside the bucket.
+func (s *Store) paths(bucket, key string) (object, meta string, err error) {
+	dir, err := s.bucketDir(bucket)
+	if err != nil {
+		return "", "", err
+	}
 	segs := strings.Split(key, "/")
 	for i, seg := range segs {
 		segs[i] = encodeSegment(seg)
 	}
-	return filepath.Join(append([]string{s.root, bucket}, segs...)...)
-}
-
-// ObjectPath is the file holding an object's bytes.
-func (s *Store) ObjectPath(bucket, key string) string {
-	return s.basePath(bucket, key) + objectSuffix
-}
-
-func (s *Store) metaPath(bucket, key string) string {
-	return s.basePath(bucket, key) + metaSuffix
+	base, err := s.inside(filepath.Join(append([]string{dir}, segs...)...))
+	if err != nil || !strings.HasPrefix(base, dir+string(filepath.Separator)) {
+		return "", "", errOutsideRoot
+	}
+	return base + objectSuffix, base + metaSuffix, nil
 }
 
 // Put writes an object from r, returning its metadata.
@@ -219,10 +303,24 @@ func (s *Store) Put(bucket string, meta Meta, r io.Reader) (Meta, error) {
 // PutMD5 is Put that keeps nothing (errBadDigest) unless the body's MD5 is
 // wantMD5, as S3 does for a Content-MD5 header; nil checks nothing.
 func (s *Store) PutMD5(bucket string, meta Meta, r io.Reader, wantMD5 []byte) (Meta, error) {
-	if !s.BucketExists(bucket) {
-		return Meta{}, errNoSuchBucket
+	return s.put(bucket, meta, r, wantMD5, false)
+}
+
+// PutIfAbsent is PutMD5 for If-None-Match: *: errExists when the key
+// exists, checked under the same lock as the write so two creators cannot
+// both succeed.
+func (s *Store) PutIfAbsent(bucket string, meta Meta, r io.Reader, wantMD5 []byte) (Meta, error) {
+	return s.put(bucket, meta, r, wantMD5, true)
+}
+
+func (s *Store) put(bucket string, meta Meta, r io.Reader, wantMD5 []byte, ifAbsent bool) (Meta, error) {
+	if err := s.checkBucket(bucket); err != nil {
+		return Meta{}, err
 	}
-	path := s.ObjectPath(bucket, meta.Key)
+	path, metaPath, err := s.paths(bucket, meta.Key)
+	if err != nil {
+		return Meta{}, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return Meta{}, err
 	}
@@ -250,11 +348,16 @@ func (s *Store) PutMD5(bucket string, meta Meta, r io.Reader, wantMD5 []byte) (M
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ifAbsent {
+		if _, err := os.Stat(path); err == nil {
+			return Meta{}, errExists
+		}
+	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return Meta{}, err
 	}
 	raw, _ := json.MarshalIndent(meta, "", "  ")
-	if err := os.WriteFile(s.metaPath(bucket, meta.Key), raw, 0o644); err != nil {
+	if err := os.WriteFile(metaPath, raw, 0o644); err != nil {
 		return Meta{}, err
 	}
 	return meta, nil
@@ -262,21 +365,27 @@ func (s *Store) PutMD5(bucket string, meta Meta, r io.Reader, wantMD5 []byte) (M
 
 // Head returns an object's metadata.
 func (s *Store) Head(bucket, key string) (Meta, error) {
-	if !s.BucketExists(bucket) {
-		return Meta{}, errNoSuchBucket
+	if err := s.checkBucket(bucket); err != nil {
+		return Meta{}, err
+	}
+	path, metaPath, err := s.paths(bucket, key)
+	if err != nil {
+		return Meta{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.headLocked(bucket, key)
-}
-
-func (s *Store) headLocked(bucket, key string) (Meta, error) {
-	info, err := os.Stat(s.ObjectPath(bucket, key))
+	info, err := os.Stat(path)
 	if err != nil {
 		return Meta{}, errNoSuchKey
 	}
+	return readMeta(metaPath, key, info), nil
+}
+
+// readMeta is an object's metadata, given its file's info; the caller holds
+// the lock.
+func readMeta(metaPath, key string, info os.FileInfo) Meta {
 	var meta Meta
-	raw, err := os.ReadFile(s.metaPath(bucket, key))
+	raw, err := os.ReadFile(metaPath)
 	if err == nil {
 		_ = json.Unmarshal(raw, &meta)
 	}
@@ -285,40 +394,59 @@ func (s *Store) headLocked(bucket, key string) (Meta, error) {
 		meta = Meta{Key: key, LastModified: info.ModTime().UTC(), ETag: fmt.Sprintf(`"%x"`, md5.Sum([]byte(key+info.ModTime().String())))}
 	}
 	meta.Size = info.Size()
-	return meta, nil
+	return meta
 }
 
-// Open returns an object's metadata and an open file.
+// Open returns an object's metadata and an open file. Both are read under
+// the lock, from the opened file, so a concurrent Put cannot leave the
+// metadata describing other bytes than the file.
 func (s *Store) Open(bucket, key string) (Meta, *os.File, error) {
-	meta, err := s.Head(bucket, key)
+	if err := s.checkBucket(bucket); err != nil {
+		return Meta{}, nil, err
+	}
+	path, metaPath, err := s.paths(bucket, key)
 	if err != nil {
 		return Meta{}, nil, err
 	}
-	f, err := os.Open(s.ObjectPath(bucket, key))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	f, err := os.Open(path)
 	if err != nil {
 		return Meta{}, nil, errNoSuchKey
 	}
-	return meta, f, nil
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		f.Close()
+		return Meta{}, nil, errNoSuchKey
+	}
+	return readMeta(metaPath, key, info), f, nil
 }
 
 // Delete removes an object; deleting a missing key succeeds, as in S3.
 func (s *Store) Delete(bucket, key string) (bool, error) {
-	if !s.BucketExists(bucket) {
-		return false, errNoSuchBucket
+	if err := s.checkBucket(bucket); err != nil {
+		return false, err
+	}
+	path, metaPath, err := s.paths(bucket, key)
+	if err != nil {
+		return false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.Remove(s.ObjectPath(bucket, key))
-	_ = os.Remove(s.metaPath(bucket, key))
+	err = os.Remove(path)
+	_ = os.Remove(metaPath)
 	if err == nil {
-		s.pruneEmptyDirs(bucket, filepath.Dir(s.ObjectPath(bucket, key)))
+		s.pruneEmptyDirs(bucket, filepath.Dir(path))
 	}
 	return err == nil, nil
 }
 
 func (s *Store) pruneEmptyDirs(bucket, dir string) {
-	bucketDir := filepath.Join(s.root, bucket)
-	for dir != bucketDir && strings.HasPrefix(dir, bucketDir) {
+	bucketDir, err := s.bucketDir(bucket)
+	if err != nil {
+		return
+	}
+	for dir != bucketDir && strings.HasPrefix(dir, bucketDir+string(filepath.Separator)) {
 		if err := os.Remove(dir); err != nil {
 			return
 		}
@@ -328,14 +456,17 @@ func (s *Store) pruneEmptyDirs(bucket, dir string) {
 
 // Keys returns every key in a bucket in S3's (byte-wise) order.
 func (s *Store) Keys(bucket string) ([]string, error) {
-	if !s.BucketExists(bucket) {
-		return nil, errNoSuchBucket
+	if err := s.checkBucket(bucket); err != nil {
+		return nil, err
+	}
+	base, err := s.bucketDir(bucket)
+	if err != nil {
+		return nil, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	base := filepath.Join(s.root, bucket)
 	var keys []string
-	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, objectSuffix) {
 			return nil
 		}
@@ -364,8 +495,11 @@ func (s *Store) uploadDir(id string) string {
 
 // CreateUpload starts a multipart upload.
 func (s *Store) CreateUpload(id, bucket string, meta Meta) error {
-	if !s.BucketExists(bucket) {
-		return errNoSuchBucket
+	if err := s.checkBucket(bucket); err != nil {
+		return err
+	}
+	if strings.ContainsAny(id, `/\.`) || id == "" {
+		return errNoSuchUpload
 	}
 	dir := s.uploadDir(id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -428,7 +562,7 @@ type CompletedPart struct {
 // that was not uploaded or whose ETag differs (errInvalidPart), and a part
 // other than the last under 5 MiB (errEntityTooSmall). wantSize, when not
 // negative, is the size the caller expects (errSizeMismatch otherwise).
-func (s *Store) CompleteUpload(id string, parts []CompletedPart, wantSize int64) (Meta, error) {
+func (s *Store) CompleteUpload(id string, parts []CompletedPart, wantSize int64, ifAbsent bool) (Meta, error) {
 	up, err := s.GetUpload(id)
 	if err != nil {
 		return Meta{}, err
@@ -472,7 +606,7 @@ func (s *Store) CompleteUpload(id string, parts []CompletedPart, wantSize int64)
 	}
 	meta := up.Meta
 	meta.ETag = fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(etags.Sum(nil)), len(parts))
-	meta, err = s.Put(up.Bucket, meta, io.MultiReader(readers...))
+	meta, err = s.put(up.Bucket, meta, io.MultiReader(readers...), nil, ifAbsent)
 	if err != nil {
 		return Meta{}, err
 	}

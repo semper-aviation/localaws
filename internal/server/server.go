@@ -81,6 +81,9 @@ type Server struct {
 
 // New builds every emulator from the config and manifest.
 func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server, error) {
+	if unknown := guard.Unknown(local.Guard.Allow); len(unknown) > 0 {
+		return nil, fmt.Errorf("guard.allow in localaws.json names unknown rule(s) %s; the rules are %s", strings.Join(unknown, ", "), strings.Join(guard.RuleIDs(), ", "))
+	}
 	s := &Server{Local: local, Manifest: manifest, FileEnv: LoadEnvFiles(local, true)}
 	var err error
 	if s.State, err = state.New(filepath.Join(local.DataDir, "state")); err != nil {
@@ -142,8 +145,20 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		return nil, err
 	}
 
+	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
+		return nil, err
+	}
 	var violations []string
 	seen := map[string]bool{}
+	// Functions see a replay variable as the local proxy, which forwards to
+	// the upstream with their credentials, so the upstream is what counts.
+	upstreams := map[string]string{}
+	for _, svc := range s.replayServices {
+		upstreams[svc.Var] = svc.Upstream
+	}
+	for _, v := range guard.Check(upstreams, local.Postgres.AllowedHosts, local.Guard.Allow) {
+		violations = append(violations, fmt.Sprintf("%s: %s, as its replay upstream (set in localaws.json replay, the env files, or %s) (%s)", v.Variable, v.Reason, UpstreamsFile(local), v.Rule))
+	}
 	for _, fn := range manifest.Functions {
 		concurrency := local.FunctionConcurrency
 		if fn.ReservedConcurrency != nil && *fn.ReservedConcurrency < concurrency {
@@ -170,7 +185,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		})
 	}
 	if len(violations) > 0 {
-		return nil, fmt.Errorf("refusing to run functions against production:\n  %s\nFix the env files, or waive a rule by id in localaws.json guard.allow if you mean it", strings.Join(violations, "\n  "))
+		return nil, fmt.Errorf("%w:\n  %s\nFix the env files, or waive a rule by id in localaws.json guard.allow if you mean it", ErrProduction, strings.Join(violations, "\n  "))
 	}
 
 	s.Bus = &events.Bus{Engine: s.SQS, Lambda: manager, Region: local.Region, Account: local.AccountID}
@@ -179,23 +194,9 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		schedulesOn = *opts.Schedules
 	}
 	for _, rule := range manifest.Rules {
-		r := &events.Rule{Name: rule.Name}
-		for _, t := range rule.Targets {
-			r.Targets = append(r.Targets, events.Target{Function: t.Function, Queue: t.Queue, Input: t.Input})
-		}
-		if rule.Schedule != "" {
-			expr, err := schedule.Parse(rule.Schedule)
-			if err != nil {
-				return nil, fmt.Errorf("rule %s: %w", rule.Name, err)
-			}
-			r.Schedule = expr
-			r.Enabled = schedulesOn && (len(local.Schedules.Only) == 0 || targetsAny(r, local.Schedules.Only, manager))
-		}
-		if len(rule.EventPattern) > 0 && string(rule.EventPattern) != "null" {
-			if err := json.Unmarshal(rule.EventPattern, &r.Pattern); err != nil {
-				return nil, fmt.Errorf("rule %s pattern: %w", rule.Name, err)
-			}
-			r.Enabled = true
+		r, err := buildRule(rule, schedulesOn, local.Schedules.Only, manager)
+		if err != nil {
+			return nil, err
 		}
 		s.Bus.Add(r)
 	}
@@ -280,7 +281,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		})
 	}
 
-	if local.Postgres.Enabled && !opts.NoPostgres {
+	if (local.Postgres.Enabled == nil || *local.Postgres.Enabled) && !opts.NoPostgres {
 		url := local.Postgres.URL
 		if url == "" {
 			url, err = pgbridge.URLFromEnv(s.FileEnv)
@@ -302,6 +303,37 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		}
 	}
 	return s, nil
+}
+
+// ErrProduction is why New refuses a function environment that points at
+// production.
+var ErrProduction = errors.New("refusing to run functions against production")
+
+// resolveOverrides keys functionOverrides by the deployed function name,
+// accepting a name without the environment suffix as other references do.
+// A key that names no function is an error rather than silently ignored.
+func resolveOverrides(overrides map[string]config.FunctionOverride, manifest *config.Manifest) (map[string]config.FunctionOverride, error) {
+	names := map[string]bool{}
+	for _, fn := range manifest.Functions {
+		names[fn.Name] = true
+	}
+	out := make(map[string]config.FunctionOverride, len(overrides))
+	from := map[string]string{}
+	for key, o := range overrides {
+		name := key
+		if !names[name] {
+			name = key + "-" + manifest.Environment
+		}
+		if !names[name] {
+			return nil, fmt.Errorf("functionOverrides.%s names no function in the manifest", key)
+		}
+		if other, dup := from[name]; dup {
+			return nil, fmt.Errorf("functionOverrides.%s and functionOverrides.%s are the same function", other, key)
+		}
+		from[name] = key
+		out[name] = o
+	}
+	return out, nil
 }
 
 // PostgresSettings are what the trigger shim checks invocations against.
@@ -352,6 +384,32 @@ func hubspotConfig(local *config.Local) hubspot.Config {
 	return out
 }
 
+// buildRule turns a manifest rule into a bus rule. Enabled follows the
+// schedules setting for a rule with a schedule, even one that also has an
+// event pattern: the pattern routes either way.
+func buildRule(rule config.Rule, schedulesOn bool, only []string, manager *lambda.Manager) (*events.Rule, error) {
+	r := &events.Rule{Name: rule.Name}
+	for _, t := range rule.Targets {
+		r.Targets = append(r.Targets, events.Target{Function: t.Function, Queue: t.Queue, Input: t.Input})
+	}
+	if len(rule.EventPattern) > 0 && string(rule.EventPattern) != "null" {
+		if err := json.Unmarshal(rule.EventPattern, &r.Pattern); err != nil {
+			return nil, fmt.Errorf("rule %s pattern: %w", rule.Name, err)
+		}
+	}
+	if rule.Schedule == "" {
+		r.Enabled = true
+		return r, nil
+	}
+	expr, err := schedule.Parse(rule.Schedule)
+	if err != nil {
+		return nil, fmt.Errorf("rule %s: %w", rule.Name, err)
+	}
+	r.Schedule = expr
+	r.Enabled = schedulesOn && (len(only) == 0 || targetsAny(r, only, manager))
+	return r, nil
+}
+
 func targetsAny(r *events.Rule, only []string, m *lambda.Manager) bool {
 	for _, t := range r.Targets {
 		for _, name := range only {
@@ -387,8 +445,18 @@ func (s *Server) Run(ctx context.Context) error {
 	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
 	s.poller.Start(ctx, s.mappings)
 	s.Bus.RunSchedules(ctx)
+	// The bridge stops before the Lambda manager: it marks what is still
+	// running, and must not queue invocations on a manager that has shut down.
+	bridgeCtx, stopBridge := context.WithCancel(ctx)
+	defer stopBridge()
+	bridgeDone := make(chan struct{})
 	if s.bridge != nil {
-		go s.bridge.Run(ctx)
+		go func() {
+			defer close(bridgeDone)
+			s.bridge.Run(bridgeCtx)
+		}()
+	} else {
+		close(bridgeDone)
 	}
 	go s.watchCode(ctx)
 	s.banner()
@@ -400,6 +468,8 @@ func (s *Server) Run(ctx context.Context) error {
 		logx.Printf("localaws", "shutting down")
 	case err = <-errc:
 	}
+	stopBridge()
+	<-bridgeDone
 	s.Lambda.Shutdown()
 	shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -481,6 +551,11 @@ func (s *Server) codeFingerprint() string {
 
 // ServeHTTP routes a request to the right emulator by its shape.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if status, reason := s.checkAccess(r); status != 0 {
+		logx.Warnf("localaws", "refused %s %s: %s", r.Method, r.URL.Path, reason)
+		writeErr(w, status, errors.New(reason))
+		return
+	}
 	path := r.URL.Path
 	target := r.Header.Get("X-Amz-Target")
 	switch {

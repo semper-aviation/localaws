@@ -1,8 +1,10 @@
 package lambda
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -136,29 +138,79 @@ func TestManager(t *testing.T) {
 		}
 	})
 
-	t.Run("reports a thrown error with its type and message", func(t *testing.T) {
+	t.Run("reports a thrown error in Lambda's shape: errorType, errorMessage, trace", func(t *testing.T) {
 		m := newTestManager(t, Spec{Name: "throws", Handler: "handlers.throws"})
 		res := invoke(t, m, "throws", `{}`)
 		if res.FunctionError != "Unhandled" || res.ErrorType != "TypeError" || res.ErrorMessage != "boom" {
 			t.Fatalf("got %+v", res)
 		}
+		var payload struct {
+			Trace []string `json:"trace"`
+		}
+		if err := json.Unmarshal(res.Payload, &payload); err != nil || len(payload.Trace) < 2 || payload.Trace[0] != "TypeError: boom" {
+			t.Fatalf("trace missing or not the stack's lines: %s", res.Payload)
+		}
 	})
 
-	t.Run("times out a slow handler and recovers for the next event", func(t *testing.T) {
-		m := newTestManager(t, Spec{Name: "slow", Handler: "handlers.slow", Timeout: 300 * time.Millisecond})
+	t.Run("reports a thrown cyclic object without crashing the runtime", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "cyclic", Handler: "handlers.throwsCyclic"})
+		if res := invoke(t, m, "cyclic", `{}`); res.ErrorType != "object" || res.ErrorMessage != "[object Object]" {
+			t.Fatalf("got %+v", res)
+		}
+	})
+
+	t.Run("keeps reading output after a line longer than the log buffer", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "loud", Handler: "handlers.hugeLogLine"})
+		// Unread, the rest of the 9 MB line would fill the pipe and block
+		// the handler's console.log until it timed out.
+		if res := invoke(t, m, "loud", `{}`); res.Failed() || string(res.Payload) != `"ok"` {
+			t.Fatalf("got %s %s", res.ErrorType, res.ErrorMessage)
+		}
+		if res := invoke(t, m, "loud", `{"quiet":true}`); strings.Join(res.Logs, "\n") != "after" {
+			t.Fatalf("logs after the long line: %q", res.Logs)
+		}
+	})
+
+	t.Run("fails an event with Sandbox.Timedout when INIT never finishes, and tries again for the next", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.InitTimeout = 200 * time.Millisecond }, Spec{Name: "hang", Handler: "hanginit.handler", Timeout: 300 * time.Millisecond})
 		for i := 0; i < 2; i++ {
-			res := invoke(t, m, "slow", `{}`)
+			started := time.Now()
+			res := invoke(t, m, "hang", `{}`)
 			if res.ErrorType != "Sandbox.Timedout" || !strings.Contains(res.ErrorMessage, "Task timed out after 0.30 seconds") {
 				t.Fatalf("attempt %d: %+v", i, res)
+			}
+			if waited := time.Since(started); waited < 500*time.Millisecond {
+				t.Fatalf("attempt %d failed after %s, before INIT (200ms) and the invocation's timeout (300ms) ran out", i, waited)
 			}
 		}
 	})
 
-	t.Run("reports a process that exits mid-invocation and recovers", func(t *testing.T) {
-		m := newTestManager(t, Spec{Name: "crash", Handler: "handlers.crash"})
-		for i := 0; i < 2; i++ {
-			if res := invoke(t, m, "crash", `{}`); res.ErrorType != "Runtime.ExitError" {
-				t.Fatalf("attempt %d: %+v", i, res)
+	t.Run("restarts an environment stuck in INIT when the code changes", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.InitTimeout = time.Minute }, Spec{Name: "hang", Handler: "hanginit.handler"})
+		done := make(chan *Result, 1)
+		if err := m.InvokeAsync("hang", []byte(`{}`), "test", func(r *Result) { done <- r }); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(500 * time.Millisecond) // the environment is loading, stuck
+		if err := os.WriteFile(filepath.Join(markerDir(t, m, "hang"), "ready"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m.CodeChanged()
+		select {
+		case res := <-done:
+			if res.Failed() || string(res.Payload) != `"loaded"` {
+				t.Fatalf("got %+v", res)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the stuck environment was not replaced")
+		}
+	})
+
+	t.Run("loads an ES module with top-level await", func(t *testing.T) {
+		for _, handler := range []string{"esm/tla.handler", "tla.handler"} {
+			m := newTestManager(t, Spec{Name: "tla", Handler: handler})
+			if res := invoke(t, m, "tla", `{}`); res.Failed() || string(res.Payload) != "42" {
+				t.Fatalf("%s: %s %s", handler, res.ErrorType, res.Payload)
 			}
 		}
 	})
@@ -169,6 +221,54 @@ func TestManager(t *testing.T) {
 			res := invoke(t, m, "badinit", `{}`)
 			if res.ErrorType != "Error" || res.ErrorMessage != "cannot load config" {
 				t.Fatalf("attempt %d: %+v", i, res)
+			}
+		}
+	})
+
+	// nodejs22.x (Runtime.js, CallbackContext.js): a plain function answers
+	// through callback/context, or with null once the event loop is empty.
+	callbackModel := []struct{ name, handler, want string }{
+		{"ignores a plain function's return value, answering null", "handlers.syncReturn", `null`},
+		{"answers with context.succeed called from a timer", "handlers.succeedLater", `{"later":true}`},
+		{"answers null for a plain function whose promise never settles", "handlers.plainNeverSettles", `null`},
+		{"still answers with an async handler's result", "handlers.countRecords", `0`},
+	}
+	for _, c := range callbackModel {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTestManager(t, Spec{Name: "fn", Handler: c.handler, Env: []string{"LOCALAWS_LAMBDA_RUNTIME=nodejs22.x"}})
+			if res := invoke(t, m, "fn", `{"Records":[]}`); res.Failed() || string(res.Payload) != c.want {
+				t.Fatalf("got %s %s, want %s", res.ErrorType, res.Payload, c.want)
+			}
+		})
+	}
+
+	t.Run("a callback answer waits for the event loop to empty unless told not to", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "cb", Handler: "handlers.callbackBeforeWork"})
+		dir := markerDir(t, m, "cb")
+		for _, c := range []struct {
+			key       string
+			wait      bool
+			wantWrote bool
+		}{{"waited", true, true}, {"early", false, false}} {
+			res := invoke(t, m, "cb", fmt.Sprintf(`{"key":%q,"wait":%v}`, c.key, c.wait))
+			_, err := os.Stat(filepath.Join(dir, c.key))
+			if string(res.Payload) != `"answered"` || (err == nil) != c.wantWrote {
+				t.Fatalf("callbackWaitsForEmptyEventLoop=%v: payload %s, write done before the answer: %v", c.wait, res.Payload, err == nil)
+			}
+		}
+	})
+
+	t.Run("follows nodejs24.x: the handler's return value is its answer and callbacks are refused", func(t *testing.T) {
+		cases := []struct{ name, handler, wantType, wantPayload string }{
+			{"plain function", "handlers.syncReturn", "", `{"ignored":true}`},
+			{"callback handler", "handlers.callback", "Runtime.CallbackHandlerDeprecated", ""},
+			{"promise that never settles", "handlers.neverSettles", "Runtime.ExitError", ""},
+		}
+		for _, c := range cases {
+			m := newTestManager(t, Spec{Name: "fn", Handler: c.handler, Env: []string{"LOCALAWS_LAMBDA_RUNTIME=nodejs24.x"}})
+			res := invoke(t, m, "fn", `{}`)
+			if res.ErrorType != c.wantType || (c.wantPayload != "" && string(res.Payload) != c.wantPayload) {
+				t.Fatalf("%s: got %s %s", c.name, res.ErrorType, res.Payload)
 			}
 		}
 	})
@@ -240,6 +340,39 @@ func TestManager(t *testing.T) {
 		if len(records) != 2 || records[1].Status != "error" || records[0].Status != "ok" {
 			t.Fatalf("history %+v", records)
 		}
+		if records[0].ID != records[1].ID {
+			t.Fatalf("the retry got request ID %s, the first attempt %s; Lambda keeps one", records[0].ID, records[1].ID)
+		}
+	})
+
+	t.Run("settles every async event when it shuts down", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.AsyncRetryDelays = []time.Duration{time.Hour} },
+			Spec{Name: "hang", Handler: "hanginit.handler"}, Spec{Name: "throws", Handler: "handlers.throws"})
+		done := make(chan *Result, 3)
+		onDone := func(r *Result) { done <- r }
+		_ = m.InvokeAsync("hang", []byte(`{}`), "test", onDone)   // queued behind an INIT that never ends
+		_ = m.InvokeAsync("throws", []byte(`{}`), "test", onDone) // fails, then waits an hour to retry
+		deadline := time.Now().Add(10 * time.Second)
+		for len(m.History.List("throws", 0, false)) == 0 || m.History.List("throws", 0, false)[0].Status != "error" {
+			if time.Now().After(deadline) {
+				t.Fatal("the first attempt never failed")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		m.Shutdown()
+		_ = m.InvokeAsync("throws", []byte(`{}`), "test", onDone) // after shutdown
+		got := map[string]int{}
+		for i := 0; i < 3; i++ {
+			select {
+			case res := <-done:
+				got[res.ErrorType]++
+			case <-time.After(10 * time.Second):
+				t.Fatalf("only %d of 3 async events settled: %v", i, got)
+			}
+		}
+		if got["Localaws.Shutdown"] != 2 || got["TypeError"] != 1 {
+			t.Fatalf("results %v", got)
+		}
 	})
 
 	t.Run("starts a fresh environment after the code changes", func(t *testing.T) {
@@ -286,6 +419,20 @@ func TestInvokeAPI(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("answers with the invocation's request ID", func(t *testing.T) {
+		for _, invocationType := range []string{"RequestResponse", "Event"} {
+			rec := post(invocationType, `{}`)
+			id := rec.Header().Get("x-amzn-RequestId")
+			deadline := time.Now().Add(5 * time.Second) // an Event is recorded once its goroutine runs
+			for _, ok := m.History.Get(id); !ok || len(id) != 36; _, ok = m.History.Get(id) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s: x-amzn-RequestId %q is not an invocation's ID", invocationType, id)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+	})
 }
 
 func TestFunctionURL(t *testing.T) {
@@ -391,6 +538,152 @@ func TestHistoryPersistence(t *testing.T) {
 	}
 }
 
+func TestHistoryPayload(t *testing.T) {
+	big := []byte(`"` + strings.Repeat("x", maxRecordedBytes+10) + `"`)
+	h := NewHistory(10)
+	small := newInvocation("fn", []byte(`{"a":1}`), "test")
+	large := newInvocation("fn", big, "test")
+	for _, inv := range []*invocation{small, large} {
+		inv.finish(&Result{Payload: []byte(`null`)})
+		h.add(inv)
+	}
+	raw, _ := json.Marshal(h.Snapshot())
+	restored := NewHistory(10)
+	if err := restored.Restore(raw); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		history *History
+		id      string
+		want    []byte
+		wantErr error
+	}{
+		{"a live invocation over 64 KiB replays in full", h, large.id, big, nil},
+		{"a restored small invocation replays", restored, small.id, []byte(`{"a":1}`), nil},
+		{"a restored invocation over 64 KiB is refused, not clipped", restored, large.id, nil, ErrRequestNotKept},
+		{"an unknown invocation", h, "00000000-0000", nil, ErrInvocationNotFound},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := c.history.Payload(c.id)
+			if err != c.wantErr || string(got) != string(c.want) {
+				t.Fatalf("got %d bytes, %v", len(got), err)
+			}
+		})
+	}
+}
+
+func TestReadLine(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	cases := []struct {
+		name, input string
+		want        []string
+	}{
+		{"lines", "a\nb\n", []string{"a", "b"}},
+		{"a CRLF line and a last line without a newline", "a\r\nb", []string{"a", "b"}},
+		{"a line over the limit keeps its start and says how long it was", long + "\nafter\n", []string{strings.Repeat("x", 40) + "… (100 bytes)", "after"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// A buffer smaller than the line, as with a multi-megabyte line.
+			r := bufio.NewReaderSize(strings.NewReader(c.input), 16)
+			var got []string
+			for {
+				line, err := readLine(r, 40)
+				if err != nil {
+					break
+				}
+				got = append(got, line)
+			}
+			if strings.Join(got, "|") != strings.Join(c.want, "|") {
+				t.Fatalf("got %q", got)
+			}
+		})
+	}
+}
+
+func TestInitTimeout(t *testing.T) {
+	cases := []struct {
+		name     string
+		nodeArgs []string
+		env      []string
+		want     time.Duration
+	}{
+		{"Lambda's 10s INIT plus the function timeout", nil, nil, 13 * time.Second},
+		{"none with --inspect-brk", []string{"--inspect-brk"}, nil, 0},
+		{"none with --inspect in NODE_OPTIONS", nil, []string{"NODE_OPTIONS=--enable-source-maps --inspect=0.0.0.0:9229"}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &function{m: &Manager{opts: Options{NodeArgs: c.nodeArgs}}, spec: Spec{Timeout: 3 * time.Second, Env: c.env}}
+			if got := f.initTimeout(); got != c.want {
+				t.Fatalf("got %s", got)
+			}
+		})
+	}
+}
+
+// A /next request can reach the worker after wait() has seen its process exit.
+func TestNextAfterExit(t *testing.T) {
+	newFunction := func(t *testing.T) (*function, *worker) {
+		m, err := NewManager(Options{DataDir: t.TempDir(), NoFreeze: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(m.Shutdown)
+		m.Register(Spec{Name: "fn", Handler: "handlers.echo"})
+		f := m.functions["fn"]
+		w := &worker{fn: f, id: 1, recycle: make(chan struct{}), exited: make(chan struct{})}
+		f.mu.Lock()
+		f.workers[w] = struct{}{} // at Concurrency, so a requeue starts nothing
+		f.mu.Unlock()
+		return f, w
+	}
+	next := func(w *worker) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		w.handleNext(rec, httptest.NewRequest(http.MethodGet, "/2018-06-01/runtime/invocation/next", nil))
+		return rec
+	}
+
+	t.Run("arriving after the exit, it takes no event and leaves the start count alone", func(t *testing.T) {
+		f, w := newFunction(t)
+		f.mu.Lock()
+		f.starting = 1
+		f.mu.Unlock()
+		w.gone = true
+		close(w.exited)
+		f.queue <- newInvocation("fn", nil, "test")
+		rec := next(w)
+		f.mu.Lock()
+		starting := f.starting
+		f.mu.Unlock()
+		if rec.Code != http.StatusGone || len(f.queue) != 1 || starting != 1 {
+			t.Fatalf("status %d, queued %d, starting %d", rec.Code, len(f.queue), starting)
+		}
+	})
+
+	t.Run("waiting when the process exits, it puts back the event it takes", func(t *testing.T) {
+		f, w := newFunction(t)
+		w.ready = true
+		returned := make(chan struct{})
+		go func() { next(w); close(returned) }()
+		for f.idle.Load() == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		w.mu.Lock()
+		w.gone = true // wait() has run; exited is left open so the select takes the event
+		w.mu.Unlock()
+		inv := newInvocation("fn", nil, "test")
+		f.queue <- inv
+		<-returned
+		if len(f.queue) != 1 || w.current != nil || !inv.record(false).Started.IsZero() {
+			t.Fatalf("queued %d, current %v, the event was started", len(f.queue), w.current)
+		}
+	})
+}
+
 // markerDir is the MARKER_DIR a test function's environment was given.
 func markerDir(t *testing.T, m *Manager, name string) string {
 	t.Helper()
@@ -399,4 +692,22 @@ func markerDir(t *testing.T, m *Manager, name string) string {
 		t.Fatal("no MARKER_DIR")
 	}
 	return dir
+}
+
+// An idle environment's long poll for the next event has no time limit
+// (fetch's 300 s headersTimeout used to end it). Takes over five minutes.
+func TestIdleLongPoll(t *testing.T) {
+	if os.Getenv("LOCALAWS_LONG_TESTS") == "" {
+		t.Skip("set LOCALAWS_LONG_TESTS=1 to run (over five minutes)")
+	}
+	m := newTestManagerWith(t, func(o *Options) { o.NoFreeze = true }, Spec{Name: "echo", Handler: "handlers.echo"})
+	invoke(t, m, "echo", `{}`)
+	time.Sleep(310 * time.Second)
+	var out struct {
+		WarmInvocations int `json:"warmInvocations"`
+	}
+	res := invoke(t, m, "echo", `{}`)
+	if err := json.Unmarshal(res.Payload, &out); err != nil || out.WarmInvocations != 2 {
+		t.Fatalf("the idle environment did not survive: %s %s", res.ErrorType, res.Payload)
+	}
 }

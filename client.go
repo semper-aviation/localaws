@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -17,9 +19,24 @@ import (
 // client talks to a running server.
 type client struct {
 	base string
+	// dataDir is this config's data directory. Another checkout's server can
+	// hold the same port; its dataDir tells them apart. "" skips the check.
+	dataDir string
+	// stderr receives the warning a read from another checkout's server
+	// gets (os.Stderr when nil).
+	stderr io.Writer
+
+	ownerChecked bool
+	ownerErr     error
 }
 
+// errNotRunning is what every call answers when nothing listens on the port.
+var errNotRunning = errors.New("localaws is not running")
+
 func (c *client) do(method, path string, body io.Reader, headers map[string]string, out any) (*http.Response, error) {
+	if err := c.checkOwner(method != http.MethodGet); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest(method, c.base+path, body)
 	if err != nil {
 		return nil, err
@@ -29,7 +46,7 @@ func (c *client) do(method, path string, body io.Reader, headers map[string]stri
 	}
 	res, err := (&http.Client{Timeout: 20 * time.Minute}).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("localaws is not running at %s (start it with `localaws serve`)", c.base)
+		return nil, fmt.Errorf("%w at %s (start it with `localaws serve`)", errNotRunning, c.base)
 	}
 	defer res.Body.Close()
 	raw, _ := io.ReadAll(res.Body)
@@ -53,6 +70,59 @@ func (c *client) do(method, path string, body io.Reader, headers map[string]stri
 		}
 	}
 	return res, nil
+}
+
+// checkOwner refuses a change to (and warns on a read from) a server that
+// keeps its state somewhere else: another checkout's localaws on this port.
+func (c *client) checkOwner(mutating bool) error {
+	if c.dataDir == "" {
+		return nil
+	}
+	if !c.ownerChecked {
+		c.ownerChecked = true
+		if owner := serverDataDir(c.base); owner != "" && !samePath(owner, c.dataDir) {
+			c.ownerErr = fmt.Errorf("the localaws at %s belongs to another checkout (its state is in %s, this config's in %s); stop it, or give this config another port", c.base, owner, c.dataDir)
+			if !mutating {
+				w := c.stderr
+				if w == nil {
+					w = os.Stderr
+				}
+				fmt.Fprintln(w, "localaws: warning:", c.ownerErr)
+			}
+		}
+	}
+	if mutating {
+		return c.ownerErr
+	}
+	return nil
+}
+
+// serverDataDir is the data directory of the server at base, "" when none
+// answers (the request itself then reports that).
+func serverDataDir(base string) string {
+	res, err := (&http.Client{Timeout: 5 * time.Second}).Get(base + "/_localaws/api/status")
+	if err != nil {
+		return ""
+	}
+	defer res.Body.Close()
+	var s struct {
+		DataDir string `json:"dataDir"`
+	}
+	if res.StatusCode != http.StatusOK || json.NewDecoder(res.Body).Decode(&s) != nil {
+		return ""
+	}
+	return s.DataDir
+}
+
+// samePath compares two directories, following symlinks (/tmp and
+// /private/tmp on macOS).
+func samePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 // post sends a JSON body to the internal API.

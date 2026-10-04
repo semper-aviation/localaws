@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/semper-aviation/localaws/internal/config"
@@ -71,17 +72,13 @@ Service fakes
   localaws version
 
 Function names may omit the environment suffix (payment-update-notifications).
-Global flag: --config <path to localaws.json> (default: found from the working directory)`
+Global flag: --config <path to localaws.json>, or --config=<path> (default: found from the working directory)`
 
 func main() {
-	args := os.Args[1:]
-	configPath := ""
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--config" && i+1 < len(args) {
-			configPath = args[i+1]
-			args = append(args[:i], args[i+2:]...)
-			break
-		}
+	configPath, args, err := globalArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "localaws:", err)
+		os.Exit(2)
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Println(usage)
@@ -97,6 +94,30 @@ func main() {
 	}
 }
 
+// globalArgs takes --config <path> or --config=<path> out of args.
+func globalArgs(args []string) (string, []string, error) {
+	rest := make([]string, 0, len(args))
+	configPath := ""
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "--config":
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--config needs the path to localaws.json")
+			}
+			configPath = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--config="):
+			configPath = strings.TrimPrefix(a, "--config=")
+			if configPath == "" {
+				return "", nil, errors.New("--config needs the path to localaws.json")
+			}
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return configPath, rest, nil
+}
+
 func run(configPath, command string, args []string) error {
 	if configPath == "" {
 		found, err := config.Find()
@@ -109,13 +130,13 @@ func run(configPath, command string, args []string) error {
 	if err != nil {
 		return err
 	}
-	c := &client{base: local.BaseURL()}
+	c := &client{base: local.BaseURL(), dataDir: local.DataDir}
 
 	switch command {
 	case "serve":
 		return serve(local, manifest, args)
 	case "tui":
-		return runTUI(local.BaseURL())
+		return runTUI(local.BaseURL(), local.DataDir)
 	case "doctor":
 		return doctor(local, manifest, c)
 	case "env":
@@ -194,7 +215,13 @@ func printEnv(local *config.Local) error {
 	for _, v := range server.ServiceEnv(local, services, false) {
 		fmt.Printf("%s=%s\n", v.Key, v.Value)
 	}
-	if defaults := server.MissingDefaults(local, fileEnv); len(defaults) > 0 {
+	// The app reads only its own env file, so the placeholders are what that
+	// file leaves empty, whatever the functions' other env files hold.
+	appEnv := fileEnv
+	if env, ok := readEnvFile(local, local.AppEnvFile); ok {
+		appEnv = env
+	}
+	if defaults := server.MissingDefaults(local, appEnv); len(defaults) > 0 {
 		fmt.Println("# Placeholders for keys your env file leaves empty; the fakes never check them.")
 		for _, v := range defaults {
 			fmt.Printf("%s=%s\n", v.Key, v.Value)
@@ -205,6 +232,19 @@ func printEnv(local *config.Local) error {
 	fmt.Println("# AWS_ACCESS_KEY_ID=localaws")
 	fmt.Println("# AWS_SECRET_ACCESS_KEY=localaws")
 	return nil
+}
+
+// readEnvFile parses one repo-relative env file; false when it is unset or
+// cannot be read.
+func readEnvFile(local *config.Local, file string) (map[string]string, bool) {
+	if file == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(local.RepoPath(file))
+	if err != nil {
+		return nil, false
+	}
+	return config.ParseDotenv(string(raw)), true
 }
 
 func dbInstall(local *config.Local, manifest *config.Manifest, args []string) error {

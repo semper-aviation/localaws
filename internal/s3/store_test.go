@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -26,16 +27,16 @@ func TestStoreKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.CreateBucket("b")
+	_ = store.CreateBucket("bkt")
 	// Keys a plain file tree would collide on or escape with, including two
 	// that differ only in case (one file on a default macOS disk).
 	keys := []string{"a", "a/b", "a/", "a//b", "./x", "../y", "100%", "plus+sign", "spaces in name", "x.__obj__", "ünïcode/文件", "Tail/IMG.JPG", "tail/img.jpg"}
 	for _, key := range keys {
-		if _, err := store.Put("b", Meta{Key: key}, strings.NewReader(key)); err != nil {
+		if _, err := store.Put("bkt", Meta{Key: key}, strings.NewReader(key)); err != nil {
 			t.Fatalf("Put(%q): %v", key, err)
 		}
 	}
-	got, err := store.Keys("b")
+	got, err := store.Keys("bkt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +45,7 @@ func TestStoreKeys(t *testing.T) {
 		t.Fatalf("Keys = %q\nwant   %q", got, want)
 	}
 	for _, key := range keys {
-		_, f, err := store.Open("b", key)
+		_, f, err := store.Open("bkt", key)
 		if err != nil {
 			t.Fatalf("Open(%q): %v", key, err)
 		}
@@ -54,7 +55,7 @@ func TestStoreKeys(t *testing.T) {
 			t.Fatalf("Open(%q) read %q", key, body)
 		}
 	}
-	_ = filepath.WalkDir(filepath.Join(root, "b"), func(path string, d fs.DirEntry, err error) error {
+	_ = filepath.WalkDir(filepath.Join(root, "bkt"), func(path string, d fs.DirEntry, err error) error {
 		if strings.ToLower(d.Name()) != d.Name() && !strings.Contains(d.Name(), "%") {
 			t.Errorf("%s has an unescaped uppercase letter", path)
 		}
@@ -65,12 +66,12 @@ func TestStoreKeys(t *testing.T) {
 func TestStoreOpensObjectsSavedBeforeCaseEscaping(t *testing.T) {
 	root := t.TempDir()
 	store, _ := NewStore(root)
-	_ = store.CreateBucket("b")
-	if _, err := store.Put("b", Meta{Key: "N1AB/Photo.JPG"}, strings.NewReader("jpeg")); err != nil {
+	_ = store.CreateBucket("bkt")
+	if _, err := store.Put("bkt", Meta{Key: "N1AB/Photo.JPG"}, strings.NewReader("jpeg")); err != nil {
 		t.Fatal(err)
 	}
 	// Put it back the way older versions named it: N1AB/Photo.JPG.__obj__.
-	encodedDir, legacyDir := filepath.Join(root, "b", encodeSegment("N1AB")), filepath.Join(root, "b", "N1AB")
+	encodedDir, legacyDir := filepath.Join(root, "bkt", encodeSegment("N1AB")), filepath.Join(root, "bkt", "N1AB")
 	for _, sfx := range []string{objectSuffix, metaSuffix} {
 		if err := os.Rename(filepath.Join(encodedDir, encodeSegment("Photo.JPG")+sfx), filepath.Join(encodedDir, "Photo.JPG"+sfx)); err != nil {
 			t.Fatal(err)
@@ -84,13 +85,13 @@ func TestStoreOpensObjectsSavedBeforeCaseEscaping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, f, err := reopened.Open("b", "N1AB/Photo.JPG")
+	_, f, err := reopened.Open("bkt", "N1AB/Photo.JPG")
 	if err != nil {
 		t.Fatalf("the old object is gone: %v", err)
 	}
 	body, _ := io.ReadAll(f)
 	f.Close()
-	if keys, _ := reopened.Keys("b"); string(body) != "jpeg" || !reflect.DeepEqual(keys, []string{"N1AB/Photo.JPG"}) {
+	if keys, _ := reopened.Keys("bkt"); string(body) != "jpeg" || !reflect.DeepEqual(keys, []string{"N1AB/Photo.JPG"}) {
 		t.Fatalf("read %q, keys %q", body, keys)
 	}
 }
@@ -107,6 +108,17 @@ func TestChunkedReader(t *testing.T) {
 			got, err := io.ReadAll(&chunkedReader{r: bufio.NewReader(strings.NewReader(encoded))})
 			if err != nil || string(got) != "hello world" {
 				t.Fatalf("got %q, %v", got, err)
+			}
+		})
+	}
+	// A negative size used to slice p[:negative] and panic the server.
+	for name, encoded := range map[string]string{
+		"negative size":   "-5\r\nhello\r\n0\r\n\r\n",
+		"size over 5 GiB": "140000001\r\nhello\r\n0\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := io.ReadAll(&chunkedReader{r: bufio.NewReader(strings.NewReader(encoded))}); err == nil {
+				t.Fatal("read a corrupt aws-chunked body without an error")
 			}
 		})
 	}
@@ -137,9 +149,20 @@ func TestParseRange(t *testing.T) {
 			t.Errorf("parseRange(%q) = %d-%d %v", c.header, start, end, ok)
 		}
 	}
+
+	t.Run("any range of an empty object is 416", func(t *testing.T) {
+		api := newTestAPI(t)
+		api.do("PUT", "/bkt/empty", "", nil)
+		for _, rng := range []string{"bytes=0-", "bytes=0-0", "bytes=-1"} {
+			rec := api.do("GET", "/bkt/empty", "", map[string]string{"Range": rng})
+			if rec.Code != http.StatusRequestedRangeNotSatisfiable || errorCode(rec) != "InvalidRange" || rec.Header().Get("Content-Range") != "bytes */0" {
+				t.Errorf("%s: %d %q Content-Range %q", rng, rec.Code, errorCode(rec), rec.Header().Get("Content-Range"))
+			}
+		}
+	})
 }
 
-// testAPI is an API over a fresh store with bucket "b", which sends
+// testAPI is an API over a fresh store with bucket "bkt", which sends
 // EventBridge notifications to events.
 type testAPI struct {
 	*API
@@ -152,9 +175,9 @@ func newTestAPI(t *testing.T) *testAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = store.CreateBucket("b")
+	_ = store.CreateBucket("bkt")
 	api := &testAPI{}
-	api.API = &API{Store: store, Region: "us-east-2", Account: "000000000000", EventBridge: map[string]bool{"b": true},
+	api.API = &API{Store: store, Region: "us-east-2", Account: "000000000000", EventBridge: map[string]bool{"bkt": true},
 		Notify: func(e map[string]any) { api.events = append(api.events, e) }}
 	return api
 }
@@ -217,14 +240,14 @@ func TestPutObjectValidation(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			api := newTestAPI(t)
 			if c.existing {
-				api.do("PUT", "/b/"+c.key, "old", nil)
+				api.do("PUT", "/bkt/"+c.key, "old", nil)
 			}
-			rec := api.do("PUT", "/b/"+c.key, "body", c.headers)
+			rec := api.do("PUT", "/bkt/"+c.key, "body", c.headers)
 			if rec.Code != c.status || errorCode(rec) != c.code {
 				t.Fatalf("got %d %q, want %d %q: %s", rec.Code, errorCode(rec), c.status, c.code, rec.Body)
 			}
 			// A refused write leaves what was there before.
-			get := api.do("GET", "/b/"+c.key, "", nil)
+			get := api.do("GET", "/bkt/"+c.key, "", nil)
 			switch {
 			case c.status == 200 && get.Body.String() != "body":
 				t.Errorf("stored %q, want body", get.Body)
@@ -239,19 +262,19 @@ func TestPutObjectValidation(t *testing.T) {
 
 func TestTagCount(t *testing.T) {
 	api := newTestAPI(t)
-	api.do("PUT", "/b/tagged", "x", map[string]string{"x-amz-tagging": "team=ops&env=sandbox"})
-	if got := api.do("HEAD", "/b/tagged", "", nil).Header().Get("x-amz-tagging-count"); got != "2" {
+	api.do("PUT", "/bkt/tagged", "x", map[string]string{"x-amz-tagging": "team=ops&env=sandbox"})
+	if got := api.do("HEAD", "/bkt/tagged", "", nil).Header().Get("x-amz-tagging-count"); got != "2" {
 		t.Fatalf("x-amz-tagging-count = %q, want 2", got)
 	}
-	api.do("PUT", "/b/untagged", "x", nil)
-	if got := api.do("HEAD", "/b/untagged", "", nil).Header().Get("x-amz-tagging-count"); got != "" {
+	api.do("PUT", "/bkt/untagged", "x", nil)
+	if got := api.do("HEAD", "/bkt/untagged", "", nil).Header().Get("x-amz-tagging-count"); got != "" {
 		t.Fatalf("x-amz-tagging-count = %q for an untagged object", got)
 	}
 }
 
 func TestGetObjectPreconditions(t *testing.T) {
 	api := newTestAPI(t)
-	api.do("PUT", "/b/k", "body", nil)
+	api.do("PUT", "/bkt/k", "body", nil)
 	etag := `"` + func() string { sum := md5.Sum([]byte("body")); return hex.EncodeToString(sum[:]) }() + `"`
 	past := time.Now().Add(-time.Hour).UTC().Format(http.TimeFormat)
 	future := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
@@ -274,7 +297,7 @@ func TestGetObjectPreconditions(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			rec := api.do("GET", "/b/k?response-content-type=text%2Fplain", "", c.headers)
+			rec := api.do("GET", "/bkt/k?response-content-type=text%2Fplain", "", c.headers)
 			if rec.Code != c.status {
 				t.Fatalf("status %d, want %d: %s", rec.Code, c.status, rec.Body)
 			}
@@ -288,7 +311,7 @@ func TestGetObjectPreconditions(t *testing.T) {
 
 func TestPresignedURLExpiry(t *testing.T) {
 	api := newTestAPI(t)
-	api.do("PUT", "/b/k", "body", nil)
+	api.do("PUT", "/bkt/k", "body", nil)
 	signedAt := time.Now().Add(-2 * time.Hour).UTC().Format("20060102T150405Z")
 	cases := []struct {
 		name, method, expires string
@@ -300,7 +323,7 @@ func TestPresignedURLExpiry(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			rec := api.do(c.method, "/b/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date="+signedAt+"&X-Amz-Expires="+c.expires+"&X-Amz-Signature=abc", "", nil)
+			rec := api.do(c.method, "/bkt/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date="+signedAt+"&X-Amz-Expires="+c.expires+"&X-Amz-Signature=abc", "", nil)
 			if rec.Code != c.status {
 				t.Fatalf("status %d, want %d", rec.Code, c.status)
 			}
@@ -313,20 +336,20 @@ func TestPresignedURLExpiry(t *testing.T) {
 
 func TestSubresourcesAreNotImplemented(t *testing.T) {
 	api := newTestAPI(t)
-	api.do("PUT", "/b/k", "body", nil)
+	api.do("PUT", "/bkt/k", "body", nil)
 	for _, c := range []struct{ method, target string }{
-		{"PUT", "/b/k?tagging"},
-		{"DELETE", "/b/k?tagging"},
-		{"GET", "/b/k?acl"},
-		{"DELETE", "/b?policy"},
-		{"PUT", "/b?versioning"},
-		{"GET", "/b?versions"},
+		{"PUT", "/bkt/k?tagging"},
+		{"DELETE", "/bkt/k?tagging"},
+		{"GET", "/bkt/k?acl"},
+		{"DELETE", "/bkt?policy"},
+		{"PUT", "/bkt?versioning"},
+		{"GET", "/bkt?versions"},
 	} {
 		if rec := api.do(c.method, c.target, "<Tagging/>", nil); rec.Code != 501 || errorCode(rec) != "NotImplemented" {
 			t.Errorf("%s %s = %d %q, want 501 NotImplemented", c.method, c.target, rec.Code, errorCode(rec))
 		}
 	}
-	if got := api.do("GET", "/b/k", "", nil).Body.String(); got != "body" {
+	if got := api.do("GET", "/bkt/k", "", nil).Body.String(); got != "body" {
 		t.Errorf("the object reads %q, want it untouched", got)
 	}
 }
@@ -337,11 +360,11 @@ func TestMultipartUpload(t *testing.T) {
 		var out struct {
 			UploadID string `xml:"UploadId"`
 		}
-		_ = xml.Unmarshal(api.do("POST", "/b/big?uploads", "", nil).Body.Bytes(), &out)
+		_ = xml.Unmarshal(api.do("POST", "/bkt/big?uploads", "", nil).Body.Bytes(), &out)
 		return out.UploadID
 	}
 	part := func(api *testAPI, id string, n int, body string) string {
-		return api.do("PUT", fmt.Sprintf("/b/big?uploadId=%s&partNumber=%d", id, n), body, nil).Header().Get("ETag")
+		return api.do("PUT", fmt.Sprintf("/bkt/big?uploadId=%s&partNumber=%d", id, n), body, nil).Header().Get("ETag")
 	}
 	complete := func(parts ...string) string {
 		var b strings.Builder
@@ -357,7 +380,7 @@ func TestMultipartUpload(t *testing.T) {
 		api := newTestAPI(t)
 		id := start(api)
 		e1, e2 := part(api, id, 1, big), part(api, id, 2, "tail")
-		rec := api.do("POST", "/b/big?uploadId="+id, complete("1", e1, "2", e2), nil)
+		rec := api.do("POST", "/bkt/big?uploadId="+id, complete("1", e1, "2", e2), nil)
 		var out struct {
 			ETag string `xml:"ETag"`
 		}
@@ -365,7 +388,7 @@ func TestMultipartUpload(t *testing.T) {
 		if rec.Code != 200 || !strings.HasSuffix(out.ETag, `-2"`) {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
-		if got := api.do("HEAD", "/b/big", "", nil).Header().Get("Content-Length"); got != fmt.Sprint(5<<20+4) {
+		if got := api.do("HEAD", "/bkt/big", "", nil).Header().Get("Content-Length"); got != fmt.Sprint(5<<20+4) {
 			t.Fatalf("Content-Length %s", got)
 		}
 	})
@@ -391,7 +414,7 @@ func TestMultipartUpload(t *testing.T) {
 			id := start(api)
 			e1, e2 := part(api, id, 1, big), part(api, id, 2, "tail")
 			part(api, id, 3, "tail")
-			rec := api.do("POST", "/b/big?uploadId="+id, c.body(e1, e2), c.header)
+			rec := api.do("POST", "/bkt/big?uploadId="+id, c.body(e1, e2), c.header)
 			if rec.Code != c.status || errorCode(rec) != c.code {
 				t.Fatalf("got %d %q, want %d %q", rec.Code, errorCode(rec), c.status, c.code)
 			}
@@ -400,7 +423,7 @@ func TestMultipartUpload(t *testing.T) {
 
 	t.Run("an unknown upload is NoSuchUpload", func(t *testing.T) {
 		api := newTestAPI(t)
-		rec := api.do("POST", "/b/big?uploadId=nope", complete("1", `"x"`), nil)
+		rec := api.do("POST", "/bkt/big?uploadId=nope", complete("1", `"x"`), nil)
 		if rec.Code != 404 || errorCode(rec) != "NoSuchUpload" {
 			t.Fatalf("got %d %q", rec.Code, errorCode(rec))
 		}
@@ -409,7 +432,7 @@ func TestMultipartUpload(t *testing.T) {
 	t.Run("a part whose Content-MD5 does not match is BadDigest", func(t *testing.T) {
 		api := newTestAPI(t)
 		id := start(api)
-		rec := api.do("PUT", "/b/big?uploadId="+id+"&partNumber=1", "tail", map[string]string{"Content-MD5": md5Base64("other")})
+		rec := api.do("PUT", "/bkt/big?uploadId="+id+"&partNumber=1", "tail", map[string]string{"Content-MD5": md5Base64("other")})
 		if rec.Code != 400 || errorCode(rec) != "BadDigest" {
 			t.Fatalf("got %d %q", rec.Code, errorCode(rec))
 		}
@@ -419,7 +442,7 @@ func TestMultipartUpload(t *testing.T) {
 func TestListObjects(t *testing.T) {
 	api := newTestAPI(t)
 	for _, key := range []string{"a/1", "a/2", "b/1", "c", "x%20y"} {
-		api.do("PUT", "/b/"+key, "x", nil)
+		api.do("PUT", "/bkt/"+key, "x", nil)
 	}
 	type listing struct {
 		Contents []struct {
@@ -438,7 +461,7 @@ func TestListObjects(t *testing.T) {
 	}
 	list := func(query string) listing {
 		var out listing
-		_ = xml.Unmarshal(api.do("GET", "/b?"+query, "", nil).Body.Bytes(), &out)
+		_ = xml.Unmarshal(api.do("GET", "/bkt?"+query, "", nil).Body.Bytes(), &out)
 		return out
 	}
 	names := func(l listing) []string {
@@ -471,6 +494,15 @@ func TestListObjects(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, []string{"a/ (prefix)", "b/ (prefix)", "c", "x y"}) {
 			t.Fatalf("listed %q", got)
+		}
+	})
+
+	t.Run("max-keys=0 lists nothing and is not truncated, so a pager stops", func(t *testing.T) {
+		for _, query := range []string{"list-type=2&max-keys=0", "max-keys=0"} {
+			l := list(query)
+			if len(names(l)) != 0 || l.IsTruncated || l.NextContinuationToken != "" {
+				t.Errorf("%q: listed %q, IsTruncated %v, token %q", query, names(l), l.IsTruncated, l.NextContinuationToken)
+			}
 		}
 	})
 
@@ -511,7 +543,7 @@ func TestDeleteObjects(t *testing.T) {
 		{"no keys are MalformedXML", objects(0), 400, "MalformedXML"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			rec := newTestAPI(t).do("POST", "/b?delete", c.body, nil)
+			rec := newTestAPI(t).do("POST", "/bkt?delete", c.body, nil)
 			if rec.Code != c.status || errorCode(rec) != c.code {
 				t.Fatalf("got %d %q, want %d %q", rec.Code, errorCode(rec), c.status, c.code)
 			}
@@ -521,8 +553,8 @@ func TestDeleteObjects(t *testing.T) {
 
 func TestEventBridgeNotifications(t *testing.T) {
 	api := newTestAPI(t)
-	api.do("PUT", "/b/a+b.json", "body", nil)
-	api.do("POST", "/b?delete", "<Delete><Object><Key>a+b.json</Key></Object></Delete>", nil)
+	api.do("PUT", "/bkt/a+b.json", "body", nil)
+	api.do("POST", "/bkt?delete", "<Delete><Object><Key>a+b.json</Key></Object></Delete>", nil)
 	if len(api.events) != 2 {
 		t.Fatalf("%d events, want 2", len(api.events))
 	}
@@ -541,5 +573,235 @@ func TestEventBridgeNotifications(t *testing.T) {
 	}
 	if object := deleted["object"].(map[string]any); object["size"] != nil || object["etag"] != nil {
 		t.Errorf("Object Deleted object %v", object)
+	}
+}
+
+func TestBucketNames(t *testing.T) {
+	cases := []struct {
+		name  string
+		valid bool
+	}{
+		{"goodwin-file-transfer-prod-776188173690", true},
+		{"my.bucket.example", true},
+		{"abc", true},
+		{"ab", false},
+		{strings.Repeat("a", 64), false},
+		{"Upper", false},
+		{"under_score", false},
+		{"-leading", false},
+		{"trailing-", false},
+		{"two..dots", false},
+		{"192.168.5.4", false},
+		{"xn--punycode", false},
+		{"bucket-s3alias", false},
+		{"..", false},
+		{"../apps", false},
+		{"a/b", false},
+		{`a\b`, false},
+		{".uploads", false},
+	}
+	for _, c := range cases {
+		if got := ValidBucketName(c.name); got != c.valid {
+			t.Errorf("ValidBucketName(%q) = %v, want %v", c.name, got, c.valid)
+		}
+	}
+}
+
+// A bucket name is URL-decoded from the path, so %2F and %2E%2E once joined
+// "../" into the data directory: DELETE /..%2Fapps removed a sibling tree.
+func TestBucketNamesCannotLeaveTheDataDirectory(t *testing.T) {
+	data := t.TempDir()
+	store, err := NewStore(filepath.Join(data, "s3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.CreateBucket("bkt")
+	sentinel := filepath.Join(data, "apps", "keep.txt")
+	_ = os.MkdirAll(filepath.Dir(sentinel), 0o755)
+	_ = os.WriteFile(sentinel, []byte("keep"), 0o644)
+	api := &API{Store: store, Region: "us-east-2", Account: "000000000000"}
+
+	cases := []struct {
+		method, target string
+		headers        map[string]string
+		code           string
+	}{
+		{"DELETE", "/..%2Fapps", nil, "InvalidBucketName"},
+		{"DELETE", "/..", nil, "InvalidBucketName"},
+		{"DELETE", "/%2E%2E", nil, "InvalidBucketName"},
+		{"PUT", "/%2E%2E%2Fpwned/k", nil, "InvalidBucketName"},
+		{"PUT", "/..%2Fapps", nil, "InvalidBucketName"},
+		{"POST", "/..%2Fmade/k?uploads", nil, "InvalidBucketName"},
+		{"GET", "/..%2Fapps/keep.txt.__obj__", nil, "InvalidBucketName"},
+		{"PUT", "/bkt/copy", map[string]string{"x-amz-copy-source": "..%2Fapps/keep.txt"}, "InvalidBucketName"},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest(c.method, c.target, strings.NewReader("pwned"))
+		for k, v := range c.headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		if rec.Code != 400 || errorCode(rec) != c.code {
+			t.Errorf("%s %s = %d %q, want 400 %s", c.method, c.target, rec.Code, errorCode(rec), c.code)
+		}
+	}
+	if raw, err := os.ReadFile(sentinel); err != nil || string(raw) != "keep" {
+		t.Fatalf("a file outside the data directory was touched: %q %v", raw, err)
+	}
+	entries, _ := os.ReadDir(data)
+	for _, e := range entries {
+		if e.Name() != "s3" && e.Name() != "apps" {
+			t.Errorf("%s was created outside the S3 root", e.Name())
+		}
+	}
+
+	// The store refuses such names itself, whoever calls it.
+	if err := store.CreateBucket("../made"); err == nil {
+		t.Error("CreateBucket(../made) succeeded")
+	}
+	if err := store.DeleteBucket(".."); err == nil {
+		t.Error("DeleteBucket(..) succeeded")
+	}
+	if _, err := store.Put("../apps", Meta{Key: "k"}, strings.NewReader("x")); err == nil {
+		t.Error("Put into ../apps succeeded")
+	}
+	if err := store.CreateUpload("id", "../apps", Meta{Key: "k"}); err == nil {
+		t.Error("CreateUpload into ../apps succeeded")
+	}
+
+	// Keys are escaped segment by segment, so none leaves its bucket either.
+	for _, key := range []string{"../../../apps/keep.txt", "/etc/passwd", `..\..\x`, "a/../../../b", "..", "."} {
+		if _, err := store.Put("bkt", Meta{Key: key}, strings.NewReader("x")); err != nil {
+			t.Fatalf("Put(%q): %v", key, err)
+		}
+	}
+	bucketDir := filepath.Join(data, "s3", "bkt")
+	_ = filepath.WalkDir(data, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && path != sentinel && !strings.HasPrefix(path, bucketDir+string(filepath.Separator)) {
+			t.Errorf("an object was written to %s", path)
+		}
+		return nil
+	})
+}
+
+// Two If-None-Match: * creators used to both pass the existence check
+// before either wrote, so both got 200 and one overwrote the other.
+func TestIfNoneMatchCreatesOnce(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
+	_ = store.CreateBucket("bkt")
+	api := &API{Store: store, Region: "us-east-2", Account: "000000000000"}
+	const writers = 8
+	ready, start := make(chan struct{}, writers), make(chan struct{})
+	codes := make(chan int, writers)
+	for i := 0; i < writers; i++ {
+		go func(i int) {
+			body := &gatedReader{r: strings.NewReader(fmt.Sprint("writer ", i)), ready: ready, start: start}
+			req := httptest.NewRequest("PUT", "/bkt/once", body)
+			req.Header.Set("If-None-Match", "*")
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, req)
+			codes <- rec.Code
+		}(i)
+	}
+	// Every writer is reading its body before any of them may write.
+	for i := 0; i < writers; i++ {
+		<-ready
+	}
+	close(start)
+	created := 0
+	for i := 0; i < writers; i++ {
+		switch code := <-codes; code {
+		case 200:
+			created++
+		case 412:
+		default:
+			t.Errorf("status %d", code)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("%d writers created the key, want 1", created)
+	}
+}
+
+// gatedReader signals ready on its first Read, then waits for start.
+type gatedReader struct {
+	r            io.Reader
+	ready, start chan struct{}
+	once         bool
+}
+
+func (g *gatedReader) Read(p []byte) (int, error) {
+	if !g.once {
+		g.once = true
+		g.ready <- struct{}{}
+		<-g.start
+	}
+	return g.r.Read(p)
+}
+
+// Open read the metadata, then opened the file without the lock, so a Put
+// in between paired one object's size with another's bytes.
+func TestOpenMetadataMatchesTheOpenedFile(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
+	_ = store.CreateBucket("bkt")
+	bodies := []string{"short", strings.Repeat("long ", 2000)}
+	_, _ = store.Put("bkt", Meta{Key: "k"}, strings.NewReader(bodies[0]))
+	// The window is microseconds wide, so several writers keep it busy.
+	var writers sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for i := 0; i < 1000; i++ {
+				_, _ = store.Put("bkt", Meta{Key: "k"}, strings.NewReader(bodies[i%2]))
+			}
+		}()
+	}
+	done := make(chan struct{})
+	go func() { writers.Wait(); close(done) }()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		meta, f, err := store.Open("bkt", "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(f)
+		f.Close()
+		if int64(len(body)) != meta.Size {
+			t.Fatalf("metadata says %d bytes, the file has %d", meta.Size, len(body))
+		}
+	}
+}
+
+// A legacy (unescaped) name beside its escaped twin is two objects; the
+// migration must not rename one over the other.
+func TestCaseMigrationKeepsAnExistingTarget(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "bkt")
+	_ = os.MkdirAll(dir, 0o755)
+	legacy, escaped := filepath.Join(dir, "Photo.JPG"+objectSuffix), filepath.Join(dir, encodeSegment("Photo.JPG")+objectSuffix)
+	_ = os.WriteFile(legacy, []byte("legacy"), 0o644)
+	_ = os.WriteFile(escaped, []byte("current"), 0o644)
+	if _, err := NewStore(root); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{legacy: "legacy", escaped: "current"} {
+		if raw, err := os.ReadFile(path); err != nil || string(raw) != want {
+			t.Errorf("%s = %q %v, want %q", filepath.Base(path), raw, err, want)
+		}
+	}
+}
+
+func TestObjectsCannotRunScriptOnTheSharedOrigin(t *testing.T) {
+	api := newTestAPI(t)
+	api.do("PUT", "/bkt/page.html", "<script>fetch('/_localaws/api/reset')</script>", map[string]string{"Content-Type": "text/html"})
+	rec := api.do("GET", "/bkt/page.html?response-content-type=text/html", "", nil)
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Fatalf("headers %v", rec.Header())
 	}
 }

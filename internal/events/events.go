@@ -24,13 +24,15 @@ type Target struct {
 	Input    *string
 }
 
-// Rule is a pattern rule or a schedule rule.
+// Rule is a pattern rule, a schedule rule, or both.
 type Rule struct {
 	Name     string
 	Pattern  map[string]any
 	Schedule schedule.Expression
-	Enabled  bool
-	Targets  []Target
+	// Enabled turns the schedule on; a pattern always routes. A rule with no
+	// schedule is reported enabled.
+	Enabled bool
+	Targets []Target
 }
 
 // Bus routes events and fires schedules.
@@ -73,12 +75,16 @@ func (b *Bus) Put(event map[string]any) {
 			continue
 		}
 		body, _ := json.Marshal(event)
+		id, _ := event["id"].(string)
+		if id == "" {
+			id = sqs.NewID()
+		}
 		logx.Printf("eventbridge", "%s %s matched rule %s", event["source"], event["detail-type"], rule.Name)
-		b.deliver(rule, body, "eventbridge rule "+rule.Name)
+		b.deliver(rule, body, id, "eventbridge rule "+rule.Name)
 	}
 }
 
-func (b *Bus) deliver(rule *Rule, event []byte, source string) {
+func (b *Bus) deliver(rule *Rule, event []byte, eventID, source string) {
 	for _, target := range rule.Targets {
 		payload := event
 		if target.Input != nil {
@@ -90,7 +96,14 @@ func (b *Bus) deliver(rule *Rule, event []byte, source string) {
 				logx.Errorf("eventbridge", "rule %s: %v", rule.Name, err)
 			}
 		case target.Queue != "":
-			if _, err := b.Engine.Send(target.Queue, sqs.SendInput{Body: string(payload)}); err != nil {
+			in := sqs.SendInput{Body: string(payload)}
+			// A FIFO queue needs a message group (the target's SqsParameters,
+			// which the manifest doesn't carry, so the rule name) and a
+			// deduplication id: the event's id, so each event arrives once.
+			if cfg, ok := b.Engine.Config(target.Queue); ok && cfg.Fifo {
+				in.GroupID, in.DeduplicationID = rule.Name, eventID
+			}
+			if _, err := b.Engine.Send(target.Queue, in); err != nil {
 				logx.Errorf("eventbridge", "rule %s -> %s: %v", rule.Name, target.Queue, err)
 			}
 		}
@@ -99,9 +112,15 @@ func (b *Bus) deliver(rule *Rule, event []byte, source string) {
 
 // ScheduledEvent is what EventBridge sends a scheduled rule's targets.
 func (b *Bus) ScheduledEvent(rule string, at time.Time) []byte {
+	_, event := b.scheduledEvent(rule, at)
+	return event
+}
+
+func (b *Bus) scheduledEvent(rule string, at time.Time) (string, []byte) {
+	id := sqs.NewID()
 	event, _ := json.Marshal(map[string]any{
 		"version":     "0",
-		"id":          sqs.NewID(),
+		"id":          id,
 		"detail-type": "Scheduled Event",
 		"source":      "aws.events",
 		"account":     b.Account,
@@ -110,7 +129,7 @@ func (b *Bus) ScheduledEvent(rule string, at time.Time) []byte {
 		"resources":   []string{fmt.Sprintf("arn:aws:events:%s:%s:rule/%s", b.Region, b.Account, rule)},
 		"detail":      map[string]any{},
 	})
-	return event
+	return id, event
 }
 
 // RunSchedules fires enabled schedule rules until ctx is done.
@@ -124,8 +143,9 @@ func (b *Bus) RunSchedules(ctx context.Context) {
 }
 
 func (b *Bus) runSchedule(ctx context.Context, rule *Rule) {
+	var fired time.Time
 	for {
-		next := rule.Schedule.Next(time.Now())
+		next := nextSlot(rule.Schedule, time.Now(), fired)
 		b.mu.Lock()
 		if b.next == nil {
 			b.next = map[string]time.Time{}
@@ -137,9 +157,21 @@ func (b *Bus) runSchedule(ctx context.Context, rule *Rule) {
 			return
 		case <-time.After(time.Until(next)):
 		}
+		fired = next
 		logx.Printf("schedule", "%s fired (%s)", rule.Name, rule.Schedule)
-		b.deliver(rule, b.ScheduledEvent(rule.Name, next), "schedule "+rule.Schedule.String())
+		id, event := b.scheduledEvent(rule.Name, next)
+		b.deliver(rule, event, id, "schedule "+rule.Schedule.String())
 	}
+}
+
+// nextSlot is the schedule's next slot after now, and after the slot last
+// fired: a timer can wake a little before the wall clock reaches its slot,
+// and Next(now) would then return that slot again.
+func nextSlot(expr schedule.Expression, now, fired time.Time) time.Time {
+	if fired.After(now) {
+		now = fired
+	}
+	return expr.Next(now)
 }
 
 // RunNow fires the schedule rules that target function, synchronously, and
@@ -190,8 +222,13 @@ func Matches(pattern map[string]any, event map[string]any) bool {
 		value, present := event[key]
 		switch w := want.(type) {
 		case map[string]any:
+			// EventBridge matches leaf paths: under a missing (or non-object)
+			// node no field exists, so only {"exists": false} can hold there.
 			nested, ok := value.(map[string]any)
-			if !present || !ok || !Matches(w, nested) {
+			if !ok {
+				nested = map[string]any{}
+			}
+			if !Matches(w, nested) {
 				return false
 			}
 		case []any:
@@ -224,7 +261,7 @@ func matchesAny(options []any, value any, present bool) bool {
 			if exists, ok := rule["exists"].(bool); ok {
 				// exists only sees leaf nodes; an object is not one.
 				_, isObject := value.(map[string]any)
-				if (exists && present && !isObject) || (!exists && !present) {
+				if exists == (present && !isObject) {
 					return true
 				}
 				continue
@@ -265,14 +302,14 @@ func matchOne(option, value any) bool {
 		}
 	}
 	if numeric, ok := rule["numeric"].([]any); ok {
-		n, ok := value.(float64)
+		n, ok := number(value)
 		if !ok {
 			return false
 		}
 		for i := 0; i+1 < len(numeric); i += 2 {
 			op, _ := numeric[i].(string)
-			bound, _ := numeric[i+1].(float64)
-			if !compare(op, n, bound) {
+			bound, ok := number(numeric[i+1])
+			if !ok || !compare(op, n, bound) {
 				return false
 			}
 		}
@@ -344,7 +381,48 @@ func compare(op string, n, bound float64) bool {
 }
 
 func equal(a, b any) bool {
+	// A pattern's numbers decode as float64, while an event built in Go (S3's
+	// object size) may carry an int64.
+	if x, ok := number(a); ok {
+		y, ok := number(b)
+		return ok && x == y
+	}
 	return fmt.Sprint(a) == fmt.Sprint(b) && fmt.Sprintf("%T", a) == fmt.Sprintf("%T", b)
+}
+
+// number reads any Go or JSON number as the float64 EventBridge compares
+// numbers as.
+func number(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
 }
 
 // wildcard matches s against pattern, where * stands for any run of

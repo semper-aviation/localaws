@@ -81,7 +81,15 @@ type Options struct {
 	// work a handler leaves running (an un-awaited promise, a timer) stalls
 	// until the next event; turn it off to attach a debugger.
 	NoFreeze bool
+	// InitTimeout is how long INIT may take before Lambda retries it within
+	// the first invocation; 10s when zero.
+	InitTimeout time.Duration
 }
+
+// Lambda gives INIT 10 seconds, then retries it as part of the first
+// invocation, under the function's timeout.
+// https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html#runtimes-lifecycle-ib
+const defaultInitTimeout = 10 * time.Second
 
 // ErrUnknownFunction is returned for a name no stack defines.
 var ErrUnknownFunction = errors.New("function not found")
@@ -221,30 +229,40 @@ func (m *Manager) Invoke(ctx context.Context, name string, payload []byte, sourc
 	if len(payload) > MaxSyncPayloadBytes {
 		return nil, &RequestTooLargeError{MaxSyncPayloadBytes}
 	}
-	return f.invoke(ctx, payload, source), nil
+	return f.invoke(ctx, payload, source, ""), nil
 }
 
 // InvokeAsync queues an Event invocation. Like Lambda, a failed event is
 // retried (twice by default) before it is given up on.
 func (m *Manager) InvokeAsync(name string, payload []byte, source string, onDone func(*Result)) error {
+	_, err := m.invokeAsync(name, payload, source, onDone)
+	return err
+}
+
+// invokeAsync is InvokeAsync, returning the event's request ID. Every attempt
+// keeps that ID, as Lambda's retries do. onDone is always called, with an
+// error result when localaws stops before the event has run.
+func (m *Manager) invokeAsync(name string, payload []byte, source string, onDone func(*Result)) (string, error) {
 	f, err := m.lookup(name)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if len(payload) > MaxAsyncPayloadBytes {
-		return &RequestTooLargeError{MaxAsyncPayloadBytes}
+		return "", &RequestTooLargeError{MaxAsyncPayloadBytes}
 	}
+	id := requestID()
 	go func() {
 		var res *Result
 		delays := m.opts.AsyncRetryDelays
+	attempts:
 		for attempt := 0; ; attempt++ {
 			label := source
 			if attempt > 0 {
 				label = fmt.Sprintf("%s, retry %d", source, attempt)
 			}
-			res = f.invoke(context.Background(), payload, label)
+			res = f.invoke(context.Background(), payload, label, id)
 			if !res.Failed() || attempt >= len(delays) || m.closed.Load() {
-				if res.Failed() && len(delays) > 0 {
+				if res.Failed() && len(delays) > 0 && !m.closed.Load() {
 					logx.Errorf(f.spec.Name, "async event failed %d times; Lambda would drop it now (these functions have no on-failure destination)", attempt+1)
 				}
 				break
@@ -253,14 +271,15 @@ func (m *Manager) InvokeAsync(name string, payload []byte, source string, onDone
 			select {
 			case <-time.After(delays[attempt]):
 			case <-m.stop:
-				return
+				// The last attempt's failure stands; the retry never runs.
+				break attempts
 			}
 		}
 		if onDone != nil {
 			onDone(res)
 		}
 	}()
-	return nil
+	return id, nil
 }
 
 // CodeChanged makes every warm worker cold-start on its next invocation.
@@ -277,20 +296,26 @@ func (m *Manager) CodeChanged() {
 	}
 }
 
-// Shutdown kills every worker.
+// Shutdown kills every worker and fails every queued invocation, so nothing
+// waits on an event that will never run.
 func (m *Manager) Shutdown() {
 	if !m.closed.CompareAndSwap(false, true) {
 		return
 	}
 	close(m.stop)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	functions := make([]*function, 0, len(m.functions))
 	for _, f := range m.functions {
+		functions = append(functions, f)
 		f.mu.Lock()
 		for w := range f.workers {
 			w.kill()
 		}
 		f.mu.Unlock()
+	}
+	m.mu.Unlock()
+	for _, f := range functions {
+		f.drain()
 	}
 }
 
@@ -327,22 +352,36 @@ type function struct {
 	nextID   int
 }
 
-func (f *function) invoke(ctx context.Context, payload []byte, source string) *Result {
+// invoke runs one invocation; id is its request ID, or "" for a new one.
+func (f *function) invoke(ctx context.Context, payload []byte, source, id string) *Result {
 	inv := newInvocation(f.spec.Name, payload, source)
+	if id != "" {
+		inv.id = id
+	}
 	inv.onFinish = f.m.History.changed
 	f.m.History.add(inv)
+	if f.m.closed.Load() {
+		inv.finish(shutdownResult())
+		return inv.result
+	}
 	select {
 	case f.queue <- inv:
 	default:
 		inv.finish(errorResult("TooManyRequestsException", "localaws: too many queued invocations"))
 		return inv.result
 	}
+	if f.m.closed.Load() {
+		// Queued after Shutdown drained the queue.
+		f.drain()
+	}
 	logx.Printf(f.spec.Name, "→ %s  %s", inv.short(), source)
 	f.ensureWorkers()
 	select {
 	case <-inv.done:
 	case <-ctx.Done():
-		return errorResult("Client.Cancelled", "the caller stopped waiting; the invocation keeps running")
+		res := errorResult("Client.Cancelled", "the caller stopped waiting; the invocation keeps running")
+		res.RequestID = inv.id
+		return res
 	}
 	res := inv.result
 	if res.Failed() {
@@ -374,21 +413,85 @@ func (f *function) ensureWorkers() {
 	}
 }
 
-func (f *function) recycleIdle() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for w := range f.workers {
-		w.signalRecycle()
+// drain fails every queued invocation; localaws is shutting down.
+func (f *function) drain() {
+	for {
+		select {
+		case inv := <-f.queue:
+			inv.finish(shutdownResult())
+		default:
+			return
+		}
 	}
 }
 
+func shutdownResult() *Result {
+	return errorResult("Localaws.Shutdown", "localaws stopped before this invocation ran")
+}
+
+// requeue puts back an invocation a worker took as it exited.
+func (f *function) requeue(inv *invocation) {
+	select {
+	case f.queue <- inv:
+	default:
+		inv.finish(errorResult("TooManyRequestsException", "localaws: too many queued invocations"))
+	}
+	if f.m.closed.Load() {
+		f.drain()
+	}
+	f.ensureWorkers()
+}
+
+// recycleIdle makes warm workers exit at their next /next, and kills those
+// still in INIT on old code: one stuck there would never reach /next.
+func (f *function) recycleIdle() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	version := f.m.version.Load()
+	for w := range f.workers {
+		w.signalRecycle()
+		w.mu.Lock()
+		stale := !w.ready && w.version != version
+		w.mu.Unlock()
+		if stale {
+			w.kill()
+		}
+	}
+}
+
+// initTimeout is the INIT deadline: Lambda's 10s INIT phase plus the retry
+// within the first invocation. None while a debugger may pause INIT.
+func (f *function) initTimeout() time.Duration {
+	debugging := func(args []string) bool {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--inspect") {
+				return true
+			}
+		}
+		return false
+	}
+	if debugging(f.m.opts.NodeArgs) {
+		return 0
+	}
+	for _, kv := range f.spec.Env {
+		if k, v, _ := strings.Cut(kv, "="); k == "NODE_OPTIONS" && debugging(strings.Fields(v)) {
+			return 0
+		}
+	}
+	init := f.m.opts.InitTimeout
+	if init <= 0 {
+		init = defaultInitTimeout
+	}
+	return init + f.spec.Timeout
+}
+
 func (f *function) spawnLocked() error {
-	if _, err := os.Stat(f.handlerFile()); err != nil {
+	if !f.handlerExists() {
 		hint := ""
 		if f.m.opts.BuildCommand != "" {
 			hint = " (" + f.m.opts.BuildCommand + ")"
 		}
-		return fmt.Errorf("%s is missing; build the functions first%s", f.handlerFile(), hint)
+		return fmt.Errorf("%s is missing; build the functions first%s", f.handlerFile(".js"), hint)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -401,6 +504,7 @@ func (f *function) spawnLocked() error {
 		ln:      ln,
 		version: f.m.version.Load(),
 		recycle: make(chan struct{}),
+		exited:  make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /2018-06-01/runtime/invocation/next", w.handleNext)
@@ -441,6 +545,11 @@ func (f *function) spawnLocked() error {
 		return err
 	}
 	w.cmd = cmd
+	if d := f.initTimeout(); d > 0 {
+		w.mu.Lock()
+		w.initTimer = time.AfterFunc(d, func() { w.initTimedOut(d) })
+		w.mu.Unlock()
+	}
 	f.workers[w] = struct{}{}
 	f.starting++
 	w.pumps.Add(2)
@@ -451,12 +560,23 @@ func (f *function) spawnLocked() error {
 	return nil
 }
 
-func (f *function) handlerFile() string {
+func (f *function) handlerFile(extension string) string {
 	module := f.spec.Handler
 	if i := strings.LastIndex(module, "."); i >= 0 {
 		module = module[:i]
 	}
-	return filepath.Join(f.spec.TaskRoot, module+".js")
+	return filepath.Join(f.spec.TaskRoot, module+extension)
+}
+
+// handlerExists reports whether the handler's module is built, with any of
+// the extensions the runtime loads.
+func (f *function) handlerExists() bool {
+	for _, extension := range []string{".js", ".mjs", ".cjs"} {
+		if info, err := os.Stat(f.handlerFile(extension)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 type worker struct {
@@ -470,10 +590,13 @@ type worker struct {
 	recycle    chan struct{}
 	recycled   atomic.Bool
 	killing    atomic.Bool
+	exited     chan struct{} // closed by wait once the process is gone
 	mu         sync.Mutex
 	current    *invocation
 	ready      bool
 	initFailed bool
+	gone       bool // set with exited, under mu
+	initTimer  *time.Timer
 }
 
 func (w *worker) signalRecycle() {
@@ -486,8 +609,33 @@ func (w *worker) kill() {
 	if !w.killing.CompareAndSwap(false, true) {
 		return
 	}
+	select {
+	case <-w.exited:
+		return // already reaped; its PID may belong to another process now
+	default:
+	}
 	if w.cmd != nil && w.cmd.Process != nil {
 		_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+// initTimedOut fails the event waiting on a worker stuck in INIT (a module
+// that never finishes loading) and kills it, as Lambda does once INIT and its
+// retry within the invocation have both run out.
+func (w *worker) initTimedOut(after time.Duration) {
+	w.mu.Lock()
+	stuck := !w.ready && !w.gone
+	w.mu.Unlock()
+	if !stuck {
+		return
+	}
+	f := w.fn
+	logx.Errorf(f.spec.Name, "INIT did not finish within %s (Lambda allows 10s, then retries INIT within the invocation's %s timeout)", after.Round(time.Millisecond), f.spec.Timeout)
+	w.kill()
+	select {
+	case inv := <-f.queue:
+		inv.finish(errorResult("Sandbox.Timedout", fmt.Sprintf("RequestId: %s Error: Task timed out after %.2f seconds", inv.id, f.spec.Timeout.Seconds())))
+	default:
 	}
 }
 
@@ -496,6 +644,11 @@ func (w *worker) kill() {
 func (w *worker) freeze(stop bool) {
 	if w.fn.m.opts.NoFreeze || w.cmd == nil || w.cmd.Process == nil {
 		return
+	}
+	select {
+	case <-w.exited:
+		return
+	default:
 	}
 	signal := syscall.SIGCONT
 	if stop {
@@ -507,8 +660,18 @@ func (w *worker) freeze(stop bool) {
 func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 	f := w.fn
 	w.mu.Lock()
+	if w.gone {
+		// A request still in flight when the process exited; wait() has
+		// already settled the worker's accounting.
+		w.mu.Unlock()
+		http.Error(rw, `{"errorMessage":"the environment has exited","errorType":"Runtime.ExitError"}`, http.StatusGone)
+		return
+	}
 	firstCall := !w.ready
 	w.ready = true
+	if firstCall && w.initTimer != nil {
+		w.initTimer.Stop()
+	}
 	previous := w.current
 	w.current = nil
 	w.mu.Unlock()
@@ -534,6 +697,7 @@ func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 		select {
 		case inv = <-f.queue:
 		case <-w.recycle:
+		case <-w.exited:
 		case <-r.Context().Done():
 		}
 		w.freeze(false)
@@ -543,15 +707,27 @@ func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 		w.kill()
 		return
 	}
+	if f.m.closed.Load() {
+		// Taken from the queue as Shutdown killed this worker.
+		inv.finish(shutdownResult())
+		return
+	}
 
 	timeout := f.spec.Timeout
+	w.mu.Lock()
+	if w.gone {
+		// The process exited while this request waited: wait() has run and
+		// would never settle an invocation handed to it now.
+		w.mu.Unlock()
+		f.requeue(inv)
+		return
+	}
 	inv.start(timeout, func() {
 		res := errorResult("Sandbox.Timedout", fmt.Sprintf("RequestId: %s Error: Task timed out after %.2f seconds", inv.id, timeout.Seconds()))
 		if inv.finish(res) {
 			w.kill()
 		}
 	})
-	w.mu.Lock()
 	w.current = inv
 	w.mu.Unlock()
 
@@ -621,12 +797,18 @@ func (w *worker) handleInitError(rw http.ResponseWriter, r *http.Request) {
 	_, _ = rw.Write([]byte(`{"status":"OK"}`))
 }
 
+// maxLogLineBytes is what a log line keeps; Lambda truncates log events at
+// 256 KB.
+const maxLogLineBytes = 256 * 1024
+
 func (w *worker) pump(r io.Reader) {
 	defer w.pumps.Done()
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := readLine(reader, maxLogLineBytes)
+		if err != nil {
+			return
+		}
 		w.mu.Lock()
 		inv := w.current
 		w.mu.Unlock()
@@ -634,6 +816,35 @@ func (w *worker) pump(r io.Reader) {
 			inv.appendLog(line)
 		}
 		logx.Line(w.fn.spec.Name, line)
+	}
+}
+
+// readLine reads one line of any length, keeping its first max bytes, so a
+// huge line can't stop the pump (and with it the process, blocked writing to
+// a full pipe). A final line without a newline still counts.
+func readLine(r *bufio.Reader, max int) (string, error) {
+	var kept []byte
+	total := 0
+	for {
+		chunk, err := r.ReadSlice('\n')
+		total += len(chunk)
+		if room := max - len(kept); room > 0 {
+			kept = append(kept, chunk[:min(room, len(chunk))]...)
+		}
+		switch {
+		case err == bufio.ErrBufferFull:
+			continue
+		case err != nil && total == 0:
+			return "", err
+		}
+		if err == nil {
+			total-- // the newline
+		}
+		line := strings.TrimRight(string(kept), "\r\n")
+		if total > max {
+			line += fmt.Sprintf("… (%d bytes)", total)
+		}
+		return line, nil
 	}
 }
 
@@ -646,6 +857,11 @@ func (w *worker) wait() {
 	w.mu.Lock()
 	current, ready, initFailed := w.current, w.ready, w.initFailed
 	w.current = nil
+	w.gone = true
+	close(w.exited)
+	if w.initTimer != nil {
+		w.initTimer.Stop()
+	}
 	w.mu.Unlock()
 
 	f.mu.Lock()
@@ -655,13 +871,14 @@ func (w *worker) wait() {
 	}
 	f.mu.Unlock()
 
-	reason := "exited"
+	// Lambda's wording for a runtime that exits.
+	reason := "Runtime exited without providing a reason"
 	if err != nil {
-		reason = err.Error()
+		reason = "Runtime exited with error: " + err.Error()
 	}
 	switch {
 	case current != nil:
-		current.finish(errorResult("Runtime.ExitError", "RequestId: "+current.id+" Error: Runtime exited ("+reason+")"))
+		current.finish(errorResult("Runtime.ExitError", "RequestId: "+current.id+" Error: "+reason))
 	case !ready && !initFailed && !w.killing.Load():
 		// Died before asking for work (bad node flag, syntax error in the
 		// bootstrap): fail the waiting event rather than respawn forever.
@@ -672,7 +889,7 @@ func (w *worker) wait() {
 		}
 	}
 	if !w.killing.Load() && !initFailed {
-		logx.Warnf(f.spec.Name, "environment %d %s", w.id, reason)
+		logx.Warnf(f.spec.Name, "environment %d: %s", w.id, reason)
 	}
 	f.ensureWorkers()
 }

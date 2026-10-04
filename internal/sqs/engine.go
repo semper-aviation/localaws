@@ -29,6 +29,11 @@ const (
 	maxDelay         = 15 * time.Minute
 	purgeWindow      = 60 * time.Second
 	defaultRetention = 4 * 24 * time.Hour
+	// DefaultVisibilityTimeout is SQS's when a queue doesn't set one.
+	DefaultVisibilityTimeout = 30 * time.Second
+	// A repeat delete of a just-deleted message succeeds, as on SQS, until the
+	// handle would have expired; tombstones are swept once there are this many.
+	minTombstoneSweep = 1024
 )
 
 // Error is an SQS API error; Code is the JSON-protocol shape name.
@@ -101,6 +106,7 @@ type Message struct {
 	SequenceNumber   string
 	DeadLetterSource string
 	receipt          string
+	handles          []string // every receipt handle issued for it, live in q.receipts
 	deleted          bool
 }
 
@@ -122,9 +128,12 @@ type queue struct {
 	purgedAt time.Time
 	messages []*Message
 	receipts map[string]*Message
-	dedup    map[string]dedupEntry
-	wake     chan struct{}
-	notify   func()
+	// tombstones are the handles that deleted a message, until they expire.
+	tombstones map[string]time.Time
+	sweepAt    int
+	dedup      map[string]dedupEntry
+	wake       chan struct{}
+	notify     func()
 }
 
 // SendInput is one message to enqueue.
@@ -183,8 +192,18 @@ func (e *Engine) ARN(name string) string {
 // URL returns the queue's URL.
 func (e *Engine) URL(name string) string { return e.urlFor(name) }
 
-// Create adds a queue (or returns the existing one unchanged).
+// Create adds a queue (or returns the existing one unchanged). A zero
+// VisibilityTimeout means SQS's default, 30 seconds.
 func (e *Engine) Create(cfg QueueConfig) {
+	if cfg.VisibilityTimeout == 0 {
+		cfg.VisibilityTimeout = DefaultVisibilityTimeout
+	}
+	e.createExact(cfg)
+}
+
+// createExact creates the queue as configured: CreateQueue may set a
+// VisibilityTimeout of 0.
+func (e *Engine) createExact(cfg QueueConfig) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.createLocked(cfg)
@@ -194,19 +213,17 @@ func (e *Engine) createLocked(cfg QueueConfig) *queue {
 	if q, ok := e.queues[cfg.Name]; ok {
 		return q
 	}
-	if cfg.VisibilityTimeout == 0 {
-		cfg.VisibilityTimeout = 30 * time.Second
-	}
 	if strings.HasSuffix(cfg.Name, ".fifo") {
 		cfg.Fifo = true
 	}
 	q := &queue{
-		cfg:      cfg,
-		created:  time.Now(),
-		receipts: map[string]*Message{},
-		dedup:    map[string]dedupEntry{},
-		wake:     make(chan struct{}),
-		notify:   e.changed,
+		cfg:        cfg,
+		created:    time.Now(),
+		receipts:   map[string]*Message{},
+		tombstones: map[string]time.Time{},
+		dedup:      map[string]dedupEntry{},
+		wake:       make(chan struct{}),
+		notify:     e.changed,
 	}
 	e.queues[cfg.Name] = q
 	e.changed()
@@ -419,6 +436,7 @@ func (e *Engine) collectLocked(q *queue, max int, visibility *time.Duration) []D
 		m.VisibleAt = now.Add(vt)
 		m.ReceivedAt = now
 		m.receipt = newReceipt()
+		m.handles = append(m.handles, m.receipt)
 		q.receipts[m.receipt] = m
 		out = append(out, Delivery{Message: *m, ReceiptHandle: m.receipt})
 	}
@@ -429,6 +447,7 @@ func (e *Engine) collectLocked(q *queue, max int, visibility *time.Duration) []D
 }
 
 func (e *Engine) moveToDeadLetterLocked(source, dlq *queue, m *Message) {
+	source.forget(m)
 	moved := *m
 	moved.VisibleAt = time.Now()
 	moved.receipt = ""
@@ -451,14 +470,23 @@ func (e *Engine) DeleteMessage(name, receipt string) error {
 	if !ok {
 		return errQueueMissing(name)
 	}
+	now := time.Now()
 	m, ok := q.receipts[receipt]
 	if !ok {
-		return &Error{"ReceiptHandleIsInvalid", "ReceiptHandleIsInvalid", "The input receipt handle is invalid."}
+		if until, dead := q.tombstones[receipt]; dead && now.Before(until) {
+			return nil
+		}
+		return errReceiptInvalid()
 	}
-	delete(q.receipts, receipt)
-	if m.deleted {
-		return nil
+	// A FIFO queue refuses a handle whose visibility timeout ran out, or that
+	// a later receive replaced: honouring it would delete a message another
+	// consumer holds and release its group out of order. A standard queue
+	// still deletes with an old handle.
+	if q.cfg.Fifo && (m.receipt != receipt || !now.Before(m.VisibleAt)) {
+		return errInvalid("Value " + receipt + " for parameter ReceiptHandle is invalid. Reason: The receipt handle has expired.")
 	}
+	q.forget(m)
+	q.bury(receipt, m.VisibleAt, now)
 	m.deleted = true
 	for i, candidate := range q.messages {
 		if candidate == m {
@@ -470,6 +498,36 @@ func (e *Engine) DeleteMessage(name, receipt string) error {
 	return nil
 }
 
+func errReceiptInvalid() *Error {
+	return &Error{"ReceiptHandleIsInvalid", "ReceiptHandleIsInvalid", "The input receipt handle is invalid."}
+}
+
+// forget drops every receipt handle issued for m, once m leaves the queue.
+func (q *queue) forget(m *Message) {
+	for _, h := range m.handles {
+		delete(q.receipts, h)
+	}
+	m.handles = nil
+}
+
+// bury keeps the handle that deleted a message until its visibility timeout
+// would have ended, so a repeat delete still succeeds, and sweeps expired
+// tombstones once their count doubles.
+func (q *queue) bury(receipt string, until, now time.Time) {
+	if until.After(now) {
+		q.tombstones[receipt] = until
+	}
+	if len(q.tombstones) < max(q.sweepAt, minTombstoneSweep) {
+		return
+	}
+	for h, t := range q.tombstones {
+		if !now.Before(t) {
+			delete(q.tombstones, h)
+		}
+	}
+	q.sweepAt = 2 * len(q.tombstones)
+}
+
 // ChangeVisibility resets an in-flight message's visibility timeout.
 func (e *Engine) ChangeVisibility(name, receipt string, timeout time.Duration) error {
 	e.mu.Lock()
@@ -478,11 +536,14 @@ func (e *Engine) ChangeVisibility(name, receipt string, timeout time.Duration) e
 	if !ok {
 		return errQueueMissing(name)
 	}
+	now := time.Now()
 	m, ok := q.receipts[receipt]
 	if !ok {
-		return &Error{"ReceiptHandleIsInvalid", "ReceiptHandleIsInvalid", "The input receipt handle is invalid."}
+		if until, dead := q.tombstones[receipt]; dead && now.Before(until) {
+			return &Error{"MessageNotInflight", "AWS.SimpleQueueService.MessageNotInflight", "The message referred to isn't in flight."}
+		}
+		return errReceiptInvalid()
 	}
-	now := time.Now()
 	if m.deleted || m.receipt != receipt || !now.Before(m.VisibleAt) {
 		return &Error{"MessageNotInflight", "AWS.SimpleQueueService.MessageNotInflight", "The message referred to isn't in flight."}
 	}
@@ -531,25 +592,67 @@ func (e *Engine) purgeLocked(q *queue) {
 	}
 	q.messages = nil
 	q.receipts = map[string]*Message{}
+	q.tombstones = map[string]time.Time{}
 	e.changed()
 }
 
-// Redrive moves every message in a dead-letter queue back to target.
-func (e *Engine) Redrive(dlqName, target string) (int, error) {
+// SourcesOf lists the queues whose redrive policy names dlq.
+func (e *Engine) SourcesOf(dlq string) []string {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	var names []string
+	for name, q := range e.queues {
+		if q.cfg.DeadLetterQueue == dlq && name != dlq {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RedriveResult is what a redrive moved, by destination queue, and how many
+// messages it left in the dead-letter queue.
+type RedriveResult struct {
+	Moved map[string]int
+	Left  int
+}
+
+// Redrive moves a dead-letter queue's messages back to the queues they were
+// dead-lettered from (their DeadLetterQueueSourceArn), as SQS's redrive does,
+// or every one to target when target is set. A message with no source (sent
+// to the dead-letter queue directly) goes to fallback; it stays put when
+// fallback is empty, as does one whose source queue no longer exists.
+func (e *Engine) Redrive(dlqName, target, fallback string) (RedriveResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	result := RedriveResult{Moved: map[string]int{}}
 	dlq, ok := e.queues[dlqName]
 	if !ok {
-		e.mu.Unlock()
-		return 0, errQueueMissing(dlqName)
+		return result, errQueueMissing(dlqName)
 	}
-	dest, ok := e.queues[target]
-	if !ok {
-		e.mu.Unlock()
-		return 0, errQueueMissing(target)
+	if target == dlqName {
+		return result, errInvalid("The source queue and the destination queue must be different.")
 	}
-	moved := 0
+	if _, ok := e.queues[target]; target != "" && !ok {
+		return result, errQueueMissing(target)
+	}
 	now := time.Now()
+	var kept []*Message
+	touched := map[*queue]bool{}
 	for _, m := range dlq.messages {
+		to := target
+		if to == "" {
+			to = lastSegment(m.DeadLetterSource, ":")
+		}
+		if to == "" {
+			to = fallback
+		}
+		dest, ok := e.queues[to]
+		if !ok || to == dlqName {
+			kept = append(kept, m)
+			continue
+		}
+		dlq.forget(m)
 		restored := *m
 		restored.ReceiveCount = 0
 		restored.FirstReceivedAt = time.Time{}
@@ -562,13 +665,15 @@ func (e *Engine) Redrive(dlqName, target string) (int, error) {
 		}
 		dest.messages = append(dest.messages, &restored)
 		m.deleted = true
-		moved++
+		touched[dest] = true
+		result.Moved[to]++
 	}
-	dlq.messages = nil
-	dlq.receipts = map[string]*Message{}
-	dest.broadcast()
-	e.mu.Unlock()
-	return moved, nil
+	dlq.messages = kept
+	result.Left = len(kept)
+	for dest := range touched {
+		dest.broadcast()
+	}
+	return result, nil
 }
 
 // Stats reports every queue's depth.

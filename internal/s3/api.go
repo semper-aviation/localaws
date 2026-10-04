@@ -55,6 +55,7 @@ const (
 	msgNoSuchUpload = "The specified multipart upload does not exist. The upload ID might be invalid, or the multipart upload might have been aborted or completed."
 	msgMalformedXML = "The XML you provided was not well-formed or did not validate against our published schema"
 	msgPrecondition = "At least one of the preconditions you specified did not hold"
+	msgInvalidName  = "The specified bucket is not valid."
 )
 
 // Sub-resources localaws does not implement. Left unchecked, a PUT or
@@ -77,6 +78,10 @@ func subresource(query url.Values, names []string) string {
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("x-amz-request-id", sqs.NewID())
+	// Objects share an origin with the dashboard and the internal API, so a
+	// stored HTML or SVG file must not be sniffed or run script there.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	rawBucket, rawKey, hasKey := strings.Cut(rest, "/")
 	bucket, _ := url.PathUnescape(rawBucket)
@@ -85,6 +90,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var err *s3Error
 	switch {
+	case bucket != "" && !ValidBucketName(bucket):
+		err = newErr(http.StatusBadRequest, "InvalidBucketName", msgInvalidName)
 	case presignExpired(query, time.Now()):
 		// S3 checks a presigned URL's expiry when the request arrives.
 		err = newErr(http.StatusForbidden, "AccessDenied", "Request has expired")
@@ -263,7 +270,8 @@ func (a *API) listObjects(w http.ResponseWriter, bucket string, query url.Values
 			continue
 		}
 		if len(contents)+len(prefixes) >= maxKeys {
-			truncated = true
+			// max-keys=0 asks for no keys, not for a page that never ends.
+			truncated = maxKeys > 0
 			break
 		}
 		if p != "" {
@@ -416,11 +424,14 @@ func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key strin
 		if merr != nil {
 			return merr
 		}
-		if err := a.checkNoneMatch(r, bucket, key); err != nil {
-			return err
+		put := a.Store.PutMD5
+		if ifNoneMatchAny(r) {
+			put = a.Store.PutIfAbsent
 		}
-		meta, err := a.Store.PutMD5(bucket, meta, decodedBody(r), wantMD5)
+		meta, err := put(bucket, meta, decodedBody(r), wantMD5)
 		switch {
+		case errors.Is(err, errExists):
+			return newErr(http.StatusPreconditionFailed, "PreconditionFailed", msgPrecondition)
 		case errors.Is(err, errBadDigest):
 			return newErr(http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
 		case err != nil:
@@ -478,15 +489,10 @@ func (a *API) objectOp(w http.ResponseWriter, r *http.Request, bucket, key strin
 	return newErr(http.StatusNotImplemented, "NotImplemented", "localaws does not implement this object operation")
 }
 
-// checkNoneMatch refuses a write with If-None-Match: * when the key exists.
-func (a *API) checkNoneMatch(r *http.Request, bucket, key string) *s3Error {
-	if r.Header.Get("If-None-Match") != "*" {
-		return nil
-	}
-	if _, err := a.Store.Head(bucket, key); err == nil {
-		return newErr(http.StatusPreconditionFailed, "PreconditionFailed", msgPrecondition)
-	}
-	return nil
+// ifNoneMatchAny reports a write that must only create the key
+// (If-None-Match: *); the store checks it under the lock that writes.
+func ifNoneMatchAny(r *http.Request) bool {
+	return r.Header.Get("If-None-Match") == "*"
 }
 
 func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key string, query url.Values) *s3Error {
@@ -512,7 +518,8 @@ func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key stri
 
 	start, end := int64(0), meta.Size-1
 	status := http.StatusOK
-	if rng := r.Header.Get("Range"); rng != "" && meta.Size > 0 {
+	// An empty object has no byte a range could name: S3 answers 416.
+	if rng := r.Header.Get("Range"); rng != "" {
 		s, e, ok := parseRange(rng, meta.Size)
 		if !ok {
 			h.Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
@@ -605,10 +612,13 @@ func etagMatches(header, etag string) bool {
 }
 
 func (a *API) copyObject(w http.ResponseWriter, r *http.Request, bucket, key, source string) *s3Error {
-	source, _ = url.PathUnescape(strings.TrimPrefix(strings.SplitN(source, "?", 2)[0], "/"))
+	source, uerr := url.PathUnescape(strings.TrimPrefix(strings.SplitN(source, "?", 2)[0], "/"))
 	srcBucket, srcKey, ok := strings.Cut(source, "/")
-	if !ok {
+	if uerr != nil || !ok || srcKey == "" {
 		return newErr(http.StatusBadRequest, "InvalidArgument", "Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
+	}
+	if !ValidBucketName(srcBucket) {
+		return newErr(http.StatusBadRequest, "InvalidBucketName", msgInvalidName)
 	}
 	srcMeta, file, err := a.Store.Open(srcBucket, srcKey)
 	if err != nil {
@@ -677,11 +687,10 @@ func (a *API) completeUpload(w http.ResponseWriter, r *http.Request, bucket, key
 		}
 		wantSize = n
 	}
-	if err := a.checkNoneMatch(r, bucket, key); err != nil {
-		return err
-	}
-	meta, err := a.Store.CompleteUpload(uploadID, parts, wantSize)
+	meta, err := a.Store.CompleteUpload(uploadID, parts, wantSize, ifNoneMatchAny(r))
 	switch {
+	case errors.Is(err, errExists):
+		return newErr(http.StatusPreconditionFailed, "PreconditionFailed", msgPrecondition)
 	case errors.Is(err, errInvalidPart):
 		return newErr(http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found. The part might not have been uploaded, or the specified entity tag might not have matched the part's entity tag.")
 	case errors.Is(err, errEntityTooSmall):
@@ -902,6 +911,8 @@ func decodedBody(r *http.Request) io.Reader {
 	return r.Body
 }
 
+const maxChunkSize = 5 << 30
+
 type chunkedReader struct {
 	r         *bufio.Reader
 	remaining int64
@@ -928,7 +939,8 @@ func (c *chunkedReader) Read(p []byte) (int, error) {
 		}
 		sizeHex, _, _ := strings.Cut(line, ";")
 		size, err := strconv.ParseInt(strings.TrimSpace(sizeHex), 16, 64)
-		if err != nil {
+		// A chunk bigger than S3's 5 GiB object limit is a corrupt size line.
+		if err != nil || size < 0 || size > maxChunkSize {
 			c.err = fmt.Errorf("bad aws-chunked size line %q", line)
 			return 0, c.err
 		}
@@ -962,7 +974,7 @@ func maybeEncode(s string, encode bool) string {
 
 func parseRange(header string, size int64) (int64, int64, bool) {
 	spec, ok := strings.CutPrefix(header, "bytes=")
-	if !ok || strings.Contains(spec, ",") {
+	if !ok || strings.Contains(spec, ",") || size <= 0 {
 		return 0, 0, false
 	}
 	a, b, _ := strings.Cut(spec, "-")

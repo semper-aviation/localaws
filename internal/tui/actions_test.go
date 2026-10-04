@@ -3,6 +3,8 @@ package tui
 import (
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 const secondInvocation = `{"id": "5f1c2a9e-0000-4000-8000-000000000002", "function": "stripe-webhook-callback-sandbox",
@@ -233,4 +235,47 @@ func TestResetPicksAComponentAndConfirms(t *testing.T) {
 	noPost(t, f, "/_localaws/api/reset")
 	press(t, m, "y")
 	onePost(t, f, "/_localaws/api/reset", `{"component": "invocations"}`)
+}
+
+func TestAWebhookFormWithoutFieldsIsSafe(t *testing.T) {
+	f := newFakeServer(t)
+	m := start(t, f)
+	// A provider the TUI has no fields for: every key a form handles.
+	m.openModal(webhookForm("acme"))
+	press(t, m, "tab", "shift+tab", "x", "backspace", "ctrl+s")
+	m.openModal(webhookForm("acme"))
+	press(t, m, "enter")
+	if n := len(f.sent("POST", "/_localaws/api/webhooks/send")); n != 2 {
+		t.Fatalf("%d webhooks sent, want 2", n)
+	}
+}
+
+func TestWebhookKeyDoesNotOfferAProviderItCannotSend(t *testing.T) {
+	f := newFakeServer(t)
+	f.answer("GET /_localaws/api/status", strings.Replace(statusJSON,
+		`"webhooks": {"stripe": "stripe-webhook-callback-sandbox"}`, `"webhooks": {"acme": "stripe-webhook-callback-sandbox"}`, 1))
+	m := start(t, f)
+	press(t, m, "2", "j", "w")
+	mustShow(t, m, "the TUI cannot send acme webhooks")
+	if m.modal != nil {
+		t.Fatal("a form opened for acme")
+	}
+}
+
+func TestAnotherCheckoutsServerIsReadOnly(t *testing.T) {
+	f := newFakeServer(t)
+	c := newClient(f.URL)
+	c.dataDir = "/this/checkout/.data" // the fake server's state is in /tmp/localaws
+	m := newModel(c)
+	send(t, m, tea.WindowSizeMsg{Width: 160, Height: 40})
+	drive(t, m, m.Init())
+	mustShow(t, m, "another checkout's server (state in /tmp/localaws): read-only", "payment-update-notifications-sandbox")
+
+	press(t, m, "3", "j", "x", "y")
+	noPost(t, f, "/_localaws/api/sqs/purge")
+	mustShow(t, m, "it belongs to another checkout")
+
+	c.dataDir = "/tmp/localaws"
+	press(t, m, "x", "y")
+	onePost(t, f, "/_localaws/api/sqs/purge", `{"queue": "goodwin-hubspot-book-trip-dlq-sandbox"}`)
 }

@@ -29,6 +29,9 @@ func TestNext(t *testing.T) {
 		{"cron(0 12 1W * ? *)", time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)},            // Nov 1 is a Sunday
 		{"cron(0 12 31W * ? *)", time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)},          // Oct 31 is a Saturday
 		{"cron(1/10 * * * ? *)", time.Date(2026, 10, 2, 7, 21, 0, 0, time.UTC)},
+		{"cron(0/1 * * * ? *)", time.Date(2026, 10, 2, 7, 21, 0, 0, time.UTC)},  // every minute, not hourly
+		{"cron(0 12 1/1 * ? *)", time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)}, // every day, not monthly
+		{"cron(0 22/1 * * ? *)", time.Date(2026, 10, 2, 22, 0, 0, 0, time.UTC)},
 	}
 	for _, c := range cases {
 		t.Run(c.expr, func(t *testing.T) {

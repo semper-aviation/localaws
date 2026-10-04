@@ -3,6 +3,7 @@ package lambda
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -224,16 +225,52 @@ func (h *History) List(function string, limit int, withLogs bool) []Record {
 	return out
 }
 
-// Get returns one invocation by request ID (or a prefix of 8+ characters).
-func (h *History) Get(id string) (Record, bool) {
+// find returns the newest invocation whose request ID is id or starts with
+// it (8+ characters).
+func (h *History) find(id string) (entry, bool) {
 	entries := h.snapshotEntries()
 	for i := len(entries) - 1; i >= 0; i-- {
 		rid := entries[i].entryID()
 		if len(id) >= 8 && len(rid) >= len(id) && rid[:len(id)] == id {
-			return entries[i].record(true), true
+			return entries[i], true
 		}
 	}
-	return Record{}, false
+	return nil, false
+}
+
+// Get returns one invocation by request ID (or a prefix of 8+ characters).
+func (h *History) Get(id string) (Record, bool) {
+	e, ok := h.find(id)
+	if !ok {
+		return Record{}, false
+	}
+	return e.record(true), true
+}
+
+var (
+	// ErrInvocationNotFound is a request ID the history doesn't have.
+	ErrInvocationNotFound = errors.New("invocation not found")
+	// ErrRequestNotKept is an invocation whose full request is gone: a saved
+	// invocation keeps only the first 64 KiB of a larger one (saving more
+	// would bloat the state file that is rewritten on every invocation).
+	ErrRequestNotKept = errors.New("only the first 64 KiB of this invocation's request was saved, so it can't be replayed; invoke the function with the full event instead")
+)
+
+// Payload returns an invocation's full request, for a replay.
+func (h *History) Payload(id string) ([]byte, error) {
+	e, ok := h.find(id)
+	if !ok {
+		return nil, ErrInvocationNotFound
+	}
+	if inv, live := e.(*invocation); live {
+		return inv.payload, nil
+	}
+	// clip leaves a longer request over maxRecordedBytes, with a size suffix.
+	request := e.record(false).Request
+	if len(request) > maxRecordedBytes {
+		return nil, ErrRequestNotKept
+	}
+	return []byte(request), nil
 }
 
 // persistedLogLines caps what a saved invocation keeps of its logs.

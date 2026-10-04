@@ -42,16 +42,19 @@ func (a *API) ServeInvoke(w http.ResponseWriter, r *http.Request) {
 		writeLambdaError(w, http.StatusBadRequest, "InvalidRequestContentException", "Could not parse request body into json: the payload is not valid JSON")
 		return
 	}
-	w.Header().Set("x-amzn-RequestId", requestID())
-
+	// The response's request ID is the invocation's awsRequestId, so the
+	// caller's logs line up with the function's.
 	switch r.Header.Get("X-Amz-Invocation-Type") {
 	case "Event":
-		if err := a.Manager.InvokeAsync(resolved, body, "Invoke API (Event)", nil); err != nil {
+		id, err := a.Manager.invokeAsync(resolved, body, "Invoke API (Event)", nil)
+		if err != nil {
 			writeManagerError(w, err)
 			return
 		}
+		w.Header().Set("x-amzn-RequestId", id)
 		w.WriteHeader(http.StatusAccepted)
 	case "DryRun":
+		w.Header().Set("x-amzn-RequestId", requestID())
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		res, err := a.Manager.Invoke(r.Context(), resolved, body, "Invoke API")
@@ -59,6 +62,7 @@ func (a *API) ServeInvoke(w http.ResponseWriter, r *http.Request) {
 			writeManagerError(w, err)
 			return
 		}
+		w.Header().Set("x-amzn-RequestId", res.RequestID)
 		w.Header().Set("X-Amz-Executed-Version", "$LATEST")
 		w.Header().Set("Content-Type", "application/json")
 		if res.Failed() {
@@ -262,6 +266,9 @@ func writeManagerError(w http.ResponseWriter, err error) {
 func writeLambdaError(w http.ResponseWriter, status int, errorType, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("x-amzn-ErrorType", errorType)
+	if w.Header().Get("x-amzn-RequestId") == "" {
+		w.Header().Set("x-amzn-RequestId", requestID())
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"Type": "User", "message": message, "__type": errorType})
 }

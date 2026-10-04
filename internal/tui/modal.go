@@ -141,8 +141,13 @@ func (f *form) editor(label, value string) *form {
 	return f
 }
 
-// value is input i's text, trimmed.
-func (f *form) value(i int) string { return strings.TrimSpace(f.inputs[i].Value()) }
+// value is input i's text, trimmed ("" for an input the form lacks).
+func (f *form) value(i int) string {
+	if i >= len(f.inputs) {
+		return ""
+	}
+	return strings.TrimSpace(f.inputs[i].Value())
+}
 
 // text is the editor's text.
 func (f *form) text() string { return f.area.Value() }
@@ -180,9 +185,15 @@ func (f *form) update(m *Model, k tea.KeyMsg) (bool, tea.Cmd) {
 		return f.trySubmit(m)
 	case "enter":
 		// In the editor enter is a newline; ctrl+s submits from anywhere.
-		if f.focus < len(f.inputs) {
+		if f.focus < len(f.inputs) || f.area == nil {
 			return f.trySubmit(m)
 		}
+	}
+	if f.fieldCount() == 0 {
+		// Nothing to type into or move between.
+		return false, nil
+	}
+	switch k.String() {
 	case "tab":
 		f.focusOn((f.focus + 1) % f.fieldCount())
 		return false, nil

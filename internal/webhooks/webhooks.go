@@ -137,6 +137,7 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		body    []byte
 		headers = map[string]string{}
 		event   = req.Event
+		dest    = s.BaseURL + "/lambda-url/" + fn + "/"
 		err     error
 	)
 	switch req.Provider {
@@ -151,13 +152,20 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		}
 	case "twilio":
 		var form url.Values
-		form, event, err = s.twilioStatus(req)
+		var statusCallback string
+		form, statusCallback, event, err = s.twilioStatus(req)
 		if err == nil {
-			// Twilio signs the URL it posted to; the function checks
-			// against the URL it believes it has.
-			callbackURL := env(target.URLEnv)
+			// Twilio posts to the message's StatusCallback when it has one,
+			// else to its Messaging Service's (the function, at the URL in
+			// urlEnv), and signs the URL it posted to, query string and all.
+			callbackURL := statusCallback
 			if callbackURL == "" {
-				return Result{}, fmt.Errorf("%s has no callback URL to sign against: set webhooks.twilio.urlEnv", fn)
+				callbackURL = env(target.URLEnv)
+				if callbackURL == "" {
+					return Result{}, fmt.Errorf("%s has no callback URL to sign against: set webhooks.twilio.urlEnv", fn)
+				}
+			} else {
+				dest = s.localCallback(fn, callbackURL)
 			}
 			body = []byte(form.Encode())
 			headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -196,11 +204,34 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return s.post(ctx, fn, body, headers, event)
+	return s.post(ctx, fn, dest, body, headers, event)
 }
 
-func (s *Sender) post(ctx context.Context, fn string, body []byte, headers map[string]string, event string) (Result, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.BaseURL+"/lambda-url/"+fn+"/", bytes.NewReader(body))
+// localCallback is where a callback URL the code chose is delivered: a URL
+// on this machine (a localaws hook or function URL, a local server) as it
+// is, and any other (the deployed function URL, say) to the configured
+// function, keeping its path and query string, since nothing leaves.
+func (s *Sender) localCallback(fn, callbackURL string) string {
+	u, err := url.Parse(callbackURL)
+	if err != nil || u.Host == "" {
+		return s.BaseURL + "/lambda-url/" + fn + "/"
+	}
+	if base, err := url.Parse(s.BaseURL); (err == nil && u.Host == base.Host) || isLoopback(u.Hostname()) {
+		return callbackURL
+	}
+	local := s.BaseURL + "/lambda-url/" + fn + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
+	if u.RawQuery != "" {
+		local += "?" + u.RawQuery
+	}
+	return local
+}
+
+func isLoopback(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func (s *Sender) post(ctx context.Context, fn, dest string, body []byte, headers map[string]string, event string) (Result, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, dest, bytes.NewReader(body))
 	if err != nil {
 		return Result{}, err
 	}
@@ -281,11 +312,13 @@ func (s *Sender) stripeEvent(req Request) ([]byte, string, error) {
 	return raw, eventType, err
 }
 
-func (s *Sender) twilioStatus(req Request) (url.Values, string, error) {
+// twilioStatus builds a status callback for a captured SMS, and returns the
+// StatusCallback the message was sent with ("" for none).
+func (s *Sender) twilioStatus(req Request) (url.Values, string, string, error) {
 	status := orDefault(req.Event, "delivered")
-	item, ok := s.Outbox.Find(outbox.SMS, req.Ref)
+	item, ok := s.Outbox.Find(outbox.SMS, req.Ref, "sid")
 	if !ok {
-		return nil, "", errors.New("no captured SMS to report on; send one first or pass its SID")
+		return nil, "", "", errors.New("no captured SMS to report on; send one first or pass its SID")
 	}
 	form := url.Values{}
 	form.Set("MessageSid", item.Meta["sid"])
@@ -315,7 +348,7 @@ func (s *Sender) twilioStatus(req Request) (url.Values, string, error) {
 		form.Set("RawDlrDoneDate", time.Now().UTC().Format("0601021504"))
 	}
 	s.Outbox.Update(item.ID, map[string]string{"status": status})
-	return form, status, nil
+	return form, item.Meta["statusCallback"], status, nil
 }
 
 // twilioSignature is Twilio's X-Twilio-Signature: HMAC-SHA1 of the URL
@@ -344,7 +377,7 @@ func (s *Sender) sendgridEvents(req Request) ([]byte, string, error) {
 	if len(req.Body) > 0 {
 		return req.Body, eventType, nil
 	}
-	item, ok := s.Outbox.Find(outbox.Mail, req.Ref)
+	item, ok := s.Outbox.Find(outbox.Mail, req.Ref, "")
 	if !ok {
 		return nil, "", errors.New("no captured email to report on; send one first or pass its message id")
 	}

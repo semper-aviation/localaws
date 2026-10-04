@@ -135,7 +135,12 @@ func (m *Model) call(pending string, work func(*client) resultMsg) tea.Cmd {
 	m.flashSeq++
 	m.flash, m.flashErr = pending, false
 	c := m.client
-	return func() tea.Msg { return work(c) }
+	return func() tea.Msg {
+		if err := c.checkOwner(); err != nil {
+			return resultMsg{err: err}
+		}
+		return work(c)
+	}
 }
 
 // say shows a transient line in the status bar.

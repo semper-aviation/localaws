@@ -204,8 +204,12 @@ func validate(method, path string, values url.Values) map[string]any {
 	switch action {
 	case "capture":
 		if v, set := values["amount_to_capture"]; set {
-			if _, err := strconv.ParseInt(v[0], 10, 64); err != nil {
+			n, err := strconv.ParseInt(v[0], 10, 64)
+			if err != nil {
 				return invalidInteger("amount_to_capture", v[0])
+			}
+			if n < 1 {
+				return apiError("invalid_request_error", "parameter_invalid_integer", "amount_to_capture", "This value must be greater than or equal to 1.")
 			}
 		}
 		return nil
@@ -215,7 +219,10 @@ func validate(method, path string, values url.Values) map[string]any {
 		}
 		return nil
 	}
-	if !create && action != "confirm" {
+	if !create && action == "" {
+		if intentPath.MatchString(path) {
+			return validateUpdate(values)
+		}
 		return nil
 	}
 	keys := make([]string, 0, len(values))
@@ -254,6 +261,62 @@ func validate(method, path string, values url.Values) map[string]any {
 	}
 	if create && values.Get("confirm") == "true" && values.Get("payment_method") == "" && values.Get("confirmation_token") == "" {
 		return apiError("invalid_request_error", "payment_intent_unexpected_state", "", missingPaymentMethod)
+	}
+	return nil
+}
+
+// updatable are the parameters POST /v1/payment_intents/{id} takes
+// (https://docs.stripe.com/api/payment_intents/update); notEmpty are those
+// of them an empty string cannot unset.
+var (
+	updatable = []string{"amount", "application_fee_amount", "capture_method", "currency", "customer", "description", "expand", "metadata",
+		"payment_method", "payment_method_configuration", "payment_method_data", "payment_method_options", "payment_method_types",
+		"receipt_email", "setup_future_usage", "shipping", "statement_descriptor", "statement_descriptor_suffix", "transfer_data", "transfer_group"}
+	notEmpty          = []string{"amount", "capture_method", "currency", "payment_method", "payment_method_configuration", "payment_method_types"}
+	setupFutureUsages = []string{"off_session", "on_session"}
+	paymentAffecting  = []string{"amount", "application_fee_amount", "capture_method", "currency", "payment_method", "payment_method_configuration", "payment_method_data", "payment_method_types", "setup_future_usage", "transfer_data"}
+	updatableStatuses = []string{"requires_payment_method", "requires_confirmation", "requires_action"}
+)
+
+// validateUpdate refuses an update Stripe would: a parameter it does not
+// take, an empty value that cannot be unset, an amount that is not a whole
+// number within Stripe's limits or a value outside an enumeration.
+func validateUpdate(values url.Values) map[string]any {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		name, _, _ := strings.Cut(key, "[")
+		if !slices.Contains(updatable, name) {
+			return apiError("invalid_request_error", "parameter_unknown", key, "Received unknown parameter: "+key)
+		}
+		if slices.Contains(notEmpty, name) && slices.Contains(values[key], "") {
+			return apiError("invalid_request_error", "parameter_invalid_empty", key, fmt.Sprintf("You passed an empty string for '%[1]s'. We assume empty values are an attempt to unset a parameter; however '%[1]s' cannot be unset. You should remove '%[1]s' from your request or supply a non-empty value.", key))
+		}
+	}
+	if raw, set := values["amount"]; set {
+		amount, err := strconv.ParseInt(raw[0], 10, 64)
+		switch {
+		case err != nil:
+			return invalidInteger("amount", raw[0])
+		case amount < 1:
+			return apiError("invalid_request_error", "amount_too_small", "amount", "Amount must be at least 1.")
+		case amount > maxAmount:
+			return apiError("invalid_request_error", "amount_too_large", "amount", fmt.Sprintf("Amount must be no more than %d.", maxAmount))
+		}
+	}
+	if raw, set := values["application_fee_amount"]; set && raw[0] != "" {
+		if _, err := strconv.ParseInt(raw[0], 10, 64); err != nil {
+			return invalidInteger("application_fee_amount", raw[0])
+		}
+	}
+	if v, set := values["capture_method"]; set && !slices.Contains(captureMethods, v[0]) {
+		return invalidEnum("capture_method", captureMethods)
+	}
+	if v, set := values["setup_future_usage"]; set && v[0] != "" && !slices.Contains(setupFutureUsages, v[0]) {
+		return invalidEnum("setup_future_usage", setupFutureUsages)
 	}
 	return nil
 }
@@ -535,28 +598,96 @@ func (a *API) Next() string {
 }
 
 func (a *API) update(id string, params map[string]any) reply {
+	rep, saved := a.updateLocking(id, params)
+	if saved {
+		a.changed()
+	}
+	return rep
+}
+
+// updateLocking applies an update under the lock; saved says whether the
+// intent changed.
+func (a *API) updateLocking(id string, params map[string]any) (reply, bool) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	intent, ok := a.intents[id]
-	if ok {
-		for _, key := range []string{"description", "receipt_email", "statement_descriptor_suffix"} {
-			if v, set := params[key]; set {
-				intent[key] = nullable(v)
+	if !ok {
+		return missing(id), false
+	}
+	status := str(intent["status"])
+	// What changes the payment can change only before it is attempted.
+	for _, key := range paymentAffecting {
+		if _, set := params[key]; set && !slices.Contains(updatableStatuses, status) {
+			e := apiError("invalid_request_error", "payment_intent_unexpected_state", "", fmt.Sprintf("This PaymentIntent's %s could not be updated because it has a status of %s. You may only update the %s of a PaymentIntent with one of the following statuses: %s.", key, status, key, strings.Join(updatableStatuses, ", ")))
+			e["payment_intent"] = clone(intent)
+			return failure(http.StatusBadRequest, e), false
+		}
+	}
+	currency := strings.ToLower(str(intent["currency"]))
+	if v, set := params["currency"]; set {
+		currency = strings.ToLower(str(v))
+	}
+	if v, set := params["amount"]; set && currency == "usd" {
+		if amount, _ := strconv.ParseInt(str(v), 10, 64); amount < minUSDAmount {
+			return failure(http.StatusBadRequest, apiError("invalid_request_error", "amount_too_small", "amount", "Amount must be at least $0.50 usd")), false
+		}
+	}
+	changed := false
+	for _, key := range paymentAffecting {
+		_, set := params[key]
+		changed = changed || set
+	}
+	if v, set := params["amount"]; set {
+		intent["amount"], _ = strconv.ParseInt(str(v), 10, 64)
+	}
+	if v, set := params["application_fee_amount"]; set {
+		intent["application_fee_amount"] = nil
+		if n, err := strconv.ParseInt(str(v), 10, 64); err == nil {
+			intent["application_fee_amount"] = n
+		}
+	}
+	if _, set := params["currency"]; set {
+		intent["currency"] = currency
+	}
+	for _, key := range []string{"capture_method", "payment_method_configuration"} {
+		if v, set := params[key]; set {
+			intent[key] = v
+		}
+	}
+	if types, ok := params["payment_method_types"].([]any); ok {
+		intent["payment_method_types"] = types
+	}
+	for _, key := range []string{"customer", "description", "receipt_email", "setup_future_usage", "statement_descriptor", "statement_descriptor_suffix", "transfer_group"} {
+		if v, set := params[key]; set {
+			intent[key] = nullable(v)
+		}
+	}
+	for _, key := range []string{"shipping", "transfer_data"} {
+		if v, set := params[key]; set {
+			if m, ok := v.(map[string]any); ok {
+				intent[key] = m
+			} else {
+				intent[key] = nil // "" unsets it
 			}
 		}
-		if md, set := params["metadata"]; set {
-			intent["metadata"] = withMetadata(intent["metadata"], md)
-		}
-		// Any update clears the last payment error
-		// (https://docs.stripe.com/api/payment_intents/object#payment_intent_object-last_payment_error).
-		intent["last_payment_error"] = nil
-		intent = clone(intent)
 	}
-	a.mu.Unlock()
-	if !ok {
-		return missing(id)
+	if md, set := params["metadata"]; set {
+		intent["metadata"] = withMetadata(intent["metadata"], md)
 	}
-	a.changed()
-	return reply{http.StatusOK, intent}
+	if _, set := params["payment_method_data"]; set {
+		intent["payment_method"] = "pm_" + outbox.NewID(12) // Stripe makes a payment method from it
+	}
+	if v, set := params["payment_method"]; set {
+		intent["payment_method"] = v
+	}
+	// A changed payment has to be confirmed again.
+	if changed && intent["payment_method"] != nil && (status == "requires_payment_method" || status == "requires_action") {
+		intent["status"], intent["next_action"] = "requires_confirmation", nil
+	}
+	// Any update clears the last payment error
+	// (https://docs.stripe.com/api/payment_intents/object#payment_intent_object-last_payment_error).
+	intent["last_payment_error"] = nil
+	return reply{http.StatusOK, clone(intent)}, true
 }
 
 func (a *API) action(id, action string, params map[string]any, from origin) reply {
@@ -812,7 +943,9 @@ func (a *API) Reset() {
 	a.changed()
 }
 
-// readForm reads a request's form body and query string.
+// readForm reads a request's form body and query string. A parameter sent
+// more than once takes its last value, as Stripe's form parser does, so the
+// value checked is the value used; only name[]= appends.
 func readForm(r *http.Request) (url.Values, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -824,6 +957,11 @@ func readForm(r *http.Request) (url.Values, error) {
 	}
 	for k, v := range r.URL.Query() {
 		values[k] = v
+	}
+	for k, v := range values {
+		if len(v) > 1 && !strings.HasSuffix(k, "[]") {
+			values[k] = v[len(v)-1:]
+		}
 	}
 	return values, nil
 }
@@ -842,6 +980,9 @@ func nest(values url.Values) map[string]any {
 			setPath(out, splitKey(key), v)
 		}
 	}
+	for k, v := range out {
+		out[k] = listify(k, v)
+	}
 	return out
 }
 
@@ -857,20 +998,19 @@ func splitKey(key string) []string {
 	return parts
 }
 
+// setPath stores value at path. An index (list[0]) is a key like any other
+// until listify sees the whole map; list[]=v appends.
 func setPath(node map[string]any, path []string, value string) {
 	head := path[0]
 	if len(path) == 1 {
 		node[head] = value
 		return
 	}
-	next := path[1]
-	if next == "" || isIndex(next) {
-		list, _ := node[head].([]any)
+	if path[1] == "" {
 		if len(path) == 2 {
+			list, _ := node[head].([]any)
 			node[head] = append(list, value)
-			return
 		}
-		node[head] = list
 		return
 	}
 	child, ok := node[head].(map[string]any)
@@ -881,9 +1021,30 @@ func setPath(node map[string]any, path []string, value string) {
 	setPath(child, path[1:], value)
 }
 
-func isIndex(s string) bool {
-	_, err := strconv.Atoi(s)
-	return err == nil
+// listify turns a map whose keys are all indexes into a list, in index
+// order (items[2] before items[10]). metadata stays a map at any depth:
+// its keys are always strings, "0" included.
+func listify(key string, v any) any {
+	m, ok := v.(map[string]any)
+	if !ok || key == "metadata" {
+		return v
+	}
+	indexes := make([]int, 0, len(m))
+	for k, child := range m {
+		m[k] = listify(k, child)
+		if n, err := strconv.Atoi(k); err == nil && n >= 0 && strconv.Itoa(n) == k {
+			indexes = append(indexes, n)
+		}
+	}
+	if len(m) == 0 || len(indexes) != len(m) {
+		return m
+	}
+	sort.Ints(indexes)
+	list := make([]any, len(indexes))
+	for i, n := range indexes {
+		list[i] = m[strconv.Itoa(n)]
+	}
+	return list
 }
 
 // withMetadata applies a metadata parameter to base, as Stripe does: an

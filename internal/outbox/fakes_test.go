@@ -2,6 +2,7 @@ package outbox_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -9,8 +10,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/logx"
@@ -45,7 +48,7 @@ func TestSlack(t *testing.T) {
 	if out["ok"] != true || out["channel"] != "C0OPS0000A" {
 		t.Fatalf("%v", out)
 	}
-	item, _ := store.Find(outbox.Slack, "latest")
+	item, _ := store.Find(outbox.Slack, "latest", "")
 	var payload map[string]any
 	_ = json.Unmarshal(item.Payload, &payload)
 	if item.To[0] != "#ops" || item.Subject != "Trip booked" || payload["blocks"].([]any)[0].(map[string]any)["type"] != "section" {
@@ -183,6 +186,82 @@ func TestSlack(t *testing.T) {
 		}
 	})
 
+	t.Run("a restart keeps configured channels' flags and does not teach strict mode", func(t *testing.T) {
+		earlier := outbox.New(10)
+		before := slack.New(earlier, nil, false)
+		for _, channel := range []string{"old-ops", "finance", "random"} {
+			serve(before, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"`+channel+`","text":"x"}`)
+		}
+		configured := []slack.Channel{{Name: "old-ops", Archived: true}, {ID: "C0FIN0000A", Name: "finance", NotMember: true}}
+		for _, strict := range []bool{false, true} {
+			after := slack.New(earlier, configured, strict)
+			want := map[string]any{"old-ops": "is_archived", "finance": "not_in_channel", "random": true}
+			if strict {
+				want["random"] = "channel_not_found"
+			}
+			for channel, w := range want {
+				_, out := serve(after, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"`+channel+`","text":"x"}`)
+				got := out["ok"]
+				if got != true {
+					got = out["error"]
+				}
+				if got != w {
+					t.Errorf("strict %v, %s: %v", strict, channel, out)
+				}
+			}
+			_, list := serve(after, "POST", "/_slack/api/conversations.list", "", "")
+			finance := 0
+			for _, c := range list["channels"].([]any) {
+				if c.(map[string]any)["name"] == "finance" {
+					finance++
+				}
+			}
+			if finance != 1 {
+				t.Errorf("strict %v: finance listed %d times", strict, finance)
+			}
+		}
+	})
+
+	t.Run("answers invalid_cursor to a cursor past the end instead of panicking", func(t *testing.T) {
+		cursor := base64.StdEncoding.EncodeToString([]byte("offset:9223372036854775807"))
+		_, out := serve(api, "POST", "/_slack/api/conversations.list", "application/x-www-form-urlencoded", url.Values{"cursor": {cursor}, "limit": {"2"}}.Encode())
+		if out["error"] != "invalid_cursor" {
+			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("cuts a long summary between characters", func(t *testing.T) {
+		serve(api, "POST", "/_slack/api/chat.postMessage", "application/json", `{"channel":"ops","text":"`+strings.Repeat("é", 200)+`"}`)
+		item, _ := store.Find(outbox.Slack, "latest", "")
+		if !utf8.ValidString(item.Subject) || item.Subject != strings.Repeat("é", 140)+"…" {
+			t.Fatalf("subject %q", item.Subject)
+		}
+	})
+
+	t.Run("refuses a file named twice in one share, and keeps answering afterwards", func(t *testing.T) {
+		_, step1 := serve(api, "POST", "/_slack/api/files.getUploadURLExternal", "application/x-www-form-urlencoded", url.Values{"filename": {"a.txt"}, "length": {"1"}}.Encode())
+		fileID := step1["file_id"].(string)
+		serve(api, "POST", strings.TrimPrefix(step1["upload_url"].(string), "http://example.com"), "application/octet-stream", "a")
+		files := `[{"id":"` + fileID + `"},{"id":"` + fileID + `"}]`
+		_, twice := serve(api, "POST", "/_slack/api/files.completeUploadExternal", "application/x-www-form-urlencoded", url.Values{"files": {files}, "channel_id": {"C0OPS0000A"}}.Encode())
+		if twice["error"] != "invalid_arguments" {
+			t.Fatalf("%v", twice)
+		}
+		done := make(chan map[string]any)
+		go func() {
+			_, once := serve(api, "POST", "/_slack/api/files.completeUploadExternal", "application/x-www-form-urlencoded", url.Values{"files": {`[{"id":"` + fileID + `"}]`}, "channel_id": {"C0OPS0000A"}}.Encode())
+			done <- once
+		}()
+		select {
+		case once := <-done:
+			if once["ok"] != true {
+				t.Fatalf("%v", once)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Slack stopped answering")
+		}
+	})
+
 	t.Run("requires a length to hand out an upload URL", func(t *testing.T) {
 		_, out := serve(api, "POST", "/_slack/api/files.getUploadURLExternal", "application/x-www-form-urlencoded", url.Values{"filename": {"dlq.json"}}.Encode())
 		if out["ok"] != false || out["error"] != "invalid_arguments" {
@@ -228,7 +307,7 @@ func TestSlack(t *testing.T) {
 		if step3["ok"] != true || len(shared) != 1 || shared[0].(map[string]any)["id"] != fileID {
 			t.Fatalf("step 3: %v", step3)
 		}
-		item, _ := store.Find(outbox.Slack, "latest")
+		item, _ := store.Find(outbox.Slack, "latest", "")
 		var payload struct {
 			Files []struct{ Filename, Content string }
 		}
@@ -252,7 +331,7 @@ func TestTwilio(t *testing.T) {
 		if rec.Code != 201 || !strings.HasPrefix(out["sid"].(string), "SM") || out["status"] != "accepted" || out["from"] != nil || out["to"] != "+15005550006" || out["messaging_service_sid"] != "MG0000000000000000000000000000000" {
 			t.Fatalf("%d %v", rec.Code, out)
 		}
-		item, ok := store.Find(outbox.SMS, out["sid"].(string))
+		item, ok := store.Find(outbox.SMS, out["sid"].(string), "sid")
 		if !ok || item.Subject != "template HX1" || item.To[0] != "+15005550006" {
 			t.Fatalf("%+v", item)
 		}
@@ -269,6 +348,26 @@ func TestTwilio(t *testing.T) {
 		_, out := send(url.Values{"To": {"+15005550006"}, "MessagingServiceSid": {"MG0000000000000000000000000000000"}, "From": {"+15005550007"}, "Body": {"hi"}})
 		if out["status"] != "queued" || out["from"] != "+15005550007" || out["messaging_service_sid"] != "MG0000000000000000000000000000000" {
 			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("finds a message by its own SID under its own account only", func(t *testing.T) {
+		_, sent := send(url.Values{"To": {"+15005550006"}, "From": {"+15005550001"}, "Body": {"hi"}})
+		sid := sent["sid"].(string)
+		if rec, out := serve(api, "GET", "/_twilio/api/2010-04-01/Accounts/AC1/Messages/"+sid+".json", "", ""); rec.Code != 200 || out["sid"] != sid {
+			t.Fatalf("own SID: %d %v", rec.Code, out)
+		}
+		for _, path := range []string{"/Accounts/AC1/Messages/AC1.json", "/Accounts/AC2/Messages/" + sid + ".json", "/Accounts/AC1/Messages/latest.json"} {
+			if rec, out := serve(api, "GET", "/_twilio/api/2010-04-01"+path, "", ""); rec.Code != 404 || out["code"] != float64(20404) {
+				t.Errorf("%s: %d %v", path, rec.Code, out)
+			}
+		}
+	})
+
+	t.Run("sends to an E.164 number in a country Lookup has no plan for", func(t *testing.T) {
+		rec, out := send(url.Values{"To": {"+8613812345678"}, "From": {"+15005550001"}, "Body": {"hi"}})
+		if rec.Code != 201 || out["to"] != "+8613812345678" {
+			t.Fatalf("%d %v", rec.Code, out)
 		}
 	})
 
@@ -318,13 +417,37 @@ func TestTwilio(t *testing.T) {
 		{"(555) 555-0100", "US", "+15555550100", "(555) 555-0100", ""},
 		{"15555550100", "US", "+15555550100", "(555) 555-0100", ""},
 		{"5555550100", "CA", "+15555550100", "(555) 555-0100", ""},
-		{"+447700900123", "", "+447700900123", "+447700900123", ""},
+		{"+447700900123", "", "+447700900123", "07700 900123", ""},
+		// National numbers read with CountryCode's trunk prefix and format.
+		{"07400123456", "GB", "+447400123456", "07400 123456", ""},
+		{"447700900123", "GB", "+447700900123", "07700 900123", ""},
+		{"0851234567", "IE", "+353851234567", "085 123 4567", ""},
+		{"0612345678", "FR", "+33612345678", "06 12 34 56 78", ""},
+		{"015123456789", "DE", "+4915123456789", "01512 3456789", ""},
+		{"612345678", "ES", "+34612345678", "612 34 56 78", ""},
+		{"3123456789", "IT", "+393123456789", "312 345 6789", ""},
+		{"0612345678", "NL", "+31612345678", "06 12345678", ""},
+		{"0781234567", "CH", "+41781234567", "078 123 45 67", ""},
+		{"0412345678", "AU", "+61412345678", "0412 345 678", ""},
+		{"0211234567", "NZ", "+64211234567", "021 123 4567", ""},
+		{"5512345678", "MX", "+525512345678", "55 1234 5678", ""},
+		{"11912345678", "BR", "+5511912345678", "(11) 91234-5678", ""},
+		{"09012345678", "JP", "+819012345678", "090-1234-5678", ""},
+		{"9876543210", "IN", "+919876543210", "098765 43210", ""},
+		{"0821234567", "ZA", "+27821234567", "082 123 4567", ""},
+		{"0501234567", "AE", "+971501234567", "050 123 4567", ""},
+		{"7875550123", "PR", "+17875550123", "(787) 555-0123", ""},
 		{"555-0100", "US", "", "", "TOO_SHORT"},
 		{"+1 555 0100", "US", "", "", "TOO_SHORT"},
 		{"1555555010099", "US", "", "", "TOO_LONG"},
 		{"(155) 555-0100", "US", "", "", "INVALID_BUT_POSSIBLE"},
 		{"(555) 155-0100", "US", "", "", "INVALID_BUT_POSSIBLE"},
 		{"555-CALL-NOW", "US", "", "", "NOT_A_NUMBER"},
+		{"100000", "FR", "", "", "TOO_SHORT"},
+		{"07700", "GB", "", "", "TOO_SHORT"},
+		{"0700900123456", "GB", "", "", "TOO_LONG"},
+		{"13812345678", "CN", "", "", "INVALID_COUNTRY_CODE"},
+		{"+8613812345678", "", "", "", "INVALID_COUNTRY_CODE"},
 	}
 	for _, c := range cases {
 		_, got := serve(api, "GET", "/_twilio/lookups/v2/PhoneNumbers/"+url.PathEscape(c.number)+"?CountryCode="+c.country, "", "")
@@ -353,7 +476,13 @@ func TestTwilio(t *testing.T) {
 		{"5555550100", "US", "US", "1"},
 		{"5555550100", "CA", "CA", "1"},
 		{"+15555550100", "GB", "US", "1"},
-		{"+447700900123", "GB", "GB", nil},
+		{"+447700900123", "GB", "GB", "44"},
+		{"+447700900123", "", "GB", "44"},
+		{"+447700900123", "US", "GB", "44"},
+		{"07400123456", "GB", "GB", "44"},
+		{"+14165550123", "US", "CA", "1"},
+		{"+17875550123", "", "PR", "1"},
+		{"5555550100", "PR", "PR", "1"},
 	}
 	for _, c := range countries {
 		_, got := serve(api, "GET", "/_twilio/lookups/v2/PhoneNumbers/"+url.PathEscape(c.number)+"?CountryCode="+c.country, "", "")
@@ -377,7 +506,7 @@ func TestSendGrid(t *testing.T) {
 		if rec.Code != 202 || rec.Header().Get("X-Message-Id") == "" {
 			t.Fatalf("%d %s", rec.Code, rec.Body)
 		}
-		item, _ := store.Find(outbox.Mail, "latest")
+		item, _ := store.Find(outbox.Mail, "latest", "")
 		if item.From != "broker@example.test" || item.Subject != "template d-1" || item.To[0] != "pilot@example.test" {
 			t.Fatalf("%+v", item)
 		}
@@ -521,7 +650,7 @@ func TestPush(t *testing.T) {
 			t.Errorf("token %d: %v, want %s", i+1, failed, want)
 		}
 	}
-	if item, _ := store.Find(outbox.Push, "latest"); item.Subject != "Empty leg — KTEB → KPBI" {
+	if item, _ := store.Find(outbox.Push, "latest", ""); item.Subject != "Empty leg — KTEB → KPBI" {
 		t.Fatalf("%+v", item)
 	}
 
@@ -574,7 +703,7 @@ func TestHooks(t *testing.T) {
 	}
 	api.SetResponse("zapier", hooks.Response{Status: 503})
 	rec, _ = serve(api, "POST", "/_hooks/zapier/hooks/catch/1/abc/", "application/json", `{"event":"y"}`)
-	item, _ := store.Find(outbox.Webhook, "latest")
+	item, _ := store.Find(outbox.Webhook, "latest", "")
 	if rec.Code != 503 || item.Meta["path"] != "/hooks/catch/1/abc/" || item.Meta["status"] != "503" || string(item.Payload) != `{"event":"y"}` {
 		t.Fatalf("%d %+v", rec.Code, item)
 	}
@@ -602,4 +731,70 @@ func TestStoreKeepsNewestPerKind(t *testing.T) {
 	if got := restored.Counts(); got[outbox.SMS] != 2 || got[outbox.Mail] != 1 {
 		t.Fatalf("restored %v", got)
 	}
+}
+
+func TestStoreMeta(t *testing.T) {
+	t.Run("updates never race readers encoding what they were handed", func(t *testing.T) {
+		store := outbox.New(10)
+		item := store.Add(outbox.Item{Kind: outbox.SMS, Meta: map[string]string{"sid": "SM1", "status": "queued"}})
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		for _, read := range []func() any{
+			func() any { return store.Snapshot() },
+			func() any { return store.List(outbox.SMS, 0) },
+			func() any { got, _ := store.Find(outbox.SMS, "SM1", "sid"); return got },
+		} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						_, _ = json.Marshal(read())
+					}
+				}
+			}()
+		}
+		for i := 0; i < 2000; i++ {
+			store.Update(item.ID, map[string]string{"status": fmt.Sprint(i), fmt.Sprint("k", i%7): "v"})
+		}
+		close(stop)
+		wg.Wait()
+		if got, _ := store.Get(item.ID); got.Meta["status"] != "1999" || got.Meta["sid"] != "SM1" {
+			t.Fatalf("meta %v", got.Meta)
+		}
+	})
+
+	t.Run("an update leaves an item handed out earlier as it was", func(t *testing.T) {
+		store := outbox.New(10)
+		item := store.Add(outbox.Item{Kind: outbox.SMS, Meta: map[string]string{"status": "queued"}})
+		before, _ := store.Get(item.ID)
+		store.Update(item.ID, map[string]string{"status": "sent"})
+		if before.Meta["status"] != "queued" {
+			t.Fatalf("an earlier copy changed: %v", before.Meta)
+		}
+	})
+
+	t.Run("keeps its own copy of the metadata it was given", func(t *testing.T) {
+		store := outbox.New(10)
+		meta := map[string]string{"status": "queued"}
+		item := store.Add(outbox.Item{Kind: outbox.SMS, Meta: meta})
+		meta["status"] = "changed by the caller"
+		if got, _ := store.Get(item.ID); got.Meta["status"] != "queued" {
+			t.Fatalf("meta %v", got.Meta)
+		}
+	})
+
+	t.Run("finds by the named field only", func(t *testing.T) {
+		store := outbox.New(10)
+		store.Add(outbox.Item{Kind: outbox.SMS, Meta: map[string]string{"sid": "SM1", "accountSid": "AC1"}})
+		if _, ok := store.Find(outbox.SMS, "AC1", "sid"); ok {
+			t.Fatal("an account SID found a message")
+		}
+		if _, ok := store.Find(outbox.SMS, "SM1", "sid"); !ok {
+			t.Fatal("the message's own SID did not find it")
+		}
+	})
 }

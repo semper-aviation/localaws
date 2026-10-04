@@ -118,8 +118,8 @@ func TestStandardQueue(t *testing.T) {
 		e.Create(QueueConfig{Name: "q"})
 		_, _ = e.Send("dlq", SendInput{Body: "retry me"})
 		receive(t, e, "dlq", 1)
-		if moved, err := e.Redrive("dlq", "q"); err != nil || moved != 1 {
-			t.Fatalf("moved %d, %v", moved, err)
+		if res, err := e.Redrive("dlq", "q", ""); err != nil || res.Moved["q"] != 1 {
+			t.Fatalf("moved %v, %v", res, err)
 		}
 		d := receive(t, e, "q", 1)
 		if len(d) != 1 || d[0].ReceiveCount != 1 {
@@ -360,6 +360,7 @@ func TestAPI(t *testing.T) {
 		return &API{Engine: e}
 	}
 	url := "http://local/000000000000/q"
+	missing := "http://local/000000000000/no-such-queue"
 
 	t.Run("answers each invalid request with SQS's error", func(t *testing.T) {
 		big := strings.Repeat("x", 200*1024)
@@ -387,12 +388,20 @@ func TestAPI(t *testing.T) {
 			{"a batch whose messages total over 1 MiB", "SendMessageBatch", "com.amazonaws.sqs#BatchRequestTooLong", map[string]any{"QueueUrl": url, "Entries": entries(6, seq, big)}},
 			{"eleven visibility changes in one batch", "ChangeMessageVisibilityBatch", "com.amazonaws.sqs#TooManyEntriesInBatchRequest", map[string]any{"QueueUrl": url, "Entries": entries(11, seq, "x")}},
 			{"an unknown queue attribute", "GetQueueAttributes", "com.amazonaws.sqs#InvalidAttributeName", map[string]any{"QueueUrl": url, "AttributeNames": []string{"Depth"}}},
+			{"a send batch to a missing queue", "SendMessageBatch", "com.amazonaws.sqs#QueueDoesNotExist", map[string]any{"QueueUrl": missing, "Entries": entries(2, seq, "x")}},
+			{"a delete batch on a missing queue", "DeleteMessageBatch", "com.amazonaws.sqs#QueueDoesNotExist", map[string]any{"QueueUrl": missing, "Entries": entries(2, seq, "x")}},
+			{"a visibility batch on a missing queue", "ChangeMessageVisibilityBatch", "com.amazonaws.sqs#QueueDoesNotExist", map[string]any{"QueueUrl": missing, "Entries": entries(2, seq, "x")}},
+			// 18446744074 seconds in nanoseconds wraps past 2^64 to about 0.29 s.
+			{"a DelaySeconds that overflows a duration", "SendMessage", "com.amazonaws.sqs#InvalidParameterValue", map[string]any{"QueueUrl": url, "MessageBody": "x", "DelaySeconds": 18446744074}},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
 				status, out := call(t, newAPI(), c.action, c.body)
 				if status != http.StatusBadRequest || out["__type"] != c.code {
 					t.Fatalf("got %d %v, want 400 %s", status, out, c.code)
+				}
+				if c.code == "com.amazonaws.sqs#QueueDoesNotExist" && out["message"] != "The specified queue does not exist: no-such-queue" {
+					t.Fatalf("message %v", out["message"])
 				}
 			})
 		}
@@ -475,5 +484,290 @@ func TestPersistence(t *testing.T) {
 	out, _ := restored.Send("f.fifo", SendInput{Body: "next", GroupID: "g", DeduplicationID: "2"})
 	if out.SequenceNumber <= fifo[0].SequenceNumber {
 		t.Fatalf("sequence went backwards: %s after %s", out.SequenceNumber, fifo[0].SequenceNumber)
+	}
+}
+
+func TestAPISuccess(t *testing.T) {
+	newAPI := func() *API {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q"})
+		e.Create(QueueConfig{Name: "f.fifo"})
+		return &API{Engine: e}
+	}
+	url := "http://local/000000000000/q"
+	// Computed outside this code: md5 of the body, and SQS's attribute
+	// digest (names sorted; name, type and value length-prefixed, with a
+	// transport byte of 1 before a string value).
+	const (
+		body          = `{"tripId":42}`
+		bodyMD5       = "d31846e2256067b00fb6b9fe4a2d5b3a"
+		attributesMD5 = "bf1eb494fecc925abadc71de4be9785c"
+	)
+	attributes := map[string]any{
+		"City":       map[string]any{"DataType": "String", "StringValue": "Any City"},
+		"Population": map[string]any{"DataType": "Number", "StringValue": "1250800"},
+	}
+
+	t.Run("SendMessage and ReceiveMessage answer the fields and digests the SDK checks", func(t *testing.T) {
+		api := newAPI()
+		status, sent := call(t, api, "SendMessage", map[string]any{"QueueUrl": url, "MessageBody": body, "MessageAttributes": attributes})
+		if status != http.StatusOK || sent["MD5OfMessageBody"] != bodyMD5 || sent["MD5OfMessageAttributes"] != attributesMD5 {
+			t.Fatalf("SendMessage %d %v", status, sent)
+		}
+		id, _ := sent["MessageId"].(string)
+		if len(id) != 36 {
+			t.Fatalf("MessageId %q", id)
+		}
+		status, got := call(t, api, "ReceiveMessage", map[string]any{"QueueUrl": url, "MessageAttributeNames": []string{"All"}, "MessageSystemAttributeNames": []string{"ApproximateReceiveCount"}})
+		messages, _ := got["Messages"].([]any)
+		if status != http.StatusOK || len(messages) != 1 {
+			t.Fatalf("ReceiveMessage %d %v", status, got)
+		}
+		m := messages[0].(map[string]any)
+		if m["MessageId"] != id || m["Body"] != body || m["MD5OfBody"] != bodyMD5 || m["MD5OfMessageAttributes"] != attributesMD5 {
+			t.Fatalf("message %v", m)
+		}
+		if handle, _ := m["ReceiptHandle"].(string); handle == "" {
+			t.Fatalf("no ReceiptHandle: %v", m)
+		}
+		city, _ := m["MessageAttributes"].(map[string]any)["City"].(map[string]any)
+		if city["DataType"] != "String" || city["StringValue"] != "Any City" {
+			t.Fatalf("MessageAttributes %v", m["MessageAttributes"])
+		}
+		if attrs, _ := m["Attributes"].(map[string]any); len(attrs) != 1 || attrs["ApproximateReceiveCount"] != "1" {
+			t.Fatalf("Attributes %v", m["Attributes"])
+		}
+		if status, out := call(t, api, "DeleteMessage", map[string]any{"QueueUrl": url, "ReceiptHandle": m["ReceiptHandle"]}); status != http.StatusOK {
+			t.Fatalf("DeleteMessage %d %v", status, out)
+		}
+	})
+
+	t.Run("SendMessageBatch answers each entry's id, message id and digest", func(t *testing.T) {
+		status, out := call(t, newAPI(), "SendMessageBatch", map[string]any{"QueueUrl": "http://local/000000000000/f.fifo", "Entries": []map[string]any{
+			{"Id": "first", "MessageBody": body, "MessageGroupId": "g", "MessageDeduplicationId": "1"},
+			{"Id": "second", "MessageBody": "x", "MessageGroupId": "g"},
+		}})
+		ok, _ := out["Successful"].([]any)
+		failed, _ := out["Failed"].([]any)
+		if status != http.StatusOK || len(ok) != 1 || len(failed) != 1 {
+			t.Fatalf("%d %v", status, out)
+		}
+		entry := ok[0].(map[string]any)
+		if entry["Id"] != "first" || entry["MD5OfMessageBody"] != bodyMD5 || entry["SequenceNumber"] == nil || entry["MessageId"] == nil {
+			t.Fatalf("successful entry %v", entry)
+		}
+		if f := failed[0].(map[string]any); f["Id"] != "second" || f["Code"] != "InvalidParameterValue" || f["SenderFault"] != true {
+			t.Fatalf("failed entry %v", f)
+		}
+	})
+
+	t.Run("CreateQueue keeps a VisibilityTimeout of 0 and defaults a missing one to 30", func(t *testing.T) {
+		api := newAPI()
+		for name, attrs := range map[string]map[string]string{"zero": {"VisibilityTimeout": "0"}, "unset": {}} {
+			if status, out := call(t, api, "CreateQueue", map[string]any{"QueueName": name, "Attributes": attrs}); status != http.StatusOK {
+				t.Fatalf("CreateQueue %s: %d %v", name, status, out)
+			}
+		}
+		for name, want := range map[string]string{"zero": "0", "unset": "30"} {
+			_, out := call(t, api, "GetQueueAttributes", map[string]any{"QueueUrl": "http://local/000000000000/" + name, "AttributeNames": []string{"VisibilityTimeout"}})
+			if got := out["Attributes"].(map[string]any)["VisibilityTimeout"]; got != want {
+				t.Errorf("%s: VisibilityTimeout %v, want %s", name, got, want)
+			}
+		}
+	})
+}
+
+func TestReceiptHandles(t *testing.T) {
+	expired := func(t *testing.T, err error) {
+		t.Helper()
+		if se, ok := AsError(err); !ok || se.Code != "InvalidParameterValue" || !strings.Contains(se.Message, "The receipt handle has expired.") {
+			t.Fatalf("got %v, want the expired-handle error", err)
+		}
+	}
+
+	t.Run("a FIFO queue refuses a handle a later receive replaced", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q.fifo", VisibilityTimeout: 20 * time.Millisecond})
+		_, _ = e.Send("q.fifo", SendInput{Body: "a1", GroupID: "g", DeduplicationID: "1"})
+		_, _ = e.Send("q.fifo", SendInput{Body: "a2", GroupID: "g", DeduplicationID: "2"})
+		stale := receive(t, e, "q.fifo", 1)[0]
+		time.Sleep(30 * time.Millisecond)
+		current := receive(t, e, "q.fifo", 1)[0]
+		if current.Body != "a1" {
+			t.Fatalf("redelivered %s", current.Body)
+		}
+		if err := e.ChangeVisibility("q.fifo", current.ReceiptHandle, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		expired(t, e.DeleteMessage("q.fifo", stale.ReceiptHandle))
+		if d := receive(t, e, "q.fifo", 10); len(d) != 0 {
+			t.Fatalf("the stale delete released the group: %+v", d)
+		}
+		if err := e.DeleteMessage("q.fifo", current.ReceiptHandle); err != nil {
+			t.Fatal(err)
+		}
+		if d := receive(t, e, "q.fifo", 10); len(d) != 1 || d[0].Body != "a2" {
+			t.Fatalf("got %+v", d)
+		}
+	})
+
+	t.Run("a FIFO queue refuses a handle whose visibility timeout ran out", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q.fifo", VisibilityTimeout: 10 * time.Millisecond})
+		_, _ = e.Send("q.fifo", SendInput{Body: "a1", GroupID: "g", DeduplicationID: "1"})
+		d := receive(t, e, "q.fifo", 1)
+		time.Sleep(20 * time.Millisecond)
+		expired(t, e.DeleteMessage("q.fifo", d[0].ReceiptHandle))
+		if again := receive(t, e, "q.fifo", 1); len(again) != 1 {
+			t.Fatal("the refused delete removed the message")
+		}
+	})
+
+	t.Run("a standard queue still deletes with an older handle", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q", VisibilityTimeout: 10 * time.Millisecond})
+		_, _ = e.Send("q", SendInput{Body: "x"})
+		old := receive(t, e, "q", 1)[0]
+		time.Sleep(20 * time.Millisecond)
+		receive(t, e, "q", 1)
+		if err := e.DeleteMessage("q", old.ReceiptHandle); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if d := receive(t, e, "q", 1); len(d) != 0 {
+			t.Fatalf("message survived: %+v", d)
+		}
+	})
+
+	t.Run("deleting twice with the same handle succeeds", func(t *testing.T) {
+		for _, name := range []string{"q", "q.fifo"} {
+			e := newEngine()
+			e.Create(QueueConfig{Name: name, VisibilityTimeout: time.Hour, ContentBasedDeduplication: true})
+			_, _ = e.Send(name, SendInput{Body: "x", GroupID: "g"})
+			d := receive(t, e, name, 1)
+			for i := 0; i < 2; i++ {
+				if err := e.DeleteMessage(name, d[0].ReceiptHandle); err != nil {
+					t.Fatalf("%s delete %d: %v", name, i+1, err)
+				}
+			}
+			if err := e.DeleteMessage(name, "never-issued"); err == nil {
+				t.Fatalf("%s accepted an unknown handle", name)
+			}
+		}
+	})
+
+	t.Run("drops a message's handles once it is deleted or dead-lettered", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "dlq"})
+		e.Create(QueueConfig{Name: "q", VisibilityTimeout: time.Millisecond, DeadLetterQueue: "dlq", MaxReceiveCount: 3})
+		_, _ = e.Send("q", SendInput{Body: "deleted"})
+		var last Delivery
+		for i := 0; i < 2; i++ {
+			last = receive(t, e, "q", 1)[0]
+			time.Sleep(3 * time.Millisecond)
+		}
+		if err := e.DeleteMessage("q", last.ReceiptHandle); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = e.Send("q", SendInput{Body: "poison"})
+		for i := 0; i < 4; i++ {
+			receive(t, e, "q", 1)
+			time.Sleep(3 * time.Millisecond)
+		}
+		if n := len(e.queues["q"].receipts); n != 0 {
+			t.Fatalf("%d receipt handles left for messages that left the queue", n)
+		}
+		if n := len(e.queues["dlq"].messages); n != 1 {
+			t.Fatalf("dead-letter queue holds %d messages", n)
+		}
+	})
+}
+
+func TestRedrive(t *testing.T) {
+	deadLetter := func(t *testing.T, e *Engine, queue, body string) {
+		t.Helper()
+		_, _ = e.Send(queue, SendInput{Body: body})
+		receive(t, e, queue, 1)
+		time.Sleep(3 * time.Millisecond)
+		if d := receive(t, e, queue, 1); len(d) != 0 {
+			t.Fatalf("%s was not dead-lettered", body)
+		}
+	}
+	shared := func(t *testing.T) *Engine {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "dlq"})
+		e.Create(QueueConfig{Name: "a", VisibilityTimeout: time.Millisecond, DeadLetterQueue: "dlq", MaxReceiveCount: 1})
+		e.Create(QueueConfig{Name: "b", VisibilityTimeout: time.Millisecond, DeadLetterQueue: "dlq", MaxReceiveCount: 1})
+		deadLetter(t, e, "a", "from a")
+		deadLetter(t, e, "b", "from b")
+		return e
+	}
+
+	t.Run("sends each message of a shared dead-letter queue back where it came from", func(t *testing.T) {
+		e := shared(t)
+		res, err := e.Redrive("dlq", "", "")
+		if err != nil || res.Moved["a"] != 1 || res.Moved["b"] != 1 || res.Left != 0 {
+			t.Fatalf("%+v %v", res, err)
+		}
+		for queue, body := range map[string]string{"a": "from a", "b": "from b"} {
+			d := receive(t, e, queue, 10)
+			if len(d) != 1 || d[0].Body != body || d[0].ReceiveCount != 1 || d[0].DeadLetterSource != "" {
+				t.Fatalf("%s got %+v", queue, d)
+			}
+		}
+	})
+
+	t.Run("a target overrides each message's source", func(t *testing.T) {
+		e := shared(t)
+		if res, err := e.Redrive("dlq", "a", ""); err != nil || res.Moved["a"] != 2 {
+			t.Fatalf("%+v %v", res, err)
+		}
+	})
+
+	t.Run("a message with no source goes to the fallback, or stays", func(t *testing.T) {
+		e := shared(t)
+		_, _ = e.Send("dlq", SendInput{Body: "sent directly"})
+		res, err := e.Redrive("dlq", "", "")
+		if err != nil || res.Left != 1 || res.Moved["a"] != 1 || res.Moved["b"] != 1 {
+			t.Fatalf("%+v %v", res, err)
+		}
+		if res, err := e.Redrive("dlq", "", "b"); err != nil || res.Moved["b"] != 1 || res.Left != 0 {
+			t.Fatalf("with a fallback: %+v %v", res, err)
+		}
+	})
+
+	t.Run("refuses to redrive a queue into itself", func(t *testing.T) {
+		e := shared(t)
+		if _, err := e.Redrive("dlq", "dlq", ""); err == nil {
+			t.Fatal("redrive into itself succeeded")
+		}
+		if n := len(e.queues["dlq"].messages); n != 2 {
+			t.Fatalf("dead-letter queue holds %d messages, want 2", n)
+		}
+	})
+
+	t.Run("SourcesOf lists the queues that dead-letter to a queue", func(t *testing.T) {
+		if got := strings.Join(shared(t).SourcesOf("dlq"), ","); got != "a,b" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+func TestPersistedDeduplication(t *testing.T) {
+	e := newEngine()
+	e.Create(QueueConfig{Name: "f.fifo"})
+	first, _ := e.Send("f.fifo", SendInput{Body: "once", GroupID: "g", DeduplicationID: "d"})
+	raw, _ := json.Marshal(e.Snapshot())
+
+	restored := newEngine()
+	if err := restored.Restore(raw); err != nil {
+		t.Fatal(err)
+	}
+	again, err := restored.Send("f.fifo", SendInput{Body: "once", GroupID: "g", DeduplicationID: "d"})
+	if err != nil || again.MessageID != first.MessageID {
+		t.Fatalf("a resend after a restart was not deduplicated: %+v %v", again, err)
+	}
+	if d := receive(t, restored, "f.fifo", 10); len(d) != 1 {
+		t.Fatalf("got %d messages", len(d))
 	}
 }

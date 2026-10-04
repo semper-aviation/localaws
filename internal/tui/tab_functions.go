@@ -73,6 +73,9 @@ func (functionsTab) keys() []action {
 			if !ok {
 				return m.say(name+" does not receive any provider's webhooks (localaws.json webhooks)", true)
 			}
+			if !knownProvider(provider) {
+				return m.say("the TUI cannot send "+provider+" webhooks, only "+providerNames(), true)
+			}
 			m.openModal(webhookForm(provider))
 			return nil
 		}},
@@ -152,6 +155,24 @@ func webhookProvider(st *serverStatus, function string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func providerNames() string {
+	names := make([]string, 0, len(webhookProviders))
+	for _, p := range webhookProviders {
+		names = append(names, p.name)
+	}
+	return strings.Join(names, ", ")
+}
+
+// knownProvider reports whether the TUI can send provider's webhooks.
+func knownProvider(provider string) bool {
+	for _, p := range webhookProviders {
+		if p.name == provider {
+			return true
+		}
+	}
+	return false
 }
 
 // webhookForm asks for the event type and, for providers that report on a

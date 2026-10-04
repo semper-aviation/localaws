@@ -58,7 +58,50 @@ exports.failOnce = async event => {
 
 exports.countRecords = async event => event.Records.length
 
-exports.neverSettles = () => new Promise(() => {})
+// An async handler whose promise can never settle.
+exports.neverSettles = async () => new Promise(() => {})
+
+// A plain function returning such a promise: the managed runtime treats it
+// as a sync handler, so it answers null once the event loop is empty.
+exports.plainNeverSettles = () => new Promise(() => {})
+
+// A plain function's return value is not its answer in nodejs22.x.
+exports.syncReturn = () => ({ ignored: true })
+
+exports.succeedLater = (event, context) => {
+  setTimeout(() => context.succeed({ later: true }), 20)
+}
+
+// Answers through the callback with a write still pending; with
+// callbackWaitsForEmptyEventLoop the answer waits for it.
+exports.callbackBeforeWork = (event, context, callback) => {
+  const fs = require('node:fs')
+  context.callbackWaitsForEmptyEventLoop = event.wait
+  setTimeout(() => fs.writeFileSync(`${process.env.MARKER_DIR}/${event.key}`, 'done'), 200)
+  callback(null, 'answered')
+}
+
+exports.throwsCyclic = async () => {
+  const cyclic = {}
+  cyclic.self = cyclic
+  throw cyclic
+}
+
+// Logs a 9 MB line; with quiet, gives the pump time to get through it, then
+// logs one short line.
+exports.hugeLogLine = async event => {
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+  if (!event.quiet) console.log('x'.repeat(9 * 1024 * 1024))
+  else await pause(300)
+  console.log('after')
+  await pause(100)
+  return 'ok'
+}
+
+exports.failIfFirst = async event => {
+  if (event.Records.some(r => r.body.startsWith('fail'))) throw new Error('first message fails')
+  return event.Records.length
+}
 
 exports.runtimeEnv = async () => ({
   executionEnv: process.env.AWS_EXECUTION_ENV,

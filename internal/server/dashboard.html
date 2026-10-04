@@ -59,15 +59,25 @@ let tab = location.hash.slice(1) || 'Invocations'
 let selected = null
 let fnFilter = ''
 let status = null
+// paused keeps the polling from redrawing over an open Invoke/Send/Peek box;
+// every box has a button that closes it and resumes.
 let paused = false
 let lastHTML = ''
+let gen = 0
+let inFlight = 0
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+// api answers the parsed body, and throws the server's message for a non-2xx.
 const api = async (path, opts) => {
-  const res = await fetch(path, opts)
+  const res = await fetch(path, opts?.body === undefined ? opts : { ...opts, headers: { 'Content-Type': 'application/json', ...opts.headers } })
   const text = await res.text()
-  try { return JSON.parse(text) } catch { return text }
+  let body = text
+  try { body = JSON.parse(text) } catch {}
+  if (!res.ok) throw new Error((body && (body.error || body.message || body.Message)) || text || `${res.status} ${res.statusText}`)
+  return body
 }
+// list tolerates a missing or null list.
+const list = v => Array.isArray(v) ? v : []
 const time = iso => iso ? new Date(iso).toLocaleTimeString() : ''
 const pretty = text => { try { return JSON.stringify(JSON.parse(text), null, 2) } catch { return text } }
 
@@ -78,29 +88,56 @@ function renderTabs() {
 document.getElementById('tabs').addEventListener('click', e => {
   const t = e.target.dataset.tab
   if (!t) return
-  tab = t; selected = null; location.hash = t; refresh()
+  tab = t; selected = null; location.hash = t; paused = false; refresh()
 })
 
 async function refresh() {
   if (paused) return
-  status = await api('/_localaws/api/status')
-  document.getElementById('meta').textContent =
-    `${status.baseUrl} · ${status.functions.length} functions · ${status.queues.length} queues · state in ${status.dataDir}` +
-    (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
+  const mine = ++gen
+  // Only the newest refresh draws, and none once a box has paused the page:
+  // a slow one finishing late would otherwise wipe the box.
+  const stale = () => mine !== gen || paused
+  inFlight++
   renderTabs()
-  const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Replay: replayTab, S3: s3 }[tab]
-  const html = render ? await render() : ''
-  // Rewriting unchanged markup would reload iframes and drop scroll and selection.
-  if (html !== lastHTML) {
-    document.getElementById('view').innerHTML = html
-    lastHTML = html
+  try {
+    const st = await api('/_localaws/api/status')
+    if (stale()) return
+    status = st
+    document.getElementById('meta').textContent =
+      `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
+      (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Replay: replayTab, S3: s3 }[tab]
+    const html = render ? await render() : ''
+    if (stale()) return
+    // Rewriting unchanged markup would reload iframes and drop scroll and selection.
+    if (html !== lastHTML) {
+      document.getElementById('view').innerHTML = html
+      lastHTML = html
+    }
+  } catch (err) {
+    if (!stale()) document.getElementById('meta').textContent = `cannot reach localaws: ${err.message}`
+  } finally {
+    inFlight--
   }
+}
+
+// showError puts an action's error in its box, which stays open to fix or close.
+function showError(boxId, err) {
+  const box = document.getElementById(boxId)
+  let line = box && box.querySelector('.boxerror')
+  if (!line && box) {
+    line = document.createElement('pre')
+    line.className = 'error boxerror'
+    box.appendChild(line)
+  }
+  if (line) line.textContent = err.message || String(err)
+  else alert(err.message || String(err))
 }
 
 async function invocations() {
   const q = fnFilter ? `&function=${encodeURIComponent(fnFilter)}` : ''
-  const rows = await api(`/_localaws/api/invocations?limit=150${q}`)
-  const options = ['<option value="">all functions</option>'].concat(status.functions.map(f =>
+  const rows = list(await api(`/_localaws/api/invocations?limit=150${q}`))
+  const options = ['<option value="">all functions</option>'].concat(list(status.functions).map(f =>
     `<option ${f.name === fnFilter ? 'selected' : ''}>${esc(f.name)}</option>`))
   let html = `<div class="toolbar"><select id="fnFilter">${options.join('')}</select></div>
     <div class="wrap"><table><tr><th>Time</th><th>Function</th><th>Source</th><th>Status</th><th>Duration</th></tr>`
@@ -112,8 +149,8 @@ async function invocations() {
   html += '</table></div>'
   if (rows.length === 0) html += '<p class="muted">No invocations yet.</p>'
   if (selected) {
-    const r = await api(`/_localaws/api/invocations/${selected}`)
-    if (r.id) {
+    const r = await api(`/_localaws/api/invocations/${selected}`).catch(() => null)
+    if (r && r.id) {
       html += `<div class="detail"><h3>${esc(r.function)} <span class="muted">${r.id}</span></h3>
         <div class="muted">${esc(r.source)} · <span class="${r.status}">${r.status}</span> · ${r.durationMs} ms</div>
         ${r.errorMessage ? `<pre class="error">${esc(r.errorType)}: ${esc(r.errorMessage)}</pre>` : ''}
@@ -127,7 +164,7 @@ async function invocations() {
 
 function functions() {
   let html = `<div class="wrap"><table><tr><th>Function</th><th>Triggers</th><th>Timeout</th><th></th></tr>`
-  for (const f of status.functions) {
+  for (const f of list(status.functions)) {
     html += `<tr><td>${esc(f.name)}<div class="muted"><code>${esc(f.handler)}</code></div>
       ${f.functionUrl ? `<div><code>${esc(f.functionUrl)}</code></div>` : ''}</td>
       <td class="muted">${(f.triggers || []).map(esc).join('<br>') || '—'}</td>
@@ -139,8 +176,8 @@ function functions() {
 
 function queues() {
   let html = `<div class="wrap"><table><tr><th>Queue</th><th>Visible</th><th>In flight</th><th>Delayed</th><th>Dead-letter queue</th><th></th></tr>`
-  for (const q of status.queues) {
-    const isDlq = status.queues.some(o => o.deadLetterQueue === q.name)
+  for (const q of list(status.queues)) {
+    const isDlq = list(status.queues).some(o => o.deadLetterQueue === q.name)
     html += `<tr><td>${esc(q.name)}${q.fifo ? ' <span class="muted">FIFO</span>' : ''}</td><td>${q.visible}</td><td>${q.inFlight}</td><td>${q.delayed}</td>
       <td class="muted">${q.deadLetterQueue ? esc(q.deadLetterQueue) + ' after ' + q.maxReceiveCount : ''}</td>
       <td><button class="act" data-send="${esc(q.name)}">Send…</button> <button class="act" data-peek="${esc(q.name)}">Peek</button>
@@ -151,7 +188,7 @@ function queues() {
 
 function schedules() {
   let html = `<div class="wrap"><table><tr><th>Rule</th><th>Schedule / pattern</th><th>Targets</th><th>Next run</th><th></th></tr>`
-  for (const r of status.rules) {
+  for (const r of list(status.rules)) {
     const fn = (r.targets || []).find(t => t.startsWith('function '))
     html += `<tr><td>${esc(r.name)}</td><td>${r.schedule ? `<code>${esc(r.schedule)}</code>${r.enabled ? '' : ' <span class="muted">(off)</span>'}` : '<span class="muted">event pattern</span>'}</td>
       <td class="muted">${(r.targets || []).map(esc).join('<br>')}</td>
@@ -162,9 +199,9 @@ function schedules() {
 }
 
 async function outboxTab() {
-  const rows = await api(`/_localaws/api/outbox?limit=200${kind ? '&kind=' + kind : ''}`)
+  const rows = list(await api(`/_localaws/api/outbox?limit=200${kind ? '&kind=' + kind : ''}`))
   const kinds = ['', 'mail', 'slack', 'sms', 'push', 'webhook']
-  let html = `<div class="toolbar"><select id="kindFilter">${kinds.map(k => `<option value="${k}" ${k === kind ? 'selected' : ''}>${k || 'everything'} ${k ? '(' + (status.outbox[k] || 0) + ')' : ''}</option>`).join('')}</select>
+  let html = `<div class="toolbar"><select id="kindFilter">${kinds.map(k => `<option value="${k}" ${k === kind ? 'selected' : ''}>${k || 'everything'} ${k ? '(' + ((status.outbox || {})[k] || 0) + ')' : ''}</option>`).join('')}</select>
     <button class="act" data-clearoutbox>Clear</button><span class="muted">What the code sent — caught here, never delivered.</span></div>
     <div class="wrap"><table><tr><th>Time</th><th>Kind</th><th>From</th><th>To</th><th>Subject</th></tr>`
   for (const m of rows) {
@@ -173,8 +210,8 @@ async function outboxTab() {
   html += '</table></div>'
   if (rows.length === 0) html += '<p class="muted">Nothing captured yet.</p>'
   if (selected) {
-    const m = await api(`/_localaws/api/outbox/${selected}`)
-    if (m.id) {
+    const m = await api(`/_localaws/api/outbox/${selected}`).catch(() => null)
+    if (m && m.id) {
       const p = m.payload || {}
       const meta = Object.entries(m.meta || {}).filter(([, v]) => v).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ')
       html += `<div class="detail"><h3>${esc(m.subject || '(no subject)')}</h3><div class="muted">${m.kind} · ${esc(m.from)} → ${esc((m.to || []).join(', '))}${meta ? ' · ' + meta : ''}</div>`
@@ -192,7 +229,7 @@ async function outboxTab() {
         html += `<h3>Message</h3><pre>${esc([p.text, ...sections].filter(Boolean).join('\n\n'))}</pre>`
       }
       if (m.kind === 'sms') {
-        html += `<div class="toolbar"><button class="act" data-smsstatus="${esc(m.meta.sid)}">Send "delivered" callback</button><button class="act" data-smsfail="${esc(m.meta.sid)}">Send "failed" callback</button></div>`
+        html += `<div class="toolbar"><button class="act" data-smsstatus="${esc((m.meta || {}).sid)}">Send "delivered" callback</button><button class="act" data-smsfail="${esc((m.meta || {}).sid)}">Send "failed" callback</button></div>`
       }
       html += `<h3>Request</h3><pre>${esc(JSON.stringify(p, null, 2))}</pre></div>`
     }
@@ -204,23 +241,23 @@ async function hubspotTab() {
   const types = Object.keys(status.hubspotTypes || {}).sort()
   if (!hsType && types.length) hsType = types.includes('deals') ? 'deals' : types[0]
   if (!types.length) return '<p class="muted">The local HubSpot is empty. Objects appear as the code creates them, or seed one with <code>localaws hubspot put deals 123 dealname="…"</code>.</p>'
-  const rows = await api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(hsType)}`)
+  const rows = list(await api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(hsType)}`))
   let html = `<div class="toolbar"><select id="hsType">${types.map(t => `<option ${t === hsType ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
     <div class="wrap"><table><tr><th>ID</th><th>Updated</th><th>Properties</th></tr>`
   for (const o of rows) {
-    const props = Object.entries(o.properties).slice(0, 4).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' ')
+    const props = Object.entries(o.properties || {}).slice(0, 4).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' ')
     html += `<tr class="clickable" data-hs="${esc(o.id)}"><td>${esc(o.id)}</td><td>${time(o.updatedAt)}</td><td class="muted">${props}</td></tr>`
   }
   html += '</table></div>'
   if (selected) {
-    const d = await api(`/_localaws/api/hubspot/objects/${encodeURIComponent(hsType)}/${encodeURIComponent(selected)}`)
-    if (d.object) html += `<div class="detail"><h3>${esc(hsType)} ${esc(d.object.id)}</h3><h3>Properties</h3><pre>${esc(JSON.stringify(d.object.properties, null, 2))}</pre><h3>Associations</h3><pre>${esc(JSON.stringify(d.associations, null, 2))}</pre></div>`
+    const d = await api(`/_localaws/api/hubspot/objects/${encodeURIComponent(hsType)}/${encodeURIComponent(selected)}`).catch(() => null)
+    if (d && d.object) html += `<div class="detail"><h3>${esc(hsType)} ${esc(d.object.id)}</h3><h3>Properties</h3><pre>${esc(JSON.stringify(d.object.properties, null, 2))}</pre><h3>Associations</h3><pre>${esc(JSON.stringify(d.associations, null, 2))}</pre></div>`
   }
   return html
 }
 
 async function stripeTab() {
-  const rows = await api('/_localaws/api/stripe/intents')
+  const rows = list(await api('/_localaws/api/stripe/intents'))
   let html = `<div class="wrap"><table><tr><th>Created</th><th>ID</th><th>Amount</th><th>Status</th><th>Capture</th><th>Metadata</th><th></th></tr>`
   for (const p of rows) {
     html += `<tr><td>${new Date(p.created * 1000).toLocaleTimeString()}</td><td>${esc(p.id)}</td><td>${(p.amount / 100).toFixed(2)} ${esc(String(p.currency).toUpperCase())}</td>
@@ -233,7 +270,7 @@ async function stripeTab() {
 }
 
 function replayTab() {
-  const rows = status.replay || []
+  const rows = list(status.replay)
   if (!rows.length) return '<p class="muted">No partner API is recorded: none of the replay variables in localaws.json has a URL in the env files.</p>'
   const modes = ['auto', 'replay', 'record', 'passthrough']
   return `<div class="wrap"><table><tr><th>Variable</th><th>Mode</th><th>Recordings</th><th>Upstream</th><th></th></tr>${rows.map(r => `<tr><td>${esc(r.var)}</td>
@@ -243,7 +280,7 @@ function replayTab() {
 
 async function s3() {
   let html = `<p class="muted">Objects are plain files under <code>${esc(status.s3Root)}</code>.</p>`
-  for (const b of status.buckets) {
+  for (const b of list(status.buckets)) {
     const xml = await (await fetch(`/${encodeURIComponent(b)}?list-type=2&max-keys=200`)).text()
     const doc = new DOMParser().parseFromString(xml, 'application/xml')
     const keys = [...doc.getElementsByTagName('Contents')].map(c => ({
@@ -261,73 +298,104 @@ document.getElementById('view').addEventListener('change', e => {
   if (e.target.id === 'fnFilter') { fnFilter = e.target.value; selected = null; refresh() }
   if (e.target.id === 'kindFilter') { kind = e.target.value; selected = null; refresh() }
   if (e.target.id === 'hsType') { hsType = e.target.value; selected = null; refresh() }
-  if (e.target.dataset.mode) { api('/_localaws/api/replay/mode', { method: 'POST', body: JSON.stringify({ var: e.target.dataset.mode, mode: e.target.value }) }).then(refresh) }
+  if (e.target.dataset.mode) { api('/_localaws/api/replay/mode', { method: 'POST', body: JSON.stringify({ var: e.target.dataset.mode, mode: e.target.value }) }).then(refresh, err => { alert(err.message); refresh() }) }
 })
 
 document.getElementById('view').addEventListener('click', async e => {
-  const t = e.target.closest('[data-inv],[data-item],[data-hs],[data-invoke],[data-send],[data-peek],[data-purge],[data-redrive],[data-run],[data-clearoutbox],[data-doinvoke],[data-dosend],[data-sgevent],[data-smsstatus],[data-smsfail],[data-stripeevent],[data-clearreplay]')
+  const t = e.target.closest('[data-inv],[data-item],[data-hs],[data-invoke],[data-send],[data-peek],[data-purge],[data-redrive],[data-run],[data-clearoutbox],[data-doinvoke],[data-dosend],[data-close],[data-sgevent],[data-smsstatus],[data-smsfail],[data-stripeevent],[data-clearreplay]')
   if (!t) return
   lastHTML = '' // the handlers below edit the view directly
-  const d = t.dataset
+  try {
+    await act(t, t.dataset)
+  } catch (err) {
+    // Whatever failed, the page must not stay paused behind it.
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
+
+async function act(t, d) {
   if (d.inv) { selected = d.inv; refresh() }
   if (d.item) { selected = d.item; refresh() }
   if (d.hs) { selected = d.hs; refresh() }
+  if (d.close !== undefined) { paused = false; refresh() }
   if (d.invoke) {
     paused = true
     document.getElementById('invokeBox').innerHTML = `<div class="detail"><h3>Invoke ${esc(d.invoke)}</h3>
       <textarea id="payload">{}</textarea><div class="toolbar"><button class="act" data-doinvoke="${esc(d.invoke)}">Invoke</button>
+      <button class="act" data-close>Cancel</button>
       <span class="muted">Runs synchronously; the result opens in Invocations.</span></div></div>`
   }
   if (d.doinvoke) {
+    let payload
+    try { payload = JSON.parse(document.getElementById('payload').value || '{}') } catch {
+      showError('invokeBox', new Error('the event is not valid JSON')); return
+    }
     t.disabled = true
-    await fetch(`/2015-03-31/functions/${encodeURIComponent(d.doinvoke)}/invocations`, { method: 'POST', body: document.getElementById('payload').value })
-    const [latest] = await api(`/_localaws/api/invocations?limit=1&function=${encodeURIComponent(d.doinvoke)}`)
-    paused = false; tab = 'Invocations'; location.hash = tab; selected = latest && latest.id; refresh()
+    let res
+    try {
+      res = await api('/_localaws/api/invoke', { method: 'POST', body: JSON.stringify({ function: d.doinvoke, payload }) })
+    } catch (err) {
+      t.disabled = false; showError('invokeBox', err); return
+    }
+    paused = false; tab = 'Invocations'; location.hash = tab; selected = res.requestId || null; refresh()
   }
   if (d.send) {
     paused = true
     const fifo = d.send.endsWith('.fifo')
     document.getElementById('queueBox').innerHTML = `<div class="detail"><h3>Send to ${esc(d.send)}</h3>
       <textarea id="body">{}</textarea>${fifo ? '<div class="toolbar">Group <input id="group" value="localaws"> Dedup id <input id="dedup" placeholder="random"></div>' : ''}
-      <div class="toolbar"><button class="act" data-dosend="${esc(d.send)}">Send</button></div></div>`
+      <div class="toolbar"><button class="act" data-dosend="${esc(d.send)}">Send</button> <button class="act" data-close>Cancel</button></div></div>`
   }
   if (d.dosend) {
-    const body = { QueueUrl: status.queues.find(q => q.name === d.dosend).url, MessageBody: document.getElementById('body').value }
+    const body = { queue: d.dosend, body: document.getElementById('body').value }
     if (d.dosend.endsWith('.fifo')) {
-      body.MessageGroupId = document.getElementById('group').value || 'localaws'
-      body.MessageDeduplicationId = document.getElementById('dedup').value || crypto.randomUUID()
+      body.groupId = document.getElementById('group').value
+      body.dedupId = document.getElementById('dedup').value
     }
-    const res = await api('/', { method: 'POST', headers: { 'X-Amz-Target': 'AmazonSQS.SendMessage', 'Content-Type': 'application/x-amz-json-1.0' }, body: JSON.stringify(body) })
+    let res
+    try {
+      res = await api('/_localaws/api/sqs/send', { method: 'POST', body: JSON.stringify(body) })
+    } catch (err) {
+      showError('queueBox', err); return
+    }
     paused = false
     document.getElementById('queueBox').innerHTML = `<pre>${esc(JSON.stringify(res, null, 2))}</pre>`
     setTimeout(refresh, 300)
   }
   if (d.peek) {
-    const msgs = await api(`/_localaws/api/sqs/peek?queue=${encodeURIComponent(d.peek)}`)
+    const msgs = list(await api(`/_localaws/api/sqs/peek?queue=${encodeURIComponent(d.peek)}`))
     paused = true
     document.getElementById('queueBox').innerHTML = `<div class="detail"><h3>${esc(d.peek)}</h3>
       ${msgs.length ? msgs.map(m => `<div class="muted">${esc(m.id)} · received ${m.receiveCount}× · ${m.visible ? 'visible' : 'in flight / delayed'}${m.groupId ? ' · group ' + esc(m.groupId) : ''}</div><pre>${esc(pretty(m.body))}</pre>`).join('') : '<p class="muted">Empty.</p>'}
-      <button class="act" onclick="paused=false;refresh()">Close</button></div>`
+      <button class="act" data-close>Close</button></div>`
   }
   if (d.purge && confirm(`Purge every message in ${d.purge}?`)) {
     await api('/_localaws/api/sqs/purge', { method: 'POST', body: JSON.stringify({ queue: d.purge }) }); refresh()
   }
   if (d.redrive) {
     const res = await api('/_localaws/api/sqs/redrive', { method: 'POST', body: JSON.stringify({ queue: d.redrive }) })
-    alert(res.error || `Moved ${res.moved} message(s) to ${res.to}`); refresh()
+    alert(`Moved ${res.moved} message(s) to ${res.to}`); refresh()
   }
   if (d.run) {
     t.disabled = true
-    const res = await api('/_localaws/api/schedules/run', { method: 'POST', body: JSON.stringify({ function: d.run }) })
-    if (res.error) { alert(res.error); t.disabled = false; return }
-    tab = 'Invocations'; location.hash = tab; selected = res.requestIds[0]; refresh()
+    try {
+      const res = await api('/_localaws/api/schedules/run', { method: 'POST', body: JSON.stringify({ function: d.run }) })
+      tab = 'Invocations'; location.hash = tab; selected = list(res.requestIds)[0] || null; refresh()
+    } finally {
+      t.disabled = false
+    }
   }
   if (d.clearoutbox !== undefined && confirm(`Clear ${kind || 'everything'} from the outbox?`)) { await api(`/_localaws/api/outbox?kind=${kind}`, { method: 'DELETE' }); selected = null; refresh() }
   const webhook = async req => {
     t.disabled = true
-    const res = await api('/_localaws/api/webhooks/send', { method: 'POST', body: JSON.stringify(req) })
-    alert(res.error || `${res.function} answered ${res.status}`)
-    t.disabled = false
+    try {
+      const res = await api('/_localaws/api/webhooks/send', { method: 'POST', body: JSON.stringify(req) })
+      alert(`${res.function} answered ${res.status}`)
+    } finally {
+      t.disabled = false
+    }
   }
   if (d.sgevent) await webhook({ provider: 'sendgrid', event: 'delivered', ref: d.sgevent })
   if (d.smsstatus) await webhook({ provider: 'twilio', event: 'delivered', ref: d.smsstatus })
@@ -337,10 +405,11 @@ document.getElementById('view').addEventListener('click', async e => {
     if (event) await webhook({ provider: 'stripe', event, ref: d.stripeevent })
   }
   if (d.clearreplay && confirm(`Delete the recordings for ${d.clearreplay}?`)) { await api('/_localaws/api/replay/clear', { method: 'POST', body: JSON.stringify({ var: d.clearreplay }) }); refresh() }
-})
+}
 
 refresh()
-setInterval(refresh, 2000)
+// A poll waits for the last one; an action's refresh supersedes it.
+setInterval(() => { if (!inFlight) refresh() }, 2000)
 </script>
 </body>
 </html>

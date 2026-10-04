@@ -83,7 +83,11 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		out, err := a.Engine.Send(name, req.input())
+		in, err := req.input()
+		if err != nil {
+			return nil, err
+		}
+		out, err := a.Engine.Send(name, in)
 		if err != nil {
 			return nil, err
 		}
@@ -97,11 +101,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, errInvalid(err.Error())
 		}
-		name, err := a.queueName(req.QueueURL)
+		name, err := a.batchQueue(req.QueueURL, len(req.Entries), func(i int) string { return req.Entries[i].ID })
 		if err != nil {
-			return nil, err
-		}
-		if err := checkBatch(len(req.Entries), func(i int) string { return req.Entries[i].ID }); err != nil {
 			return nil, err
 		}
 		total := 0
@@ -114,7 +115,11 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		}
 		successful, failed := []any{}, []any{}
 		for _, entry := range req.Entries {
-			out, err := a.Engine.Send(name, entry.input())
+			in, err := entry.input()
+			var out SendOutput
+			if err == nil {
+				out, err = a.Engine.Send(name, in)
+			}
 			if err != nil {
 				failed = append(failed, batchFailure(entry.ID, err))
 				continue
@@ -210,11 +215,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, errInvalid(err.Error())
 		}
-		name, err := a.queueName(req.QueueURL)
+		name, err := a.batchQueue(req.QueueURL, len(req.Entries), func(i int) string { return req.Entries[i].ID })
 		if err != nil {
-			return nil, err
-		}
-		if err := checkBatch(len(req.Entries), func(i int) string { return req.Entries[i].ID }); err != nil {
 			return nil, err
 		}
 		successful, failed := []any{}, []any{}
@@ -260,11 +262,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if err := json.Unmarshal(body, &req); err != nil {
 			return nil, errInvalid(err.Error())
 		}
-		name, err := a.queueName(req.QueueURL)
+		name, err := a.batchQueue(req.QueueURL, len(req.Entries), func(i int) string { return req.Entries[i].ID })
 		if err != nil {
-			return nil, err
-		}
-		if err := checkBatch(len(req.Entries), func(i int) string { return req.Entries[i].ID }); err != nil {
 			return nil, err
 		}
 		successful, failed := []any{}, []any{}
@@ -300,7 +299,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 		if req.QueueName == "" {
 			return nil, errMissing("The request must contain the parameter QueueName.")
 		}
-		cfg := QueueConfig{Name: req.QueueName, Fifo: req.Attributes["FifoQueue"] == "true", ContentBasedDeduplication: req.Attributes["ContentBasedDeduplication"] == "true"}
+		cfg := QueueConfig{Name: req.QueueName, Fifo: req.Attributes["FifoQueue"] == "true", ContentBasedDeduplication: req.Attributes["ContentBasedDeduplication"] == "true",
+			VisibilityTimeout: DefaultVisibilityTimeout}
 		for attr, field := range map[string]*time.Duration{
 			"VisibilityTimeout":             &cfg.VisibilityTimeout,
 			"DelaySeconds":                  &cfg.Delay,
@@ -324,7 +324,8 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 				cfg.MaxReceiveCount, _ = strconv.Atoi(fmt.Sprint(redrive.MaxReceiveCount))
 			}
 		}
-		a.Engine.Create(cfg)
+		// Exact, so an explicit VisibilityTimeout of 0 stays 0.
+		a.Engine.createExact(cfg)
 		return map[string]string{"QueueUrl": a.Engine.URL(req.QueueName)}, nil
 
 	case "DeleteQueue":
@@ -415,6 +416,22 @@ func (a *API) queueName(queueURL string) (string, error) {
 	return path.Base(strings.TrimRight(queueURL, "/")), nil
 }
 
+// batchQueue checks a batch request, then that its queue exists: SQS fails
+// the whole call for a missing queue rather than each entry.
+func (a *API) batchQueue(queueURL string, n int, id func(int) string) (string, error) {
+	name, err := a.queueName(queueURL)
+	if err != nil {
+		return "", err
+	}
+	if err := checkBatch(n, id); err != nil {
+		return "", err
+	}
+	if !a.Engine.Exists(name) {
+		return "", errQueueMissing(name)
+	}
+	return name, nil
+}
+
 func (a *API) changeVisibility(name, receipt string, seconds int) error {
 	if seconds < 0 || seconds > int(maxVisibility/time.Second) {
 		return errRange("VisibilityTimeout", seconds, "Must be >= 0 and <= 43200, if provided.")
@@ -432,7 +449,7 @@ var queueAttributeNames = map[string]bool{
 	"RedriveAllowPolicy": true, "SqsManagedSseEnabled": true,
 }
 
-func (s sendRequest) input() SendInput {
+func (s sendRequest) input() (SendInput, error) {
 	in := SendInput{
 		Body:             s.MessageBody,
 		Attributes:       s.MessageAttributes,
@@ -441,10 +458,14 @@ func (s sendRequest) input() SendInput {
 		DeduplicationID:  s.MessageDeduplicationID,
 	}
 	if s.DelaySeconds != nil {
+		// Checked before the conversion, which overflows for huge values.
+		if n := *s.DelaySeconds; n < 0 || n > int(maxDelay/time.Second) {
+			return in, errRange("DelaySeconds", n, "Must be >= 0 and <= 900, if provided.")
+		}
 		d := time.Duration(*s.DelaySeconds) * time.Second
 		in.Delay = &d
 	}
-	return in
+	return in, nil
 }
 
 func sendResponse(out SendOutput, id string) map[string]string {

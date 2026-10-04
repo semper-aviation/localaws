@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"sync"
 	"time"
 )
@@ -51,8 +52,10 @@ func NewID(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// Add stores an item, filling in its ID and time.
+// Add stores an item, filling in its ID and time. It keeps its own copy of
+// Meta, so the caller's map is never shared with readers.
 func (s *Store) Add(item Item) Item {
+	item.Meta = maps.Clone(item.Meta)
 	if item.ID == "" {
 		item.ID = NewID(11)
 	}
@@ -87,17 +90,17 @@ func (s *Store) trimLocked(kind string) {
 	}
 }
 
-// Update replaces an item's metadata (a delivery status, say).
+// Update replaces an item's metadata (a delivery status, say). It writes a
+// new map rather than changing the old one: List, Get, Find and Snapshot hand
+// out items sharing their Meta, which callers read (and encode) unlocked.
 func (s *Store) Update(id string, meta map[string]string) {
 	s.mu.Lock()
 	for i := range s.items {
 		if s.items[i].ID == id {
-			if s.items[i].Meta == nil {
-				s.items[i].Meta = map[string]string{}
-			}
-			for k, v := range meta {
-				s.items[i].Meta[k] = v
-			}
+			updated := make(map[string]string, len(s.items[i].Meta)+len(meta))
+			maps.Copy(updated, s.items[i].Meta)
+			maps.Copy(updated, meta)
+			s.items[i].Meta = updated
 		}
 	}
 	s.mu.Unlock()
@@ -133,9 +136,11 @@ func (s *Store) Get(id string) (Item, bool) {
 	return Item{}, false
 }
 
-// Find returns the newest item of a kind matching ref: its ID, a metadata
-// value (a Twilio SID, a Slack ts), or "latest".
-func (s *Store) Find(kind, ref string) (Item, bool) {
+// Find returns the newest item of a kind matching ref: "latest" (or ""), its
+// ID, or the value of the metadata field key (a Twilio SID, say). Only that
+// field is compared, so an account SID or channel name never stands in for a
+// message's own id.
+func (s *Store) Find(kind, ref, key string) (Item, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := len(s.items) - 1; i >= 0; i-- {
@@ -143,13 +148,8 @@ func (s *Store) Find(kind, ref string) (Item, bool) {
 		if it.Kind != kind {
 			continue
 		}
-		if ref == "" || ref == "latest" || it.ID == ref {
+		if ref == "" || ref == "latest" || it.ID == ref || (key != "" && it.Meta[key] == ref) {
 			return it, true
-		}
-		for _, v := range it.Meta {
-			if v == ref {
-				return it, true
-			}
 		}
 	}
 	return Item{}, false

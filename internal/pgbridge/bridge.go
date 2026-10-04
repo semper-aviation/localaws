@@ -3,14 +3,17 @@
 package pgbridge
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,6 +33,15 @@ type Bridge struct {
 	Settings      Settings
 	PendingMaxAge time.Duration
 	Lambda        *lambda.Manager
+
+	// recovered is set once a session has cleaned up after the previous
+	// process (failAbandoned, expireStale); Run's goroutine owns it.
+	recovered bool
+
+	mu         sync.Mutex
+	inflight   map[int64]bool // claimed and not yet recorded
+	stopped    bool
+	statusConn *pgx.Conn
 }
 
 // Settings are what Install records for the shim.
@@ -55,24 +67,35 @@ func (s Settings) external(name string) bool {
 	return slices.Contains(s.ExternalFunctions, name) || slices.Contains(s.ExternalFunctions, name+"-"+s.Environment)
 }
 
-// CheckLocal refuses anything but an allowed (local) host, so the shim can
-// never replace aws_lambda.invoke on RDS.
+// CheckLocal refuses anything but allowed (local) hosts, so the shim can
+// never replace aws_lambda.invoke on RDS. Every host of a multi-host URL is
+// checked: pgx falls back to the next when one is down.
 func CheckLocal(rawURL string, allowed []string) error {
 	cfg, err := pgx.ParseConfig(rawURL)
 	if err != nil {
 		return err
 	}
-	host := cfg.Host
+	hosts := []string{cfg.Host}
+	for _, f := range cfg.Fallbacks {
+		hosts = append(hosts, f.Host)
+	}
+	for _, host := range hosts {
+		if !isLocal(host, allowed) {
+			return fmt.Errorf("refusing to install the aws_lambda shim on %s: only local databases (%s) are allowed", host, strings.Join(allowed, ", "))
+		}
+	}
+	return nil
+}
+
+func isLocal(host string, allowed []string) bool {
 	if strings.HasPrefix(host, "/") {
-		return nil // unix socket
+		return true // unix socket
 	}
 	if slices.Contains(allowed, host) {
-		return nil
+		return true
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return nil
-	}
-	return fmt.Errorf("refusing to install the aws_lambda shim on %s: only local databases (%s) are allowed", host, strings.Join(allowed, ", "))
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // URLFromEnv builds a connection URL from POSTGRES_HOST, _PORT, _USERNAME,
@@ -102,11 +125,26 @@ func URLFromEnv(env map[string]string) (string, error) {
 	return u.String(), nil
 }
 
-// Redacted hides the password for logging.
-func Redacted(rawURL string) string {
-	u, err := url.Parse(rawURL)
+// dsnSecret matches a password or sslpassword in a keyword/value
+// connection string, quoted (an unterminated quote runs to the end) or not.
+var dsnSecret = regexp.MustCompile(`\b((?:ssl)?password\s*=\s*)(?:'(?:[^'\\]|\\.)*'|'.*|\S+)`)
+
+// Redacted hides the passwords in a connection string, URL or keyword/value
+// form, for logging.
+func Redacted(raw string) string {
+	if !strings.HasPrefix(raw, "postgres://") && !strings.HasPrefix(raw, "postgresql://") {
+		return dsnSecret.ReplaceAllString(raw, "${1}xxxxx")
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
 		return "<unparseable url>"
+	}
+	query := u.Query()
+	for _, key := range []string{"password", "sslpassword"} {
+		if query.Has(key) {
+			query.Set(key, "xxxxx")
+			u.RawQuery = query.Encode()
+		}
 	}
 	return u.Redacted()
 }
@@ -179,26 +217,34 @@ func enableImmediate(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
+// reconnectDelay is how long Run waits before reconnecting.
+var reconnectDelay = 3 * time.Second
+
+// interrupted is recorded for an invocation localaws stopped before it
+// finished, whether running or waiting to retry.
+const interrupted = "localaws stopped before the invocation finished; it was not retried"
+
 // Run installs the shim, then processes invocations until ctx is done,
-// reconnecting if the database restarts.
+// reconnecting if the database restarts. Before it returns, it marks the
+// invocations still running failed, so call it to completion before shutting
+// the Lambda manager down.
 func (b *Bridge) Run(ctx context.Context) {
-	first := true
+	defer b.stop()
 	for ctx.Err() == nil {
-		err := b.session(ctx, first)
-		first = false
+		err := b.session(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		logx.Warnf("postgres", "%v; reconnecting in 3s", err)
+		logx.Warnf("postgres", "%v; reconnecting in %s", err, reconnectDelay)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(reconnectDelay):
 		}
 	}
 }
 
-func (b *Bridge) session(ctx context.Context, first bool) error {
+func (b *Bridge) session(ctx context.Context) error {
 	immediate, err := Install(ctx, b.URL, b.Settings)
 	if err != nil {
 		return fmt.Errorf("installing the aws_lambda shim on %s: %w", Redacted(b.URL), err)
@@ -217,10 +263,17 @@ func (b *Bridge) session(ctx context.Context, first bool) error {
 	}
 	logx.Printf("postgres", "aws_lambda.invoke shim installed on %s; triggers now invoke local functions %s", Redacted(b.URL), when)
 
-	if first {
+	// Until this has succeeded once, nothing may be claimed: a session that
+	// failed earlier (the database still starting) must not let the next one
+	// replay what was queued while localaws was down.
+	if !b.recovered {
+		if err := b.failAbandoned(ctx, conn); err != nil {
+			return err
+		}
 		if err := b.expireStale(ctx, conn); err != nil {
 			return err
 		}
+		b.recovered = true
 	}
 	if err := b.drain(ctx, conn); err != nil {
 		return err
@@ -243,6 +296,24 @@ func (b *Bridge) session(ctx context.Context, first bool) error {
 	}
 }
 
+// failAbandoned fails the invocations a previous localaws process claimed
+// but did not finish (it was killed, or could not reach the database as it
+// stopped). They are not run again: the function may have done part of its
+// work, and replaying it unasked is what expireStale exists to prevent.
+func (b *Bridge) failAbandoned(ctx context.Context, conn *pgx.Conn) error {
+	tag, err := conn.Exec(ctx, `
+		UPDATE localaws.lambda_invocations
+		SET status = 'failed', finished_at = now(), error = $1
+		WHERE status = 'running'`, interrupted)
+	if err != nil {
+		return err
+	}
+	if n := tag.RowsAffected(); n > 0 {
+		logx.Warnf("postgres", "marked %d trigger invocation(s) failed that a previous localaws left running", n)
+	}
+	return nil
+}
+
 // expireStale skips invocations queued long before localaws started, so a
 // restart does not suddenly replay yesterday's triggers.
 func (b *Bridge) expireStale(ctx context.Context, conn *pgx.Conn) error {
@@ -261,9 +332,16 @@ func (b *Bridge) expireStale(ctx context.Context, conn *pgx.Conn) error {
 }
 
 type claimed struct {
-	id      int64
-	arn     string
-	payload string
+	id             int64
+	arn            string
+	invocationType string
+	payload        string
+}
+
+// outcome is the final status recorded on an invocation's row.
+type outcome struct {
+	id                         int64
+	status, requestID, message string
 }
 
 func (b *Bridge) drain(ctx context.Context, conn *pgx.Conn) error {
@@ -274,14 +352,14 @@ func (b *Bridge) drain(ctx context.Context, conn *pgx.Conn) error {
 			SELECT id FROM localaws.lambda_invocations
 			WHERE status = 'pending' ORDER BY id
 			FOR UPDATE SKIP LOCKED LIMIT 100)
-		RETURNING id, function_arn, payload::text`)
+		RETURNING id, function_arn, invocation_type, payload::text`)
 	if err != nil {
 		return err
 	}
 	var batch []claimed
 	for rows.Next() {
 		var c claimed
-		if err := rows.Scan(&c.id, &c.arn, &c.payload); err != nil {
+		if err := rows.Scan(&c.id, &c.arn, &c.invocationType, &c.payload); err != nil {
 			rows.Close()
 			return err
 		}
@@ -291,50 +369,161 @@ func (b *Bridge) drain(ctx context.Context, conn *pgx.Conn) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	slices.SortFunc(batch, func(a, b claimed) int { return int(a.id - b.id) })
+	slices.SortFunc(batch, func(a, b claimed) int { return cmp.Compare(a.id, b.id) })
+	var unrouted []outcome
 	for _, c := range batch {
-		b.dispatch(c)
+		if o, ok := b.dispatch(c); ok {
+			unrouted = append(unrouted, o)
+		}
 	}
+	if len(unrouted) == 0 {
+		return nil
+	}
+	return record(ctx, conn, unrouted)
+}
+
+// dispatch starts c and returns its outcome when it cannot be run. Event
+// invocations are queued with Lambda's async limit and retries; a
+// RequestResponse one runs once with the synchronous limit, as Lambda runs
+// it, though nothing waits for it because the shim has already returned.
+func (b *Bridge) dispatch(c claimed) (outcome, bool) {
+	name := FunctionName(c.arn)
+	source := fmt.Sprintf("postgres trigger (localaws.lambda_invocations #%d)", c.id)
+	b.track(c.id)
+	if c.invocationType == "RequestResponse" {
+		go func() {
+			res, err := b.Lambda.Invoke(context.Background(), name, []byte(c.payload), source)
+			if err != nil {
+				b.finish(b.unrouted(c.id, name, err))
+				return
+			}
+			b.finish(resultOutcome(c.id, res))
+		}()
+		return outcome{}, false
+	}
+	err := b.Lambda.InvokeAsync(name, []byte(c.payload), source, func(res *lambda.Result) {
+		b.finish(resultOutcome(c.id, res))
+	})
+	if err != nil {
+		b.untrack(c.id)
+		return b.unrouted(c.id, name, err), true
+	}
+	return outcome{}, false
+}
+
+func resultOutcome(id int64, res *lambda.Result) outcome {
+	if res.Failed() {
+		return outcome{id, "failed", res.RequestID, res.ErrorType + ": " + res.ErrorMessage}
+	}
+	return outcome{id, "succeeded", res.RequestID, ""}
+}
+
+// unrouted is the outcome of an invocation the manager refused.
+func (b *Bridge) unrouted(id int64, name string, err error) outcome {
+	if errors.Is(err, lambda.ErrUnknownFunction) && b.Settings.external(name) {
+		logx.Printf("postgres", "trigger invocation #%d for %s not run: it is in postgres.externalFunctions", id, name)
+		return outcome{id, "unrouted", "", name + " is in postgres.externalFunctions: it runs in AWS, not in this project"}
+	}
+	logx.Warnf("postgres", "trigger invocation #%d for %s not run: %v", id, name, err)
+	return outcome{id, "unrouted", "", err.Error()}
+}
+
+func (b *Bridge) track(id int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inflight == nil {
+		b.inflight = map[int64]bool{}
+	}
+	b.inflight[id] = true
+}
+
+func (b *Bridge) untrack(id int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.inflight, id)
+}
+
+// finish records an invocation's outcome, unless stop already recorded it
+// as interrupted.
+func (b *Bridge) finish(o outcome) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped {
+		return
+	}
+	delete(b.inflight, o.id)
+	if err := b.recordLocked([]outcome{o}); err != nil {
+		logx.Warnf("postgres", "recording invocation #%d: %v", o.id, err)
+	}
+}
+
+// stop marks the invocations still running or waiting to retry failed:
+// once the Lambda manager shuts down, nothing would record them.
+func (b *Bridge) stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.stopped = true
+	if len(b.inflight) > 0 {
+		outcomes := make([]outcome, 0, len(b.inflight))
+		for id := range b.inflight {
+			outcomes = append(outcomes, outcome{id, "failed", "", interrupted})
+		}
+		if err := b.recordLocked(outcomes); err != nil {
+			logx.Warnf("postgres", "recording %d interrupted trigger invocation(s): %v; they are marked failed when localaws next starts", len(outcomes), err)
+		} else {
+			logx.Warnf("postgres", "marked %d trigger invocation(s) failed: localaws stopped before they finished", len(outcomes))
+		}
+		clear(b.inflight)
+	}
+	if b.statusConn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = b.statusConn.Close(ctx)
+		b.statusConn = nil
+	}
+}
+
+// recordLocked writes outcomes over one connection kept for the purpose
+// rather than one per outcome. b.mu must be held.
+func (b *Bridge) recordLocked(outcomes []outcome) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if b.statusConn != nil {
+		if record(ctx, b.statusConn, outcomes) == nil {
+			return nil
+		}
+		// The kept connection may have died with a database restart.
+		_ = b.statusConn.Close(ctx)
+		b.statusConn = nil
+	}
+	conn, err := pgx.Connect(ctx, b.URL)
+	if err != nil {
+		return err
+	}
+	if err := record(ctx, conn, outcomes); err != nil {
+		_ = conn.Close(ctx)
+		return err
+	}
+	b.statusConn = conn
 	return nil
 }
 
-func (b *Bridge) dispatch(c claimed) {
-	name := FunctionName(c.arn)
-	source := fmt.Sprintf("postgres trigger (localaws.lambda_invocations #%d)", c.id)
-	err := b.Lambda.InvokeAsync(name, []byte(c.payload), source, func(res *lambda.Result) {
-		status, message := "succeeded", ""
-		if res.Failed() {
-			status, message = "failed", res.ErrorType+": "+res.ErrorMessage
-		}
-		b.finish(c.id, status, res.RequestID, message)
-	})
-	if errors.Is(err, lambda.ErrUnknownFunction) && b.Settings.external(name) {
-		logx.Printf("postgres", "trigger invocation #%d for %s not run: it is in postgres.externalFunctions", c.id, name)
-		b.finish(c.id, "unrouted", "", name+" is in postgres.externalFunctions: it runs in AWS, not in this project")
-		return
+// record writes outcomes in one statement. Only running rows are updated, so
+// a late result never overwrites what failAbandoned or stop recorded.
+func record(ctx context.Context, conn *pgx.Conn, outcomes []outcome) error {
+	ids := make([]int64, len(outcomes))
+	statuses := make([]string, len(outcomes))
+	requestIDs := make([]string, len(outcomes))
+	messages := make([]string, len(outcomes))
+	for i, o := range outcomes {
+		ids[i], statuses[i], requestIDs[i], messages[i] = o.id, o.status, o.requestID, o.message
 	}
-	if err != nil {
-		logx.Warnf("postgres", "trigger invocation #%d for %s not run: %v", c.id, name, err)
-		b.finish(c.id, "unrouted", "", err.Error())
-	}
-}
-
-func (b *Bridge) finish(id int64, status, requestID, message string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, b.URL)
-	if err != nil {
-		logx.Warnf("postgres", "recording invocation #%d: %v", id, err)
-		return
-	}
-	defer conn.Close(ctx)
-	_, err = conn.Exec(ctx, `
-		UPDATE localaws.lambda_invocations
-		SET status = $2, finished_at = now(), request_id = NULLIF($3, ''), error = NULLIF($4, '')
-		WHERE id = $1`, id, status, requestID, message)
-	if err != nil {
-		logx.Warnf("postgres", "recording invocation #%d: %v", id, err)
-	}
+	_, err := conn.Exec(ctx, `
+		UPDATE localaws.lambda_invocations i
+		SET status = o.status, finished_at = now(), request_id = NULLIF(o.request_id, ''), error = NULLIF(o.error, '')
+		FROM unnest($1::bigint[], $2::text[], $3::text[], $4::text[]) AS o(id, status, request_id, error)
+		WHERE i.id = o.id AND i.status = 'running'`, ids, statuses, requestIDs, messages)
+	return err
 }
 
 // FunctionName extracts the function from what the shim recorded: a name or

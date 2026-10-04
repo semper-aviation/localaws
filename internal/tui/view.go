@@ -27,6 +27,8 @@ func (m *Model) headerView() string {
 		parts = append(parts, styleErr.Render("● unreachable"))
 	case m.status == nil:
 		parts = append(parts, styleMuted.Render("● connecting"))
+	case m.client.foreign(m.status):
+		parts = append(parts, styleErr.Render("● another checkout's server (state in "+m.status.DataDir+"): read-only"))
 	default:
 		parts = append(parts, styleOK.Render("● live"), styleMuted.Render(counts(m.status)))
 	}

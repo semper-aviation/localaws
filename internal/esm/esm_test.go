@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,8 +103,14 @@ func TestBatchItemFailures(t *testing.T) {
 	}
 }
 
-// newCounter is a queue and a function that answers how many records it got.
+// newCounter is a queue and a function, "counter", that answers how many
+// records it got.
 func newCounter(t *testing.T, queue sqs.QueueConfig) (*sqs.Engine, *lambda.Manager) {
+	return newQueueFunction(t, queue, "handlers.countRecords")
+}
+
+// newQueueFunction is a queue and a function, "counter", running handler.
+func newQueueFunction(t *testing.T, queue sqs.QueueConfig, handler string) (*sqs.Engine, *lambda.Manager) {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -118,7 +125,7 @@ func newCounter(t *testing.T, queue sqs.QueueConfig) (*sqs.Engine, *lambda.Manag
 	}
 	t.Cleanup(manager.Shutdown)
 	root, _ := filepath.Abs("../lambda/testdata")
-	manager.Register(lambda.Spec{Name: "counter", Handler: "handlers.countRecords", TaskRoot: root, Timeout: 10 * time.Second, Env: []string{"PATH=" + os.Getenv("PATH")}})
+	manager.Register(lambda.Spec{Name: "counter", Handler: handler, TaskRoot: root, Timeout: 10 * time.Second, Env: []string{"PATH=" + os.Getenv("PATH")}})
 	return engine, manager
 }
 
@@ -165,4 +172,39 @@ func TestPayloadLimit(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("expected two invocations, got %+v", manager.History.List("counter", 0, false))
+}
+
+func TestFifoChunkFailure(t *testing.T) {
+	engine, manager := newQueueFunction(t, sqs.QueueConfig{Name: "big.fifo", VisibilityTimeout: time.Hour}, "handlers.failIfFirst")
+
+	// Seven 1,000,000-byte messages in one group: two events (6 + 1), and
+	// the first fails.
+	for i := 0; i < 7; i++ {
+		body := strings.Repeat("x", 1000000)
+		if i == 0 {
+			body = "fail" + body[4:]
+		}
+		if _, err := engine.Send("big.fifo", sqs.SendInput{Body: body, GroupID: "g", DeduplicationID: strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	retry := time.Hour
+	(&Poller{Engine: engine, Lambda: manager, Region: "us-east-2", Account: "000000000000"}).Start(ctx, []Mapping{{Queue: "big.fifo", Function: "counter", BatchSize: 10, FailureVisibility: &retry}})
+
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		records := manager.History.List("counter", 0, false)
+		if len(records) > 0 && records[len(records)-1].Status == "error" {
+			time.Sleep(time.Second) // time for a second event, if one were coming
+			records = manager.History.List("counter", 0, false)
+			if s := engine.Stats()[0]; len(records) != 1 || s.InFlight != 7 {
+				t.Fatalf("after the first event failed: %d invocation(s), %d of 7 messages left in flight; the rest of the group must wait", len(records), s.InFlight)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the first event never failed: %+v", manager.History.List("counter", 0, false))
 }

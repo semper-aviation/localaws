@@ -11,6 +11,7 @@ import (
 
 // serverStatus is the server's view of everything, polled every second.
 type serverStatus struct {
+	DataDir      string            `json:"dataDir"`
 	Postgres     string            `json:"postgres"`
 	Functions    []functionInfo    `json:"functions"`
 	Queues       []queueInfo       `json:"queues"`

@@ -4,16 +4,23 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/semper-aviation/localaws/internal/config"
 	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/hubspot"
+	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/outbox"
 	"github.com/semper-aviation/localaws/internal/sendgrid"
 	"github.com/semper-aviation/localaws/internal/sqs"
@@ -75,7 +82,8 @@ func (s *Server) status() Status {
 	for _, m := range s.mappings {
 		triggers[m.Function] = append(triggers[m.Function], "sqs "+m.Queue)
 	}
-	var rules []RuleInfo
+	// Empty lists are [] rather than null: the dashboard iterates them.
+	rules := []RuleInfo{}
 	for _, r := range s.Bus.Rules() {
 		info := RuleInfo{Name: r.Name, Enabled: r.Enabled}
 		label := "eventbridge rule " + r.Name
@@ -97,7 +105,7 @@ func (s *Server) status() Status {
 		}
 		rules = append(rules, info)
 	}
-	var functions []FunctionInfo
+	functions := []FunctionInfo{}
 	for _, spec := range s.Lambda.Specs() {
 		info := FunctionInfo{
 			Name: spec.Name, Stack: spec.Stack, Handler: spec.Handler,
@@ -110,12 +118,15 @@ func (s *Server) status() Status {
 		}
 		functions = append(functions, info)
 	}
-	var hookInfos []HookInfo
+	hookInfos := []HookInfo{}
 	for _, name := range s.Hooks.Names() {
 		r := s.Hooks.Response(name)
 		hookInfos = append(hookInfos, HookInfo{Name: name, Status: r.Status, Body: r.Body})
 	}
 	buckets, _ := s.S3.Buckets()
+	if buckets == nil {
+		buckets = []string{}
+	}
 	return Status{
 		BaseURL:       s.Local.BaseURL(),
 		Postgres:      s.Postgres,
@@ -130,7 +141,7 @@ func (s *Server) status() Status {
 		StripeIntents: len(s.Stripe.List()),
 		Hooks:         hookInfos,
 		Replay:        s.Replay.Services(),
-		Components:    s.State.Names(),
+		Components:    s.components(),
 		Webhooks:      s.webhookFunctions(),
 	}
 }
@@ -147,6 +158,10 @@ func (s *Server) webhookFunctions() map[string]string {
 }
 
 func decode(r *http.Request, v any) error {
+	// ServeHTTP refuses these too; checked here so no handler can drop it.
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		return errors.New("the localaws API takes Content-Type: application/json")
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 20*1024*1024))
 	if err != nil {
 		return err
@@ -179,7 +194,11 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		if resolved, ok := s.Lambda.Resolve(function); ok && function != "" {
 			function = resolved
 		}
-		writeJSON(w, http.StatusOK, s.Lambda.History.List(function, limit, query.Get("logs") == "1"))
+		records := s.Lambda.History.List(function, limit, query.Get("logs") == "1")
+		if records == nil {
+			records = []lambda.Record{}
+		}
+		writeJSON(w, http.StatusOK, records)
 
 	case strings.HasPrefix(path, "/api/invocations/") && strings.HasSuffix(path, "/replay") && r.Method == http.MethodPost:
 		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/invocations/"), "/replay")
@@ -188,7 +207,13 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, errNotFound)
 			return
 		}
-		res, err := s.Lambda.Invoke(r.Context(), record.Function, []byte(record.Request), "replay of "+record.ID[:8])
+		// The full request, not the record's display copy clipped at 64 KiB.
+		payload, err := s.Lambda.History.Payload(record.ID)
+		if err != nil {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		res, err := s.Lambda.Invoke(r.Context(), record.Function, payload, "replay of "+record.ID[:8])
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -303,7 +328,10 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Queue string `json:"queue"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		if err := s.SQS.Purge(req.Queue); err != nil {
 			writeErr(w, http.StatusNotFound, err)
 			return
@@ -315,25 +343,39 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			Queue  string `json:"queue"`
 			Target string `json:"target"`
 		}
-		_ = decode(r, &req)
-		target := req.Target
-		if target == "" {
-			for _, q := range s.Manifest.Queues {
-				if q.DeadLetterQueue == req.Queue {
-					target = q.Name
-				}
-			}
-		}
-		if target == "" {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("%s is not any queue's dead-letter queue; pass a target", req.Queue))
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		moved, err := s.SQS.Redrive(req.Queue, target)
+		// Each message goes back to the queue it was dead-lettered from; one
+		// sent to the dead-letter queue directly goes to its only source queue.
+		fallback := ""
+		if sources := s.SQS.SourcesOf(req.Queue); len(sources) == 1 {
+			fallback = sources[0]
+		}
+		res, err := s.SQS.Redrive(req.Queue, req.Target, fallback)
 		if err != nil {
-			writeErr(w, http.StatusNotFound, err)
+			status := http.StatusBadRequest
+			if e, ok := sqs.AsError(err); ok && e.Code == "QueueDoesNotExist" {
+				status = http.StatusNotFound
+			}
+			writeErr(w, status, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"moved": moved, "to": target})
+		moved, to := 0, make([]string, 0, len(res.Moved))
+		for name, n := range res.Moved {
+			moved += n
+			to = append(to, name)
+		}
+		sort.Strings(to)
+		if len(to) == 0 && fallback != "" {
+			to = append(to, fallback)
+		}
+		if moved == 0 && res.Left > 0 {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("%d message(s) in %s have no source queue to go back to; pass a target", res.Left, req.Queue))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"moved": moved, "to": strings.Join(to, ", "), "left": res.Left})
 
 	// --- outbox (mail, slack, sms, push, webhook)
 	case path == "/api/outbox" && r.Method == http.MethodDelete:
@@ -396,7 +438,10 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("name and status are required"))
 			return
 		}
-		s.Hooks.SetResponse(req.Name, hooks.Response{Status: req.Status, Body: req.Body})
+		if err := s.Hooks.SetResponse(req.Name, hooks.Response{Status: req.Status, Body: req.Body}); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, s.Hooks.Response(req.Name))
 
 	// --- hubspot
@@ -459,7 +504,10 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			Var  string `json:"var"`
 			Mode string `json:"mode"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		if err := s.Replay.SetMode(req.Var, req.Mode); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -472,7 +520,10 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			Status int    `json:"status"`
 			Count  int    `json:"count"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		if err := s.Replay.Fail(req.Var, req.Status, req.Count); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -483,7 +534,15 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Var string `json:"var"`
 		}
-		_ = decode(r, &req)
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		// An empty name would delete every recording; that takes "all".
+		if req.Var == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf(`var is required (a replay variable, or "all")`))
+			return
+		}
 		if err := s.Replay.Clear(req.Var); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -495,19 +554,120 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Component string `json:"component"`
 		}
-		_ = decode(r, &req)
-		if req.Component == "" {
-			req.Component = "all"
-		}
-		if err := s.State.Reset(req.Component); err != nil {
+		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		names := s.State.Names()
-		sort.Strings(names)
-		writeJSON(w, http.StatusOK, map[string]any{"reset": req.Component, "components": names})
+		if req.Component == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf(`component is required (a component, or "all")`))
+			return
+		}
+		var err error
+		switch {
+		case req.Component != "all" && !slices.Contains(Components, req.Component):
+			err = errUnknownComponent(req.Component)
+		case req.Component == "s3":
+			err = s.resetS3()
+		case req.Component == "all":
+			if err = s.State.Reset("all"); err == nil {
+				err = s.resetS3()
+			}
+		default:
+			err = s.State.Reset(req.Component)
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"reset": req.Component, "components": s.components()})
 
 	default:
 		writeErr(w, http.StatusNotFound, errNotFound)
 	}
+}
+
+// Components are what `localaws reset` empties: the saved state components
+// New registers, plus the S3 objects.
+var Components = []string{"hooks", "hubspot", "invocations", "outbox", "replay", "s3", "sqs", "stripe"}
+
+func errUnknownComponent(name string) error {
+	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))
+}
+
+func (s *Server) components() []string {
+	names := append(s.State.Names(), "s3")
+	sort.Strings(names)
+	return names
+}
+
+// resetS3 deletes every object, and the buckets the manifest does not
+// declare.
+func (s *Server) resetS3() error {
+	declared := map[string]bool{}
+	for _, b := range s.Manifest.Buckets {
+		declared[b.Name] = true
+	}
+	buckets, err := s.S3.Buckets()
+	if err != nil {
+		return err
+	}
+	for _, b := range buckets {
+		keys, err := s.S3.Keys(b)
+		if err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if _, err := s.S3.Delete(b, k); err != nil {
+				return err
+			}
+		}
+		if !declared[b] {
+			if err := s.S3.DeleteBucket(b); err != nil {
+				return err
+			}
+		}
+	}
+	return os.RemoveAll(filepath.Join(s.S3.Root(), ".uploads"))
+}
+
+// ResetOffline does what the reset endpoint does, on the files of a stopped
+// server. Like the endpoint it keeps the remembered replay upstreams: the
+// env files may already point at localaws, leaving it no other record of
+// where the real services are.
+func ResetOffline(local *config.Local, component string) error {
+	if component != "all" && !slices.Contains(Components, component) {
+		return errUnknownComponent(component)
+	}
+	stateDir := filepath.Join(local.DataDir, "state")
+	if component == "all" {
+		entries, err := os.ReadDir(stateDir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, e := range entries {
+			if path := filepath.Join(stateDir, e.Name()); path != UpstreamsFile(local) {
+				if err := os.RemoveAll(path); err != nil {
+					return err
+				}
+			}
+		}
+	} else if component != "s3" {
+		for _, path := range []string{filepath.Join(stateDir, component+".json"), filepath.Join(stateDir, component+".json.unreadable")} {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	// Recordings and objects live outside the state directory.
+	if component == "all" || component == "replay" {
+		if err := os.RemoveAll(filepath.Join(local.DataDir, "replay")); err != nil {
+			return err
+		}
+	}
+	if component == "all" || component == "s3" {
+		if err := os.RemoveAll(filepath.Join(local.DataDir, "s3")); err != nil {
+			return err
+		}
+	}
+	return nil
 }

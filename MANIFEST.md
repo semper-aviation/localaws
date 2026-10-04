@@ -83,12 +83,12 @@ EventBridge rules: a schedule, an event pattern, or both.
 | `name`, `stack` | |
 | `schedule` | `cron(min hour day-of-month month day-of-week year)` or `rate(N unit)`, in UTC; `null` for none |
 | `eventPattern` | An EventBridge event pattern, or `null`. The events localaws emits are S3 "Object Created" events (`source: aws.s3`) from buckets with `eventBridge: true` |
-| `targets` | `[{ "function": name or null, "queue": name or null, "input": constant JSON string or null }]` |
+| `targets` | `[{ "function": name or null, "queue": name or null, "input": constant JSON string or null }]`. A FIFO queue target gets the rule name as its message group |
 
 ## `buckets`
 
 | Field | |
 |---|---|
-| `name` | |
+| `name` | A valid S3 bucket name (3-63 characters of lowercase letters, digits, `.` and `-`); localaws refuses to start otherwise |
 | `eventBridge` | Send "Object Created" events to the rules |
 | `external` | The stack imports the bucket. Informational: localaws creates every bucket |

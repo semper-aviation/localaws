@@ -10,7 +10,8 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
-	"time"
+
+	"github.com/semper-aviation/localaws/internal/lambda"
 )
 
 func (c *client) summary() error {
@@ -29,7 +30,7 @@ func (c *client) summary() error {
 		visible += q.Visible
 		inFlight += q.InFlight
 	}
-	var records []record
+	var records []lambda.Record
 	_ = c.get("/_localaws/api/invocations?limit=1000", &records)
 	failed := 0
 	for _, r := range records {
@@ -39,9 +40,8 @@ func (c *client) summary() error {
 	}
 	fmt.Printf("functions: %d · invocations kept: %d (%d failed)\n", len(s.Functions), len(records), failed)
 	fmt.Printf("queues: %d · messages visible %d, in flight %d\n", len(s.Queues), visible, inFlight)
-	kinds := []string{"mail", "slack", "sms", "push", "webhook"}
-	parts := make([]string, 0, len(kinds))
-	for _, k := range kinds {
+	parts := make([]string, 0, len(outboxKinds))
+	for _, k := range outboxKinds {
 		parts = append(parts, fmt.Sprintf("%s %d", k, s.Outbox[k]))
 	}
 	fmt.Printf("outbox: %s\n", strings.Join(parts, " · "))
@@ -108,23 +108,9 @@ func (c *client) invoke(args []string) error {
 	}
 	fmt.Println(prettyJSON(raw))
 	if res.Header.Get("X-Amz-Function-Error") != "" {
-		return errors.New("the function returned an error")
+		return errInvocationFailed
 	}
 	return nil
-}
-
-type record struct {
-	ID           string    `json:"id"`
-	Function     string    `json:"function"`
-	Source       string    `json:"source"`
-	Status       string    `json:"status"`
-	Enqueued     time.Time `json:"enqueued"`
-	DurationMS   int64     `json:"durationMs"`
-	ErrorType    string    `json:"errorType"`
-	ErrorMessage string    `json:"errorMessage"`
-	Request      string    `json:"request"`
-	Response     string    `json:"response"`
-	Logs         []string  `json:"logs"`
 }
 
 func (c *client) logs(args []string) error {
@@ -140,7 +126,7 @@ func (c *client) logs(args []string) error {
 	if len(positional) == 1 {
 		path += "&function=" + url.QueryEscape(positional[0])
 	}
-	var records []record
+	var records []lambda.Record
 	if err := c.get(path, &records); err != nil {
 		return err
 	}
@@ -155,10 +141,20 @@ func (c *client) logs(args []string) error {
 	})
 }
 
+// errInvocationFailed makes rerun and schedule run exit non-zero, as invoke
+// does, when the function failed.
+var errInvocationFailed = errors.New("the function returned an error")
+
 func (c *client) printInvocation(id string) error {
-	var r record
+	_, err := c.showInvocation(id)
+	return err
+}
+
+// showInvocation prints one invocation and returns it.
+func (c *client) showInvocation(id string) (lambda.Record, error) {
+	var r lambda.Record
 	if err := c.get("/_localaws/api/invocations/"+id, &r); err != nil {
-		return err
+		return r, err
 	}
 	fmt.Printf("%s  %s  %s  %s  %dms\n", r.ID, r.Function, r.Status, r.Source, r.DurationMS)
 	if r.ErrorType != "" {
@@ -167,7 +163,7 @@ func (c *client) printInvocation(id string) error {
 	fmt.Println("\n--- event\n" + prettyJSON([]byte(r.Request)))
 	fmt.Println("\n--- logs\n" + strings.Join(r.Logs, "\n"))
 	fmt.Println("\n--- response\n" + prettyJSON([]byte(r.Response)))
-	return nil
+	return r, nil
 }
 
 func (c *client) rerun(args []string) error {
@@ -180,7 +176,14 @@ func (c *client) rerun(args []string) error {
 	if err := c.post("/_localaws/api/invocations/"+args[0]+"/replay", nil, &out); err != nil {
 		return err
 	}
-	return c.printInvocation(out.RequestID)
+	r, err := c.showInvocation(out.RequestID)
+	if err != nil {
+		return err
+	}
+	if r.Status == "error" {
+		return errInvocationFailed
+	}
+	return nil
 }
 
 func looksLikeRequestID(s string) bool {
@@ -243,10 +246,18 @@ func (c *client) schedule(args []string) error {
 	if err := c.post("/_localaws/api/schedules/run", map[string]string{"function": args[1]}, &out); err != nil {
 		return err
 	}
+	failed := 0
 	for _, id := range out.RequestIDs {
-		if err := c.printInvocation(id); err != nil {
+		r, err := c.showInvocation(id)
+		if err != nil {
 			return err
 		}
+		if r.Status == "error" {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d invocation(s) failed", failed, len(out.RequestIDs))
 	}
 	return nil
 }

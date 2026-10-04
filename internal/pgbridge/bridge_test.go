@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -31,10 +33,43 @@ func TestCheckLocal(t *testing.T) {
 		{"postgres://u:p@127.0.0.2:5433/db", true}, // loopback range
 		{"postgres://u:p@goodwin-postgres-sandbox.ctiggowopy8z.us-east-2.rds.amazonaws.com:5432/db", false},
 		{"postgres://u:p@10.0.6.12:5432/db", false},
+		// pgx tries every host of a multi-host URL in turn.
+		{"postgres://u:p@localhost:5433,127.0.0.1:5434/db", true},
+		{"postgres://u:p@localhost:5433,goodwin-postgres-sandbox.ctiggowopy8z.us-east-2.rds.amazonaws.com:5432/db", false},
+		{"host=localhost,10.0.6.12 port=5432 dbname=db", false},
+		{"host=/var/run/postgresql dbname=db", true},
 	}
 	for _, c := range cases {
 		if err := CheckLocal(c.url, allowed); (err == nil) != c.ok {
 			t.Errorf("CheckLocal(%q) = %v, want ok=%v", c.url, err, c.ok)
+		}
+	}
+}
+
+// localaws db install goes through Install, which must refuse before it
+// connects anywhere.
+func TestInstallRefusesARemoteFallbackHost(t *testing.T) {
+	_, err := Install(context.Background(), "postgres://u:p@127.0.0.1:1,db.example.com:5432/db?connect_timeout=1", projectFunctions)
+	want := "refusing to install the aws_lambda shim on db.example.com: only local databases (localhost, 127.0.0.1, ::1) are allowed"
+	if err == nil || err.Error() != want {
+		t.Errorf("Install = %v, want %q", err, want)
+	}
+}
+
+func TestRedacted(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"URL", "postgres://goodwin:s3cret@localhost:5433/db?sslmode=disable", "postgres://goodwin:xxxxx@localhost:5433/db?sslmode=disable"},
+		{"URL without a password", "postgresql://goodwin@localhost/db", "postgresql://goodwin@localhost/db"},
+		{"URL with the password in the query", "postgres://localhost/db?password=s3cret&user=goodwin", "postgres://localhost/db?password=xxxxx&user=goodwin"},
+		{"keyword/value", "host=localhost password=s3cret dbname=db", "host=localhost password=xxxxx dbname=db"},
+		{"keyword/value, spaced and quoted", "host=localhost password = 'my s3cret' dbname=db", "host=localhost password = xxxxx dbname=db"},
+		{"keyword/value, escaped quote", `password='a\' b' user=goodwin`, "password=xxxxx user=goodwin"},
+		{"keyword/value, unterminated quote", "user=goodwin password='s3cret dbname=db", "user=goodwin password=xxxxx"},
+		{"keyword/value sslpassword", "host=localhost sslpassword=s3cret", "host=localhost sslpassword=xxxxx"},
+	}
+	for _, c := range cases {
+		if got := Redacted(c.in); got != c.want {
+			t.Errorf("%s: Redacted(%q) = %q, want %q", c.name, c.in, got, c.want)
 		}
 	}
 }
@@ -193,6 +228,11 @@ func TestShimOnPostgres(t *testing.T) {
 		}
 		if got := db.invocations(t); !slices.Equal(got, want) {
 			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+		// Recorded together, in one statement on the drain's connection.
+		var times int
+		if err := db.conn.QueryRow(ctx, `SELECT count(DISTINCT finished_at) FROM localaws.lambda_invocations`).Scan(&times); err != nil || times != 1 {
+			t.Errorf("the unrouted invocations finished at %d different times (%v), want 1", times, err)
 		}
 	})
 
@@ -459,6 +499,227 @@ func TestShimOnPostgres(t *testing.T) {
 	})
 }
 
+func TestBridgeOnPostgres(t *testing.T) {
+	adminURL(t) // skips without a server
+	logx.SetQuiet(true)
+	ctx := context.Background()
+	defer func(d time.Duration) { reconnectDelay = d }(reconnectDelay)
+	reconnectDelay = 100 * time.Millisecond
+
+	t.Run("an invocation queued while localaws was down is skipped when the database comes up after localaws", func(t *testing.T) {
+		db := installedDatabase(t, projectFunctions)
+		db.insert(t, "payment-update-notifications-sandbox:us-east-2", "Event", "pending", "1 day")
+		name := strings.TrimPrefix(mustParseURL(t, db.url).Path, "/")
+		adminExec(t, adminURL(t), "ALTER DATABASE "+name+" ALLOW_CONNECTIONS false")
+		stop := runBridge(t, &Bridge{URL: db.url, Settings: projectFunctions, PendingMaxAge: 15 * time.Minute, Lambda: newManager(t)})
+		defer stop()
+		time.Sleep(300 * time.Millisecond) // the first session fails to connect
+		adminExec(t, adminURL(t), "ALTER DATABASE "+name+" ALLOW_CONNECTIONS true")
+		got := db.settled(t, 1)
+		want := []invocation{{"payment-update-notifications-sandbox:us-east-2", "skipped", "queued while localaws was not running"}}
+		if !slices.Equal(got, want) {
+			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+	})
+
+	t.Run("an invocation a previous localaws left running is marked failed, not run again", func(t *testing.T) {
+		db := installedDatabase(t, projectFunctions)
+		db.insert(t, "payment-update-notifications-sandbox:us-east-2", "Event", "running", "1 minute")
+		stop := runBridge(t, &Bridge{URL: db.url, Settings: projectFunctions, PendingMaxAge: 15 * time.Minute, Lambda: newManager(t)})
+		defer stop()
+		got := db.settled(t, 1)
+		want := []invocation{{"payment-update-notifications-sandbox:us-east-2", "failed", "localaws stopped before the invocation finished; it was not retried"}}
+		if !slices.Equal(got, want) {
+			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+	})
+
+	t.Run("an outcome is recorded after the database drops the connection kept for outcomes", func(t *testing.T) {
+		db := installedDatabase(t, projectFunctions)
+		db.insert(t, "payment-update-notifications-sandbox", "Event", "running", "1 second")
+		db.insert(t, "payment-update-notifications-sandbox", "Event", "running", "1 second")
+		ids := db.ids(t)
+		bridge := &Bridge{URL: db.url, Settings: projectFunctions}
+		t.Cleanup(bridge.stop)
+		bridge.finish(outcome{ids[0], "succeeded", "req-1", ""})
+		// As a database restart would.
+		if _, err := db.conn.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid()`); err != nil {
+			t.Fatal(err)
+		}
+		bridge.finish(outcome{ids[1], "succeeded", "req-2", ""})
+		want := []invocation{
+			{"payment-update-notifications-sandbox", "succeeded", ""},
+			{"payment-update-notifications-sandbox", "succeeded", ""},
+		}
+		if got := db.invocations(t); !slices.Equal(got, want) {
+			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+	})
+
+	nodeFunctions := Settings{
+		AllowedHosts: projectFunctions.AllowedHosts,
+		Functions:    []string{"size-sandbox", "fails-sandbox", "hangs-sandbox"},
+		Environment:  "sandbox",
+	}
+
+	t.Run("a RequestResponse invocation runs with the synchronous limit and is not retried", func(t *testing.T) {
+		manager := newManager(t,
+			lambda.Spec{Name: "size-sandbox", Handler: "handlers.size"},
+			lambda.Spec{Name: "fails-sandbox", Handler: "handlers.fails"})
+		db := installedDatabase(t, nodeFunctions)
+		for _, w := range []struct{ function, invocationType, payload string }{
+			{"size-sandbox", "RequestResponse", jsonString(2 * 1048576)},
+			{"fails-sandbox", "RequestResponse", `{}`},
+			{"fails-sandbox", "Event", `{}`},
+		} {
+			if err := db.write(ctx, w.function, "", w.invocationType, w.payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bridge := &Bridge{URL: db.url, Settings: nodeFunctions, Lambda: manager}
+		if err := bridge.drain(ctx, db.conn); err != nil {
+			t.Fatal(err)
+		}
+		got := db.settled(t, 3)
+		want := []invocation{
+			{"size-sandbox", "succeeded", ""},
+			{"fails-sandbox", "failed", "Error: boom"},
+			{"fails-sandbox", "failed", "Error: boom"},
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+		ids := db.ids(t)
+		if n := attempts(manager, "fails-sandbox", ids[1]); n != 1 {
+			t.Errorf("the failing RequestResponse invocation ran %d times, want 1", n)
+		}
+		if n := attempts(manager, "fails-sandbox", ids[2]); n != 3 {
+			t.Errorf("the failing Event invocation ran %d times, want 3 (Lambda retries an event twice)", n)
+		}
+	})
+
+	t.Run("stopping the bridge marks the invocations still running or waiting to retry failed", func(t *testing.T) {
+		manager := newManagerWith(t, []time.Duration{time.Hour},
+			lambda.Spec{Name: "hangs-sandbox", Handler: "handlers.hangs", Timeout: 5 * time.Minute},
+			lambda.Spec{Name: "fails-sandbox", Handler: "handlers.fails"})
+		db := installedDatabase(t, nodeFunctions)
+		stop := runBridge(t, &Bridge{URL: db.url, Settings: nodeFunctions, PendingMaxAge: 15 * time.Minute, Lambda: manager})
+		for _, w := range []struct{ function, invocationType string }{
+			{"hangs-sandbox", "Event"},
+			{"hangs-sandbox", "RequestResponse"},
+			{"fails-sandbox", "Event"}, // fails once, then waits an hour to retry
+		} {
+			if err := db.write(ctx, w.function, "", w.invocationType, `{}`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		waitFor(t, "every invocation to start, and the failing one to fail once", func() bool {
+			fails := manager.History.List("fails-sandbox", 0, false)
+			return len(manager.History.List("hangs-sandbox", 0, false)) == 2 && len(fails) == 1 && fails[0].Status == "error"
+		})
+		stop()
+		manager.Shutdown() // a late result must not replace what stop recorded
+		time.Sleep(200 * time.Millisecond)
+		got := db.invocations(t)
+		interrupted := "localaws stopped before the invocation finished; it was not retried"
+		want := []invocation{
+			{"hangs-sandbox", "failed", interrupted},
+			{"hangs-sandbox", "failed", interrupted},
+			{"fails-sandbox", "failed", interrupted},
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("invocations = %+v\nwant %+v", got, want)
+		}
+	})
+}
+
+// runBridge runs b until the returned function (also called at cleanup)
+// stops it and waits for Run to return.
+func runBridge(t *testing.T, b *Bridge) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Run(ctx)
+	}()
+	stop := func() {
+		cancel()
+		<-done
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func newManager(t *testing.T, specs ...lambda.Spec) *lambda.Manager {
+	t.Helper()
+	return newManagerWith(t, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}, specs...)
+}
+
+// newManagerWith runs specs' handlers from testdata with real Node processes.
+func newManagerWith(t *testing.T, retryDelays []time.Duration, specs ...lambda.Spec) *lambda.Manager {
+	t.Helper()
+	opts := lambda.Options{DataDir: t.TempDir(), Environment: "sandbox", AsyncRetryDelays: retryDelays}
+	if len(specs) > 0 {
+		node, err := exec.LookPath("node")
+		if err != nil {
+			t.Skip("node is not installed")
+		}
+		opts.Node = node
+	}
+	manager, err := lambda.NewManager(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.Abs("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range specs {
+		spec.TaskRoot = root
+		if spec.Timeout == 0 {
+			spec.Timeout = 10 * time.Second
+		}
+		spec.Env = append(spec.Env, "PATH="+os.Getenv("PATH"), "HOME="+os.Getenv("HOME"))
+		manager.Register(spec)
+	}
+	t.Cleanup(manager.Shutdown)
+	return manager
+}
+
+// attempts counts the times the manager ran invocation id, retries included.
+func attempts(manager *lambda.Manager, function string, id int64) int {
+	source := fmt.Sprintf("postgres trigger (localaws.lambda_invocations #%d)", id)
+	n := 0
+	for _, r := range manager.History.List(function, 0, false) {
+		if r.Source == source || strings.HasPrefix(r.Source, source+", retry ") {
+			n++
+		}
+	}
+	return n
+}
+
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
 // shimDB is a fresh database with the shim installed and a `writes` table
 // whose trigger invokes the function each row names, the way Goodwin's
 // triggers call it on RDS.
@@ -522,6 +783,44 @@ func (db *shimDB) invocations(t *testing.T) []invocation {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// settled waits until n invocations are recorded and none is pending or
+// running, and returns them.
+func (db *shimDB) settled(t *testing.T, n int) []invocation {
+	t.Helper()
+	var got []invocation
+	waitFor(t, fmt.Sprintf("%d settled invocations", n), func() bool {
+		got = db.invocations(t)
+		return len(got) == n && !slices.ContainsFunc(got, func(inv invocation) bool {
+			return inv.status == "pending" || inv.status == "running"
+		})
+	})
+	return got
+}
+
+func (db *shimDB) ids(t *testing.T) []int64 {
+	t.Helper()
+	rows, err := db.conn.Query(context.Background(), `SELECT id FROM localaws.lambda_invocations ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// insert records an invocation as if made age ago (an interval).
+func (db *shimDB) insert(t *testing.T, arn, invocationType, status, age string) {
+	t.Helper()
+	if _, err := db.conn.Exec(context.Background(), `
+		INSERT INTO localaws.lambda_invocations (function_arn, payload, invocation_type, status, created_at, started_at)
+		VALUES ($1, '{}', $2, $3, now() - $4::interval, CASE WHEN $3 = 'running' THEN now() - $4::interval END)`,
+		arn, invocationType, status, age); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // recorded lists each recorded invocation as "<function_arn> <invocation_type>".

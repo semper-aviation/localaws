@@ -8,6 +8,14 @@ import (
 type queueSnapshot struct {
 	Config   QueueConfig `json:"config"`
 	Messages []Message   `json:"messages"`
+	// Dedup keeps a FIFO queue's deduplication window across a restart.
+	Dedup map[string]dedupSnapshot `json:"dedup,omitempty"`
+}
+
+type dedupSnapshot struct {
+	MessageID string    `json:"messageId"`
+	Sequence  string    `json:"sequence"`
+	At        time.Time `json:"at"`
 }
 
 type engineSnapshot struct {
@@ -30,6 +38,12 @@ func (e *Engine) Snapshot() any {
 		qs := queueSnapshot{Config: q.cfg}
 		for _, m := range q.messages {
 			qs.Messages = append(qs.Messages, *m)
+		}
+		for id, entry := range q.dedup {
+			if qs.Dedup == nil {
+				qs.Dedup = map[string]dedupSnapshot{}
+			}
+			qs.Dedup[id] = dedupSnapshot{MessageID: entry.messageID, Sequence: entry.sequence, At: entry.at}
 		}
 		snap.Queues = append(snap.Queues, qs)
 	}
@@ -55,6 +69,12 @@ func (e *Engine) Restore(raw []byte) error {
 		q := e.createLocked(qs.Config)
 		q.messages = nil
 		q.receipts = map[string]*Message{}
+		q.tombstones = map[string]time.Time{}
+		for id, entry := range qs.Dedup {
+			if now.Sub(entry.At) <= dedupWindow {
+				q.dedup[id] = dedupEntry{messageID: entry.MessageID, sequence: entry.Sequence, at: entry.At}
+			}
+		}
 		for i := range qs.Messages {
 			m := qs.Messages[i]
 			if m.ReceiveCount > 0 && m.VisibleAt.After(now) {
@@ -75,6 +95,7 @@ func (e *Engine) Reset() {
 		}
 		q.messages = nil
 		q.receipts = map[string]*Message{}
+		q.tombstones = map[string]time.Time{}
 		q.dedup = map[string]dedupEntry{}
 	}
 	e.mu.Unlock()

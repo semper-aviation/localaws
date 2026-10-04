@@ -111,6 +111,35 @@ func TestSearch(t *testing.T) {
 		}
 	})
 
+	t.Run("compares dates as instants, whether written as ISO 8601 or epoch milliseconds", func(t *testing.T) {
+		api := newCRM(t)
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		for i, id := range []string{"41000000001", "41000000002", "41000000003"} {
+			api.objects["deals"][id].CreatedAt = base.Add(time.Duration(i) * time.Hour)
+		}
+		call(t, api, "PATCH", "/crm/v3/objects/deals/41000000001", `{"properties":{"closedate":"1772323200000"}}`) // 2026-03-01
+		call(t, api, "PATCH", "/crm/v3/objects/deals/41000000002", `{"properties":{"closedate":"2026-01-15"}}`)
+		cases := []struct{ name, filter, want string }{
+			{"createdate after an ISO datetime", `{"propertyName":"createdate","operator":"GTE","value":"2026-01-01T01:00:00Z"}`, "41000000002,41000000003"},
+			{"createdate before an ISO date", `{"propertyName":"createdate","operator":"LT","value":"2026-01-01"}`, ""},
+			{"an epoch-ms closedate after an ISO datetime", `{"propertyName":"closedate","operator":"GT","value":"2026-02-01T00:00:00.000Z"}`, "41000000001"},
+			{"an ISO closedate before epoch ms", `{"propertyName":"closedate","operator":"LT","value":"1769904000000"}`, "41000000002"},
+		}
+		for _, c := range cases {
+			_, out := call(t, api, "POST", "/crm/v3/objects/deals/search", `{"filterGroups":[{"filters":[`+c.filter+`]}]}`)
+			if got := strings.Join(ids(out), ","); got != c.want {
+				t.Errorf("%s: %s, want %s", c.name, got, c.want)
+			}
+		}
+	})
+
+	t.Run("treats a negative after as the first page", func(t *testing.T) {
+		code, out := call(t, api, "POST", "/crm/v3/objects/deals/search", `{"after":"-2"}`)
+		if code != http.StatusOK || len(ids(out)) != 3 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
 	t.Run("without properties returns each type's documented defaults", func(t *testing.T) {
 		api := newCRM(t)
 		call(t, api, "PATCH", "/crm/v3/objects/deals/41000000001", `{"properties":{"quote_request__":"QR-123456"}}`)
@@ -177,6 +206,32 @@ func TestObjects(t *testing.T) {
 			}
 		})
 	}
+
+	pages := []struct{ name, query string }{
+		{"a negative after", "?after=-5"},
+		{"a negative limit", "?limit=-1"},
+		{"a zero limit", "?limit=0"},
+	}
+	for _, c := range pages {
+		t.Run("lists a first page for "+c.name, func(t *testing.T) {
+			code, out := call(t, newCRM(t), "GET", "/crm/v3/objects/deals"+c.query, "")
+			if code != http.StatusOK || len(ids(out)) != 3 || out["paging"] != nil {
+				t.Fatalf("%d %v", code, out)
+			}
+		})
+	}
+
+	t.Run("accepts ids sent as JSON numbers in a batch", func(t *testing.T) {
+		api := newCRM(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/deals/batch/update", `{"inputs":[{"id":41000000002,"properties":{"amount":"1"}}]}`)
+		if code != http.StatusOK || strings.Join(ids(out), ",") != "41000000002" {
+			t.Fatalf("update %d %v", code, out)
+		}
+		code, out = call(t, api, "POST", "/crm/v3/objects/deals/batch/read", `{"inputs":[{"id":41000000002}],"properties":["amount"]}`)
+		if code != http.StatusOK || asJSON(out["results"].([]any)[0].(map[string]any)["properties"].(map[string]any)["amount"]) != `"1"` {
+			t.Fatalf("read %d %v", code, out)
+		}
+	})
 
 	t.Run("an archived object says when it was archived", func(t *testing.T) {
 		api := newCRM(t)
@@ -383,6 +438,56 @@ func TestContacts(t *testing.T) {
 		}
 	})
 
+	t.Run("updating a contact to another contact's email answers 409 and changes nothing", func(t *testing.T) {
+		api := newContacts(t)
+		call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"other@example.com"}}`)
+		code, out := call(t, api, "PATCH", "/crm/v3/objects/contacts/41000000005", `{"properties":{"email":"FLYER@example.com"}}`)
+		if code != http.StatusConflict || out["message"] != "Contact already exists. Existing ID: 41000000004" {
+			t.Fatalf("PATCH %d %v", code, out)
+		}
+		code, out = call(t, api, "POST", "/crm/v3/objects/contacts/batch/update", `{"inputs":[{"id":"41000000005","properties":{"firstname":"Ada"}},{"id":"41000000005","properties":{"email":"flyer@example.com"}}]}`)
+		if code != http.StatusConflict || out["category"] != "CONFLICT" {
+			t.Fatalf("batch update %d %v", code, out)
+		}
+		if got := contactsWith(t, api, "other@example.com"); strings.Join(got, ",") != "41000000005" {
+			t.Fatalf("contacts with the old email %v", got)
+		}
+		if obj, _, _ := api.Get("contacts", "41000000005"); obj.Properties["firstname"] != "" {
+			t.Fatalf("part of a refused batch was written: %v", obj.Properties)
+		}
+	})
+
+	t.Run("a contact can keep its own email in another case", func(t *testing.T) {
+		api := newContacts(t)
+		if code, out := call(t, api, "PATCH", "/crm/v3/objects/contacts/41000000004", `{"properties":{"email":"flyer@example.com","firstname":"Ada"}}`); code != http.StatusOK {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("an upsert by email matches ignoring case instead of creating a duplicate", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts/batch/upsert", `{"inputs":[{"id":"FLYER@example.com","idProperty":"email","properties":{"firstname":"Ada"}}]}`)
+		if code != http.StatusOK || strings.Join(ids(out), ",") != "41000000004" || len(contactsWith(t, api, "flyer@example.com")) != 1 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("an upsert that would create a contact with a taken email answers 409", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts/batch/upsert", `{"inputs":[{"id":"crm-7","idProperty":"external_id","properties":{"email":"flyer@example.com"}}]}`)
+		if code != http.StatusConflict || out["message"] != "Contact already exists. Existing ID: 41000000004" || len(contactsWith(t, api, "flyer@example.com")) != 1 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("an upsert by a new email creates the contact", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts/batch/upsert", `{"inputs":[{"id":"new@example.com","idProperty":"email","properties":{"firstname":"Grace"}}]}`)
+		if code != http.StatusOK || strings.Join(contactsWith(t, api, "new@example.com"), ",") != "41000000005" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
 	t.Run("an archived contact's email can be used again", func(t *testing.T) {
 		api := newContacts(t)
 		call(t, api, "DELETE", "/crm/v3/objects/contacts/41000000004", "")
@@ -454,6 +559,56 @@ func TestAssociations(t *testing.T) {
 			t.Fatalf("%s", got)
 		}
 	})
+
+	t.Run("a target of unknown type is not listed among a defined pair's objects", func(t *testing.T) {
+		api := newCRM(t)
+		// A leg points at its deal (186, known) and its operator company 888
+		// (253, a label localaws.json gives no pair).
+		createLegs(t, api, `{"inputs":[{"properties":{"leg":"1"},"associations":[
+			{"to":{"id":"41000000001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":186}]},
+			{"to":{"id":"888"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":253}]}]}]}`)
+		_, deals := call(t, api, "GET", "/crm/v4/objects/p51409086_flight_legs/41000000004/associations/deals", "")
+		if asJSON(deals["results"]) != `[{"associationTypes":[{"category":"USER_DEFINED","label":null,"typeId":186}],"toObjectId":41000000001}]` {
+			t.Fatalf("the leg's deals %s", asJSON(deals["results"]))
+		}
+		if got := associationTypes(t, api, "p51409086_flight_legs", "41000000004", "companies", 888); got != `[{"category":"USER_DEFINED","label":"Operator","typeId":253}]` {
+			t.Fatalf("the leg's companies %q", got)
+		}
+	})
+
+	t.Run("a malformed association body is refused and keeps the labels", func(t *testing.T) {
+		api := newCompany(t)
+		call(t, api, "POST", "/crm/v4/associations/deal/company/batch/create", operatorOfDeal)
+		for _, body := range []string{`{"associationTypeId":5}`, `null`, ``} {
+			code, out := call(t, api, "PUT", "/crm/v4/objects/deals/41000000001/associations/companies/41000000004", body)
+			if code != http.StatusBadRequest || out["category"] != "VALIDATION_ERROR" {
+				t.Errorf("%q: %d %v", body, code, out)
+			}
+		}
+		if got := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004); got != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":341},{"category":"USER_DEFINED","label":"Operator","typeId":289}]` {
+			t.Fatalf("%s", got)
+		}
+	})
+
+	archives := []struct{ name, method, path, body string }{
+		{"archiving the company", "DELETE", "/crm/v3/objects/companies/41000000004", ""},
+		{"archiving the deal", "DELETE", "/crm/v3/objects/deals/41000000001", ""},
+		{"a batch archive of the company", "POST", "/crm/v3/objects/companies/batch/archive", `{"inputs":[{"id":"41000000004"}]}`},
+	}
+	for _, c := range archives {
+		t.Run(c.name+" removes its associations from both sides", func(t *testing.T) {
+			api := newCompany(t)
+			call(t, api, "POST", "/crm/v4/associations/deal/company/batch/create", operatorOfDeal)
+			if code, out := call(t, api, c.method, c.path, c.body); code != http.StatusNoContent {
+				t.Fatalf("%d %v", code, out)
+			}
+			fromDeal := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004)
+			fromCompany := associationTypes(t, api, "companies", "41000000004", "deals", 41000000001)
+			if fromDeal != "" || fromCompany != "" || len(api.associations) != 0 {
+				t.Fatalf("from the deal %q, from the company %q, %d stored", fromDeal, fromCompany, len(api.associations))
+			}
+		})
+	}
 
 	t.Run("a labelled association also carries the pair's unlabelled type, from both sides", func(t *testing.T) {
 		api := newCompany(t)

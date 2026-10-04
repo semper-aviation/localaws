@@ -1,6 +1,9 @@
 package server
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/semper-aviation/localaws/internal/config"
@@ -102,5 +105,60 @@ func TestMissingDefaults(t *testing.T) {
 	got := MissingDefaults(local, map[string]string{"STRIPE_API_KEY": "sk_test_real", "SLACK_API_KEY": ""})
 	if len(got) != 1 || got[0].Key != "SLACK_API_KEY" {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// Functions see a replay variable as the local proxy, so the guard used to
+// check that and miss the production upstream the proxy forwards to.
+func TestGuardChecksReplayUpstreams(t *testing.T) {
+	cases := []struct {
+		name       string
+		configure  func(*config.Local)
+		remembered string
+		refused    bool
+	}{
+		{"an upstream in localaws.json", func(l *config.Local) {
+			l.Replay = map[string]config.ReplayService{"INCREASE_API_URL": {Upstream: "https://api.increase.com"}}
+		}, "", true},
+		{"an upstream remembered from an earlier run", func(l *config.Local) {
+			l.Replay = map[string]config.ReplayService{"INCREASE_API_URL": {}}
+		}, `{"INCREASE_API_URL": "https://api.increase.com"}`, true},
+		{"an upstream from the env files", func(l *config.Local) {
+			_ = os.WriteFile(filepath.Join(l.DataDir, "app.env"), []byte("PLAID_API_URL=https://production.plaid.com\n"), 0o644)
+			l.RepoRoot, l.EnvFiles = l.DataDir, []string{"app.env"}
+			l.Replay = map[string]config.ReplayService{"PLAID_API_URL": {}}
+		}, "", true},
+		{"a waived rule", func(l *config.Local) {
+			l.Replay = map[string]config.ReplayService{"INCREASE_API_URL": {Upstream: "https://api.increase.com"}}
+			l.Guard.Allow = []string{"increase-production"}
+		}, "", false},
+		{"a sandbox upstream", func(l *config.Local) {
+			l.Replay = map[string]config.ReplayService{"INCREASE_API_URL": {Upstream: "https://sandbox.increase.com"}}
+		}, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := newTestServer(t, func(l *config.Local) {
+				if c.remembered != "" {
+					_ = os.MkdirAll(filepath.Dir(UpstreamsFile(l)), 0o755)
+					_ = os.WriteFile(UpstreamsFile(l), []byte(c.remembered), 0o644)
+				}
+				c.configure(l)
+			})
+			// doctor reports a guard refusal by the word "production".
+			if refused := err != nil && strings.Contains(err.Error(), "production"); refused != c.refused {
+				t.Fatalf("refused = %v, want %v: %v", refused, c.refused, err)
+			}
+		})
+	}
+}
+
+func TestUnknownGuardWaiverIsRefused(t *testing.T) {
+	_, err := newTestServer(t, func(l *config.Local) { l.Guard.Allow = []string{"database-not-locl"} })
+	if err == nil || !strings.Contains(err.Error(), "database-not-locl") {
+		t.Fatalf("err = %v, want the unknown rule named", err)
+	}
+	if _, err := newTestServer(t, func(l *config.Local) { l.Guard.Allow = []string{"database-not-local"} }); err != nil {
+		t.Fatal(err)
 	}
 }

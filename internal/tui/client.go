@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,37 @@ const (
 type client struct {
 	base string
 	http *http.Client
+	// dataDir is where this config keeps its state ("" skips the check).
+	dataDir string
+}
+
+// foreign reports whether st is another checkout's server: one that keeps
+// its state somewhere other than this config's data directory.
+func (c *client) foreign(st *serverStatus) bool {
+	return c.dataDir != "" && st != nil && st.DataDir != "" && !samePath(st.DataDir, c.dataDir)
+}
+
+// checkOwner refuses to change another checkout's server. When the status
+// cannot be read the action goes ahead and reports the error itself.
+func (c *client) checkOwner() error {
+	if c.dataDir == "" {
+		return nil
+	}
+	st, err := c.status()
+	if err != nil || !c.foreign(st) {
+		return nil
+	}
+	return fmt.Errorf("not changing the localaws at %s: it belongs to another checkout (its state is in %s)", c.base, st.DataDir)
+}
+
+// samePath compares two directories, following symlinks.
+func samePath(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }
 
 func newClient(base string) *client {
@@ -51,7 +83,7 @@ func (c *client) call(method, path string, body, out any, timeout time.Duration)
 	if err != nil {
 		return err
 	}
-	if body != nil {
+	if body != nil || method == http.MethodPost { // the server refuses a POST without it
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := c.http.Do(req)

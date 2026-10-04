@@ -4,7 +4,9 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -22,20 +24,39 @@ type Response struct {
 	Body   json.RawMessage `json:"body,omitempty"`
 }
 
+// CheckStatus reports whether a hook may answer status (0 means the
+// default). A 1xx is informational, never a final answer.
+func CheckStatus(status int) error {
+	if status != 0 && (status < 200 || status > 599) {
+		return fmt.Errorf("status %d must be 200-599", status)
+	}
+	return nil
+}
+
 // API serves /_hooks/<name>/<path>.
 type API struct {
 	Outbox *outbox.Store
 
-	mu        sync.Mutex
-	responses map[string]Response
-	OnChange  func()
+	mu sync.Mutex
+	// configured comes from localaws.json; overrides are set at runtime
+	// (`hooks respond`), persisted, and win over it.
+	configured map[string]Response
+	overrides  map[string]Response
+	OnChange   func()
 }
 
-// New returns a catcher with configured responses (by hook name).
+// New returns a catcher with configured responses (by hook name). A
+// response with a body and no status answers 200 with that body.
 func New(store *outbox.Store, responses map[string]Response) *API {
-	a := &API{Outbox: store, responses: map[string]Response{}}
+	a := &API{Outbox: store, configured: map[string]Response{}, overrides: map[string]Response{}}
 	for name, r := range responses {
-		a.responses[name] = r
+		if r.Status == 0 && len(r.Body) == 0 {
+			continue
+		}
+		if r.Status == 0 {
+			r.Status = http.StatusOK
+		}
+		a.configured[name] = r
 	}
 	return a
 }
@@ -88,32 +109,55 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (a *API) Response(name string) Response {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if r, ok := a.responses[name]; ok && r.Status != 0 {
+	if r, ok := a.overrides[name]; ok {
+		return r
+	}
+	if r, ok := a.configured[name]; ok {
 		return r
 	}
 	return Response{Status: http.StatusOK}
 }
 
-// SetResponse changes what a hook answers; status 0 restores the default.
-func (a *API) SetResponse(name string, r Response) {
+// SetResponse changes what a hook answers; status 0 restores the
+// configured answer (or the default).
+func (a *API) SetResponse(name string, r Response) error {
+	if err := CheckStatus(r.Status); err != nil {
+		return err
+	}
 	a.mu.Lock()
-	if r.Status == 0 {
-		delete(a.responses, name)
+	if r.Status == 0 || same(r, a.configured[name]) {
+		delete(a.overrides, name)
 	} else {
-		a.responses[name] = r
+		a.overrides[name] = r
 	}
 	a.mu.Unlock()
 	if a.OnChange != nil {
 		a.OnChange()
 	}
+	return nil
 }
 
-// Responses lists configured responses.
+// same compares responses, ignoring how the body JSON is spaced.
+func same(x, y Response) bool {
+	if x.Status != y.Status {
+		return false
+	}
+	var bx, by bytes.Buffer
+	if json.Compact(&bx, x.Body) != nil || json.Compact(&by, y.Body) != nil {
+		return bytes.Equal(x.Body, y.Body)
+	}
+	return bytes.Equal(bx.Bytes(), by.Bytes())
+}
+
+// Responses lists what each hook with a configured or set answer answers.
 func (a *API) Responses() map[string]Response {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	out := map[string]Response{}
-	for k, v := range a.responses {
+	for k, v := range a.configured {
+		out[k] = v
+	}
+	for k, v := range a.overrides {
 		out[k] = v
 	}
 	return out
@@ -136,10 +180,20 @@ func (a *API) Names() []string {
 	return out
 }
 
-// Snapshot persists runtime response overrides.
-func (a *API) Snapshot() any { return a.Responses() }
+// Snapshot persists runtime response overrides (only those).
+func (a *API) Snapshot() any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := map[string]Response{}
+	for k, v := range a.overrides {
+		out[k] = v
+	}
+	return out
+}
 
-// Restore loads overrides saved by Snapshot.
+// Restore applies overrides saved by Snapshot over the configured
+// responses. An entry equal to the configured answer is dropped: snapshots
+// from before overrides were kept apart hold the configured ones too.
 func (a *API) Restore(raw []byte) error {
 	var saved map[string]Response
 	if err := json.Unmarshal(raw, &saved); err != nil {
@@ -147,16 +201,19 @@ func (a *API) Restore(raw []byte) error {
 	}
 	a.mu.Lock()
 	for k, v := range saved {
-		a.responses[k] = v
+		if v.Status == 0 || CheckStatus(v.Status) != nil || same(v, a.configured[k]) {
+			continue
+		}
+		a.overrides[k] = v
 	}
 	a.mu.Unlock()
 	return nil
 }
 
-// Reset clears overrides.
+// Reset clears overrides; the configured responses stay.
 func (a *API) Reset() {
 	a.mu.Lock()
-	a.responses = map[string]Response{}
+	a.overrides = map[string]Response{}
 	a.mu.Unlock()
 	if a.OnChange != nil {
 		a.OnChange()

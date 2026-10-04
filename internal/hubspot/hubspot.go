@@ -203,7 +203,7 @@ func (f *flexID) UnmarshalJSON(raw []byte) error {
 }
 
 type input struct {
-	ID           string         `json:"id"`
+	ID           flexID         `json:"id"`
 	IDProperty   string         `json:"idProperty"`
 	Properties   map[string]any `json:"properties"`
 	Associations []struct {
@@ -250,8 +250,13 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, batchResponse(started, []map[string]any{result}))
 	case reAssocPut.MatchString(path) && r.Method == http.MethodPut:
 		m := reAssocPut.FindStringSubmatch(path)
+		// The body replaces the labels, so one that is not a list of
+		// association types must not be read as "none".
 		var types []AssociationType
-		_ = json.Unmarshal(body, &types)
+		if err := json.Unmarshal(body, &types); err != nil || types == nil {
+			validation(w, "The request body must be a list of association types.")
+			return
+		}
 		a.mu.Lock()
 		a.associateLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], types, true)
 		result := a.labelsBetweenLocked(m[1], m[2], m[3], m[4])
@@ -295,16 +300,17 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, typ, id string, bod
 			validation(w, err.Error())
 			return
 		}
-		if apiErr := a.checkProperties(typ, []input{in}); apiErr != nil {
+		in.ID = flexID(id)
+		objs, apiErr := a.updateAll(typ, []input{in}, idProperty, false)
+		if apiErr != nil {
 			apiErr.write(w)
 			return
 		}
-		obj, ok := a.update(typ, id, idProperty, in.Properties)
-		if !ok {
+		if objs[0] == nil {
 			writeError(w, http.StatusNotFound, "OBJECT_NOT_FOUND", "Object not found.  objectId are usually numeric.")
 			return
 		}
-		writeJSON(w, http.StatusOK, a.view(obj, nil))
+		writeJSON(w, http.StatusOK, a.view(objs[0], nil))
 	case http.MethodDelete:
 		a.archive(typ, id)
 		w.WriteHeader(http.StatusNoContent)
@@ -329,6 +335,7 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 	}
 	started := now()
 	results := []map[string]any{}
+	var missing []string
 	switch op {
 	case "create":
 		objs, apiErr := a.createAll(typ, req.Inputs)
@@ -342,38 +349,30 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 		writeJSON(w, http.StatusCreated, batchResponse(started, results))
 		return
 	case "update", "upsert":
-		// HubSpot refuses the whole batch when any value is invalid.
-		if apiErr := a.checkProperties(typ, req.Inputs); apiErr != nil {
+		objs, apiErr := a.updateAll(typ, req.Inputs, req.IDProperty, op == "upsert")
+		if apiErr != nil {
 			apiErr.write(w)
 			return
 		}
-	}
-	var missing []string
-	for _, in := range req.Inputs {
-		switch op {
-		case "update", "upsert":
-			idProp := in.IDProperty
-			if idProp == "" {
-				idProp = req.IDProperty
-			}
-			obj, ok := a.update(typ, in.ID, idProp, in.Properties)
-			if !ok && op == "upsert" {
-				obj, ok = a.create(typ, upsertInput(in, idProp)), true
-			}
-			if !ok {
-				missing = append(missing, in.ID)
+		for i, obj := range objs {
+			if obj == nil {
+				missing = append(missing, string(req.Inputs[i].ID))
 				continue
 			}
 			results = append(results, a.view(obj, nil))
+		}
+	}
+	for _, in := range req.Inputs {
+		switch op {
 		case "read":
-			obj, ok := a.read(typ, in.ID, req.IDProperty, false)
+			obj, ok := a.read(typ, string(in.ID), req.IDProperty, false)
 			if !ok {
-				missing = append(missing, in.ID)
+				missing = append(missing, string(in.ID))
 				continue
 			}
 			results = append(results, a.view(obj, splitList(req.Properties)))
 		case "archive":
-			a.archive(typ, in.ID)
+			a.archive(typ, string(in.ID))
 		}
 	}
 	if op == "archive" {
@@ -407,7 +406,7 @@ func upsertInput(in input, idProperty string) input {
 	for k, v := range in.Properties {
 		props[k] = v
 	}
-	props[idProperty] = in.ID
+	props[idProperty] = string(in.ID)
 	in.ID, in.Properties = "", props
 	return in
 }
@@ -447,7 +446,7 @@ func (a *API) create(typ string, in input) *Object {
 }
 
 func (a *API) createLocked(typ string, in input) *Object {
-	id := in.ID
+	id := string(in.ID)
 	if id == "" {
 		id = strconv.FormatInt(a.nextID, 10)
 		a.nextID++
@@ -472,6 +471,59 @@ func (a *API) newObjectLocked(typ, id string) *Object {
 		a.nextID = n + 1
 	}
 	return obj
+}
+
+// updateAll updates (or, for an upsert, creates) every input, or none: HubSpot
+// refuses a whole batch when a value is invalid or a contact would take a
+// live contact's email. The objects come back in input order, nil where an
+// update found nothing. It holds the lock throughout, so an upsert cannot
+// race another request into creating the same contact twice.
+func (a *API) updateAll(typ string, inputs []input, idProperty string, upsert bool) ([]*Object, *apiError) {
+	if apiErr := a.checkProperties(typ, inputs); apiErr != nil {
+		return nil, apiErr
+	}
+	idProps := make([]string, len(inputs))
+	targets := make([]*Object, len(inputs))
+	a.mu.Lock()
+	for i, in := range inputs {
+		idProps[i] = in.IDProperty
+		if idProps[i] == "" {
+			idProps[i] = idProperty
+		}
+		targets[i], _ = a.findLocked(typ, string(in.ID), idProps[i], false)
+	}
+	if typ == "contacts" {
+		if apiErr := a.checkContactEmailsLocked(inputs, idProps, targets, upsert); apiErr != nil {
+			a.mu.Unlock()
+			return nil, apiErr
+		}
+	}
+	objs := make([]*Object, len(inputs))
+	var created []*Object
+	for i, in := range inputs {
+		obj := targets[i]
+		if obj == nil {
+			obj, _ = a.findOrSeedLocked(typ, string(in.ID), idProps[i], "updated")
+		}
+		if obj == nil && upsert {
+			obj = a.createLocked(typ, upsertInput(in, idProps[i]))
+			created = append(created, obj)
+			objs[i] = obj
+			continue
+		}
+		if obj == nil {
+			continue
+		}
+		setProperties(obj, in.Properties)
+		obj.UpdatedAt = time.Now().UTC()
+		objs[i] = obj
+	}
+	a.mu.Unlock()
+	a.changed()
+	for _, obj := range created {
+		logx.Printf("hubspot", "created %s %s", typ, obj.ID)
+	}
+	return objs, nil
 }
 
 func (a *API) update(typ, id, idProperty string, props map[string]any) (*Object, bool) {
@@ -523,11 +575,25 @@ func (a *API) findOrSeedLocked(typ, id, idProperty, verb string) (obj *Object, s
 	return a.newObjectLocked(typ, id), true
 }
 
+// archive deletes an object and, as HubSpot does, its associations, from
+// both sides.
 func (a *API) archive(typ, id string) {
 	a.mu.Lock()
 	if obj, ok := a.objects[typ][id]; ok && !obj.Archived {
 		t := time.Now().UTC()
 		obj.Archived, obj.ArchivedAt, obj.UpdatedAt = true, &t, t
+		kept := a.associations[:0]
+		for _, assoc := range a.associations {
+			target := assoc.ToType
+			if target == "" {
+				target = a.typeOfLocked(assoc.ToID)
+			}
+			if (assoc.FromType == typ && assoc.FromID == id) || (assoc.ToID == id && target == typ) {
+				continue
+			}
+			kept = append(kept, assoc)
+		}
+		a.associations = kept
 	}
 	a.mu.Unlock()
 	a.changed()
@@ -542,7 +608,9 @@ func (a *API) find(typ, id, idProperty string, archived bool) (*Object, bool) {
 func (a *API) findLocked(typ, id, idProperty string, archived bool) (*Object, bool) {
 	if idProperty != "" && idProperty != "hs_object_id" {
 		for _, obj := range a.objects[typ] {
-			if obj.Properties[idProperty] == id && obj.Archived == archived {
+			value := obj.Properties[idProperty]
+			// HubSpot matches emails ignoring case.
+			if (value == id || (idProperty == "email" && value != "" && normalizeEmail(value) == normalizeEmail(id))) && obj.Archived == archived {
 				return obj, true
 			}
 		}
@@ -580,6 +648,39 @@ func (a *API) checkNewContactsLocked(inputs []input) *apiError {
 			continue
 		}
 		if id, ok := existing[email]; ok {
+			return &apiError{status: http.StatusConflict, category: "CONFLICT", message: "Contact already exists. Existing ID: " + id}
+		}
+		if inBatch[email] {
+			message := fmt.Sprintf("Duplicate IDs found in batch input: [%s]. IDs must be unique", email)
+			return &apiError{status: http.StatusBadRequest, category: "VALIDATION_ERROR", message: message,
+				details: []errorDetail{{Message: message, Context: map[string][]string{"ids": {email}}}}}
+		}
+		inBatch[email] = true
+	}
+	return nil
+}
+
+// checkContactEmailsLocked refuses updates that would give a contact the
+// email of another live contact, as checkNewContactsLocked does for creates.
+// targets are the contacts the inputs update (nil for one an upsert creates).
+func (a *API) checkContactEmailsLocked(inputs []input, idProps []string, targets []*Object, upsert bool) *apiError {
+	owner := map[string]string{}
+	for _, obj := range a.objects["contacts"] {
+		if email := normalizeEmail(obj.Properties["email"]); email != "" && !obj.Archived {
+			owner[email] = obj.ID
+		}
+	}
+	inBatch := map[string]bool{}
+	for i, in := range inputs {
+		raw, set := in.Properties["email"]
+		email := normalizeEmail(stringify(raw))
+		if !set && upsert && targets[i] == nil && idProps[i] == "email" {
+			email = normalizeEmail(string(in.ID)) // the contact the upsert creates
+		}
+		if email == "" {
+			continue
+		}
+		if id, ok := owner[email]; ok && (targets[i] == nil || targets[i].ID != id) {
 			return &apiError{status: http.StatusConflict, category: "CONFLICT", message: "Contact already exists. Existing ID: " + id}
 		}
 		if inBatch[email] {
@@ -799,24 +900,42 @@ func (a *API) targetTypeLocked(fromType, toID string, types []AssociationType) s
 
 // linksLocked reports whether assoc joins (typ, id) to (otherType, otherID),
 // and whether it was made from the other side. An empty otherID matches any
-// object, and a target of unknown type matches any type.
+// object.
 func (a *API) linksLocked(assoc *Association, typ, id, otherType, otherID string) (match, reversed bool) {
 	target := assoc.ToType
 	if target == "" {
 		target = a.typeOfLocked(assoc.ToID)
 	}
-	if assoc.FromType == typ && assoc.FromID == id && sameType(target, otherType) && (otherID == "" || assoc.ToID == otherID) {
+	if assoc.FromType == typ && assoc.FromID == id && (otherID == "" || assoc.ToID == otherID) && a.targetMayBeLocked(assoc, target, otherType, otherID != "") {
 		return true, false
 	}
-	if assoc.FromType == otherType && assoc.ToID == id && sameType(target, typ) && (otherID == "" || assoc.FromID == otherID) {
+	if assoc.FromType == otherType && assoc.ToID == id && (otherID == "" || assoc.FromID == otherID) && a.targetMayBeLocked(assoc, target, typ, true) {
 		return true, true
 	}
 	return false, false
 }
 
-func sameType(a, b string) bool { return a == "" || b == "" || a == b }
+// targetMayBeLocked reports whether assoc's target, of type target ("" when
+// unknown), can be of type want ("" for any). A call naming the target's id
+// may be about a target of unknown type, whatever type it says; a listing
+// gets one only for a pair HubSpot (or localaws.json) defines no types for,
+// so it never shows up among a deal's contacts, say.
+func (a *API) targetMayBeLocked(assoc *Association, target, want string, named bool) bool {
+	switch {
+	case want == "":
+		return true
+	case target != "":
+		return target == want
+	case named:
+		return true
+	}
+	_, defined := a.defaults[pair{assoc.FromType, want}]
+	return !defined
+}
 
-// learnType records an association's target type once a call names it.
+// learnType records an association's target type once a call naming both
+// objects and their types (an associate or a removal) matches it. Listings
+// never teach it: they do not match an unknown target to a defined pair.
 func learnType(assoc *Association, reversed bool, fromType, toType string) {
 	if assoc.ToType != "" {
 		return
@@ -1000,6 +1119,9 @@ func (a *API) linksFromLocked(typ, id, toType string) []link {
 		if reversed {
 			other, types = assoc.FromID, a.invert(assoc.Types)
 		}
+		if obj, ok := a.objects[toType][other]; ok && obj.Archived {
+			continue // left from before archiving dropped associations
+		}
 		if assoc.ToType == "" { // stored before its pair, so its unlabelled type, was known
 			types = a.withDefault(types, pair{typ, toType})
 		}
@@ -1075,7 +1197,10 @@ func (a *API) associationPage(w http.ResponseWriter, r *http.Request, fromType, 
 
 func (a *API) list(w http.ResponseWriter, r *http.Request, typ string) {
 	limit := atoiDefault(r.URL.Query().Get("limit"), 10)
-	after := atoiDefault(r.URL.Query().Get("after"), 0)
+	if limit < 1 {
+		limit = 10
+	}
+	after := max(atoiDefault(r.URL.Query().Get("after"), 0), 0)
 	a.mu.Lock()
 	all := a.sortedLocked(typ, nil)
 	a.mu.Unlock()
@@ -1129,7 +1254,7 @@ func (a *API) Get(typ, id string) (Object, []Association, bool) {
 func (a *API) Put(typ, id string, props map[string]any) Object {
 	typ = normalizeType(typ)
 	if _, ok := a.find(typ, id, "", false); !ok {
-		return copyObject(a.create(typ, input{ID: id, Properties: props}))
+		return copyObject(a.create(typ, input{ID: flexID(id), Properties: props}))
 	}
 	obj, _ := a.update(typ, id, "", props)
 	return copyObject(obj)
@@ -1227,7 +1352,7 @@ func (a *API) search(w http.ResponseWriter, typ string, body []byte) {
 			afterStr = strconv.Itoa(n)
 		}
 	}
-	after := atoiDefault(afterStr, 0)
+	after := max(atoiDefault(afterStr, 0), 0)
 	if after >= maxSearchResults {
 		validation(w, fmt.Sprintf("Search results are limited to %d; after %d pages beyond them.", maxSearchResults, after))
 		return
@@ -1304,11 +1429,10 @@ func checkFilterGroups(groups []filterGroup) string {
 	return ""
 }
 
+// page answers one page; after and limit are at least 0 and 1.
 func (a *API) page(w http.ResponseWriter, objs []*Object, after, limit int, props []string, withTotal bool) {
-	if after > len(objs) {
-		after = len(objs)
-	}
-	end := min(after+limit, len(objs))
+	after = min(after, len(objs))
+	end := after + min(limit, len(objs)-after)
 	results := make([]map[string]any, 0, end-after)
 	for _, obj := range objs[after:end] {
 		results = append(results, a.view(obj, props))
@@ -1398,12 +1522,13 @@ func isSystemProperty(name string) bool {
 	return false
 }
 
-// compare orders numerically when both sides are numbers (dates are epoch
-// milliseconds in filters), otherwise as text, ignoring case unless exact.
+// compare orders numerically when both sides are numbers or dates (a date
+// counts as its epoch milliseconds, which is how filters and the timestamp
+// properties give them), otherwise as text, ignoring case unless exact.
 func compare(a, b string, exact bool) int {
-	x, errA := strconv.ParseFloat(a, 64)
-	y, errB := strconv.ParseFloat(b, 64)
-	if errA == nil && errB == nil {
+	x, okA := asNumber(a)
+	y, okB := asNumber(b)
+	if okA && okB {
 		switch {
 		case x < y:
 			return -1
@@ -1412,15 +1537,24 @@ func compare(a, b string, exact bool) int {
 		}
 		return 0
 	}
-	if ta, err := time.Parse(time.RFC3339, a); err == nil {
-		if tb, err := time.Parse(time.RFC3339, b); err == nil {
-			return ta.Compare(tb)
-		}
-	}
 	if exact {
 		return strings.Compare(a, b)
 	}
 	return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+}
+
+// asNumber reads a number, or a date or datetime (ISO 8601, as HubSpot
+// stores date properties) as epoch milliseconds.
+func asNumber(s string) (float64, bool) {
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f, true
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return float64(t.UnixMilli()), true
+		}
+	}
+	return 0, false
 }
 
 // matches applies one filter. Values match ignoring case, except that an

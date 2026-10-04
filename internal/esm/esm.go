@@ -144,18 +144,26 @@ func (p *Poller) deliver(ctx context.Context, m Mapping, batch []sqs.Delivery) {
 	// Lambda puts no more records in one event than fit a synchronous
 	// invocation's payload; the rest go in the next.
 	// https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-configure.html
+	cfg, _ := p.Engine.Config(m.Queue)
 	for start := 0; start < len(records); {
 		end, size := start+1, eventOverhead+len(records[start])
 		for end < len(records) && size+1+len(records[end]) <= lambda.MaxSyncPayloadBytes {
 			size += 1 + len(records[end])
 			end++
 		}
-		p.invoke(ctx, m, batch[start:end], records[start:end])
+		if !p.invoke(ctx, m, batch[start:end], records[start:end]) && cfg.Fifo && end < len(records) {
+			// A FIFO queue keeps a message group in order, so nothing after a
+			// failure may run before it does: the rest wait for the retry.
+			p.retryLater(m, batch[end:])
+			return
+		}
 		start = end
 	}
 }
 
-func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, records [][]byte) {
+// invoke runs one event and deletes what succeeded; it reports whether every
+// record did.
+func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, records [][]byte) bool {
 	payload := append(append([]byte(`{"Records":[`), bytes.Join(records, []byte(","))...), "]}"...)
 	source := "sqs " + m.Queue
 	if len(batch) == 1 {
@@ -167,11 +175,11 @@ func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, re
 	if err != nil {
 		logx.Errorf("sqs→"+m.Function, "%v", err)
 		p.retryLater(m, batch)
-		return
+		return false
 	}
 	if res.Failed() {
 		p.retryLater(m, batch)
-		return
+		return false
 	}
 
 	var failedIDs map[string]bool
@@ -180,7 +188,7 @@ func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, re
 		if failedIDs, ok = batchItemFailures(res.Payload, batch); !ok {
 			logx.Warnf(m.Function, "returned a batchItemFailures entry with an empty, missing or unknown itemIdentifier; Lambda fails the whole batch")
 			p.retryLater(m, batch)
-			return
+			return false
 		}
 	} else if n := listedFailures(res.Payload); n > 0 {
 		logx.Warnf(m.Function, "returned batchItemFailures for %d record(s), but its event source mapping does not enable ReportBatchItemFailures. "+
@@ -197,6 +205,7 @@ func (p *Poller) invoke(ctx context.Context, m Mapping, batch []sqs.Delivery, re
 	if len(retry) > 0 {
 		p.retryLater(m, retry)
 	}
+	return len(retry) == 0
 }
 
 // retryLater leaves failed messages for the queue's redrive policy to count.

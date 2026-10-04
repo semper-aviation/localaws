@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,7 +11,9 @@ import (
 	"time"
 
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/hubspot"
+	"github.com/semper-aviation/localaws/internal/server"
 	"github.com/semper-aviation/localaws/internal/webhooks"
 )
 
@@ -68,11 +68,11 @@ func (c *client) hooks(args []string) error {
 		})
 	}
 	if args[0] != "respond" || len(args) < 3 {
-		return errors.New("usage: localaws hooks ls | respond <name> <status> [json-body]")
+		return errors.New("usage: localaws hooks ls | respond <name> <status> [json-body]  (status 0: back to the configured answer)")
 	}
 	status, err := strconv.Atoi(args[2])
-	if err != nil {
-		return fmt.Errorf("status must be a number: %w", err)
+	if err != nil || hooks.CheckStatus(status) != nil {
+		return fmt.Errorf("status must be an HTTP status from 200 to 599, or 0 for the configured answer, not %q", args[2])
 	}
 	req := map[string]any{"name": args[1], "status": status}
 	if len(args) > 3 {
@@ -291,16 +291,10 @@ func (c *client) reset(local *config.Local, args []string) error {
 		fmt.Printf("reset %s\n", component)
 		return nil
 	}
-	if !strings.Contains(err.Error(), "is not running") {
+	if !errors.Is(err, errNotRunning) {
 		return err
 	}
-	dir := filepath.Join(local.DataDir, "state")
-	if component == "all" {
-		if err := os.RemoveAll(dir); err != nil {
-			return err
-		}
-		_ = os.RemoveAll(filepath.Join(local.DataDir, "replay"))
-	} else if err := os.Remove(filepath.Join(dir, component+".json")); err != nil && !os.IsNotExist(err) {
+	if err := server.ResetOffline(local, component); err != nil {
 		return err
 	}
 	fmt.Printf("reset %s (localaws was not running; removed its saved state)\n", component)

@@ -36,8 +36,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.createMessage(w, r, messagesPath.FindStringSubmatch(r.URL.Path)[1])
 	case r.Method == http.MethodGet && messagePath.MatchString(r.URL.Path):
 		m := messagePath.FindStringSubmatch(r.URL.Path)
-		item, ok := a.Outbox.Find(outbox.SMS, m[2])
-		if !ok {
+		// A message is found by its own SID, and only under its account.
+		item, ok := a.Outbox.Find(outbox.SMS, m[2], "sid")
+		if !ok || !strings.HasPrefix(m[2], "SM") || item.Meta["accountSid"] != m[1] {
 			notFound(w, r)
 			return
 		}
@@ -70,8 +71,8 @@ func (a *API) createMessage(w http.ResponseWriter, r *http.Request, account stri
 		twilioError(w, http.StatusBadRequest, 21603, "A 'From' or 'MessagingServiceSid' parameter is required to send a message")
 		return
 	}
-	e164, invalid := normalize(to, "US")
-	if invalid != "" {
+	e164 := sendable(to)
+	if e164 == "" {
 		twilioError(w, http.StatusBadRequest, 21211, fmt.Sprintf("Invalid 'To' Phone Number: %s", to))
 		return
 	}
@@ -213,71 +214,38 @@ func messageResource(item outbox.Item) map[string]any {
 	}
 }
 
-// normalize turns a number into E.164 the way Twilio does for the common
-// cases, or names the Lookup v2 validation error. North American numbers
-// need ten digits whose area code and exchange start 2-9.
-func normalize(raw, country string) (string, string) {
-	if regexp.MustCompile(`[A-Za-z]`).MatchString(raw) {
-		return "", "NOT_A_NUMBER"
-	}
-	digits := regexp.MustCompile(`\D`).ReplaceAllString(raw, "")
+// sendable is the E.164 number Twilio sends to, or "" when it would answer
+// 21211. A number in a country Lookup here has no plan for is still sent to
+// when it is E.164 of a plausible length: Twilio routes every country.
+func sendable(to string) string {
+	n := parseNumber(to, "US")
 	switch {
-	case strings.HasPrefix(strings.TrimSpace(raw), "+"):
-	case country == "US" || country == "CA":
-		switch {
-		case len(digits) < 10:
-			return "", "TOO_SHORT"
-		case len(digits) == 10:
-			digits = "1" + digits
-		case len(digits) > 11 || digits[0] != '1':
-			return "", "TOO_LONG"
-		}
-	default:
-		if len(digits) < 6 {
-			return "", "TOO_SHORT"
-		}
-		if len(digits) > 14 {
-			return "", "TOO_LONG"
-		}
-		return "+" + digits, ""
+	case n.problem == "":
+		return n.e164
+	case n.problem == "INVALID_COUNTRY_CODE" && n.international && len(n.digits) >= 8 && len(n.digits) <= 15:
+		return "+" + n.digits
 	}
-	if strings.HasPrefix(digits, "1") {
-		national := digits[1:]
-		switch {
-		case len(national) < 10:
-			return "", "TOO_SHORT"
-		case len(national) > 10:
-			return "", "TOO_LONG"
-		case national[0] < '2' || national[3] < '2':
-			return "", "INVALID_BUT_POSSIBLE"
-		}
-		return "+" + digits, ""
-	}
-	if len(digits) < 8 {
-		return "", "TOO_SHORT"
-	}
-	if len(digits) > 15 {
-		return "", "TOO_LONG"
-	}
-	return "+" + digits, ""
+	return ""
 }
 
 // lookup answers Lookup v2's GET /PhoneNumbers/{number}. Every field is
 // present; the data packages localaws does not emulate are null, and an
-// invalid number has no country or national format.
+// invalid number has no country or national format. An E.164 number's
+// country comes from the number; CountryCode only says how to read a
+// national one.
 func lookup(raw, country string) map[string]any {
 	country = strings.ToUpper(country)
 	if country == "" {
 		country = "US"
 	}
-	e164, invalid := normalize(raw, country)
+	n := parseNumber(raw, country)
 	out := map[string]any{
-		"phone_number":               e164,
-		"country_code":               country,
-		"valid":                      invalid == "",
+		"phone_number":               n.e164,
+		"country_code":               n.region,
+		"valid":                      true,
 		"validation_errors":          nil,
-		"calling_country_code":       nil,
-		"national_format":            e164,
+		"calling_country_code":       n.calling,
+		"national_format":            n.national,
 		"caller_name":                nil,
 		"sim_swap":                   nil,
 		"call_forwarding":            nil,
@@ -289,20 +257,15 @@ func lookup(raw, country string) map[string]any {
 		"phone_number_quality_score": nil,
 		"pre_fill":                   nil,
 	}
-	switch {
-	case invalid != "":
+	e164 := n.e164
+	if n.problem != "" {
 		e164 = raw
 		out["phone_number"] = raw
-		out["validation_errors"] = []string{invalid}
+		out["valid"] = false
+		out["validation_errors"] = []string{n.problem}
 		out["country_code"] = nil
+		out["calling_country_code"] = nil
 		out["national_format"] = nil
-	case strings.HasPrefix(e164, "+1"):
-		n := e164[2:]
-		out["national_format"] = fmt.Sprintf("(%s) %s-%s", n[:3], n[3:6], n[6:])
-		out["calling_country_code"] = "1"
-		if country != "CA" {
-			out["country_code"] = "US"
-		}
 	}
 	out["url"] = "https://lookups.twilio.com/v2/PhoneNumbers/" + url.PathEscape(e164)
 	return out

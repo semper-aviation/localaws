@@ -38,16 +38,20 @@ func host(value string) string {
 
 var rules = []rule{
 	{"database-not-local", func(key, value string, local []string) string {
-		if key != "POSTGRES_HOST" || value == "" {
-			return ""
+		var hosts []string
+		switch key {
+		case "POSTGRES_HOST", "PGHOST":
+			// libpq takes a comma-separated list of hosts.
+			hosts = strings.Split(value, ",")
+		case "DATABASE_URL":
+			hosts = databaseURLHosts(value)
 		}
-		if slices.Contains(local, value) || strings.HasPrefix(value, "/") {
-			return ""
+		for _, h := range hosts {
+			if !localDatabaseHost(strings.TrimSpace(h), local) {
+				return "functions would read and write a non-local database"
+			}
 		}
-		if ip := net.ParseIP(value); ip != nil && ip.IsLoopback() {
-			return ""
-		}
-		return "functions would read and write a non-local database"
+		return ""
 	}},
 	{"stripe-live-key", func(key, value string, _ []string) string {
 		if strings.HasPrefix(value, "sk_live_") || strings.HasPrefix(value, "rk_live_") {
@@ -87,6 +91,42 @@ var rules = []rule{
 	}},
 }
 
+func localDatabaseHost(h string, local []string) bool {
+	if h == "" || slices.Contains(local, h) || strings.HasPrefix(h, "/") {
+		return true // empty or a path is a Unix socket on this machine
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// databaseURLHosts are the hosts a postgres:// URL or a libpq key=value
+// string names (a host query parameter overrides the URL's).
+func databaseURLHosts(value string) []string {
+	if u, err := url.Parse(value); err == nil && u.Scheme != "" {
+		if h := u.Query().Get("host"); h != "" {
+			return strings.Split(h, ",")
+		}
+		var hosts []string
+		for _, hp := range strings.Split(u.Host, ",") {
+			hosts = append(hosts, hostOnly(hp))
+		}
+		return hosts
+	}
+	for _, field := range strings.Fields(value) {
+		if h, ok := strings.CutPrefix(field, "host="); ok {
+			return strings.Split(strings.Trim(h, `'`), ",")
+		}
+	}
+	return nil
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
+}
+
 // RuleIDs lists every rule.
 func RuleIDs() []string {
 	ids := make([]string, 0, len(rules))
@@ -94,6 +134,18 @@ func RuleIDs() []string {
 		ids = append(ids, r.id)
 	}
 	return ids
+}
+
+// Unknown returns the ids in allow that name no rule, so a mistyped waiver
+// is reported rather than silently waiving nothing.
+func Unknown(allow []string) []string {
+	var out []string
+	for _, id := range allow {
+		if !slices.Contains(RuleIDs(), id) {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Check returns the violations in env, minus waived rules.
