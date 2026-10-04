@@ -35,7 +35,7 @@ invocation history, S3, recordings) in the data directory. `localaws reset
 Releases carry a binary for macOS and Linux on amd64 and arm64:
 
 ```bash
-gh release download v0.2.0 --repo semper-aviation/localaws --pattern 'localaws_darwin_arm64.tar.gz' --output - | tar -xz localaws
+gh release download --repo semper-aviation/localaws --pattern 'localaws_darwin_arm64.tar.gz' --output - | tar -xz localaws   # the latest release
 ```
 
 A project usually pins a version with a small wrapper script that
