@@ -125,6 +125,39 @@ func TestStandardQueue(t *testing.T) {
 	})
 }
 
+func TestSendErrors(t *testing.T) {
+	t.Run("answers QueueDoesNotExist for a queue nobody declared", func(t *testing.T) {
+		_, err := newEngine().Send("typo-queue", SendInput{Body: "x"})
+		if e, ok := err.(*Error); !ok || e.Code != "QueueDoesNotExist" {
+			t.Fatalf("%v", err)
+		}
+	})
+
+	t.Run("rejects a deduplication id on a standard queue", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q"})
+		_, err := e.Send("q", SendInput{Body: "x", GroupID: "g", DeduplicationID: "d"})
+		if e, ok := err.(*Error); !ok || e.Code != "InvalidParameterValue" {
+			t.Fatalf("%v", err)
+		}
+	})
+
+	t.Run("a standard queue keeps a message group and reports only it", func(t *testing.T) {
+		e := newEngine()
+		e.Create(QueueConfig{Name: "q"})
+		if _, err := e.Send("q", SendInput{Body: "x", GroupID: "tenant-1"}); err != nil {
+			t.Fatal(err)
+		}
+		got := SystemAttributes(receive(t, e, "q", 1)[0].Message, []string{"All"}, "000000000000")
+		if got["MessageGroupId"] != "tenant-1" {
+			t.Fatalf("%v", got)
+		}
+		if _, ok := got["SequenceNumber"]; ok {
+			t.Fatalf("reported FIFO attributes: %v", got)
+		}
+	})
+}
+
 func TestFifoQueue(t *testing.T) {
 	t.Run("requires a message group", func(t *testing.T) {
 		e := newEngine()

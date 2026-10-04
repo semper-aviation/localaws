@@ -78,7 +78,7 @@ func ReplayServices(local *config.Local, fileEnv map[string]string, upstreams *r
 		if cfg.MatchBody != nil {
 			matchBody = *cfg.MatchBody
 		}
-		out = append(out, replay.Service{Var: name, Upstream: upstream, Mode: cfg.Mode, MatchBody: matchBody})
+		out = append(out, replay.Service{Var: name, Upstream: upstream, Mode: cfg.Mode, MatchBody: matchBody, SigV4: cfg.SigV4})
 	}
 	return out
 }
@@ -161,10 +161,15 @@ func (s *Server) functionEnv(name string, stackEnv map[string]string) []string {
 	applyEnv(env, local.FunctionOverrides[name].Env, s.expand)
 	env["AWS_REGION"] = local.Region
 	env["AWS_DEFAULT_REGION"] = local.Region
+	env["TZ"] = ":UTC" // Lambda's, and not one a function can change
 	for _, key := range []string{"AWS_ENDPOINT_URL_SQS", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL_LAMBDA", "AWS_ENDPOINT_URL_KMS", "AWS_ENDPOINT_URL_SECRETS_MANAGER"} {
 		env[key] = local.BaseURL()
 	}
-	if local.AWSCredentials != "inherit" {
+	credentials := local.AWSCredentials
+	if o := local.FunctionOverrides[name].AWSCredentials; o != "" {
+		credentials = o
+	}
+	if credentials != "inherit" {
 		for k := range env {
 			if strings.HasPrefix(k, "AWS_CONTAINER_") || k == "AWS_PROFILE" || k == "AWS_SESSION_TOKEN" || k == "AWS_SECURITY_TOKEN" || k == "AWS_WEB_IDENTITY_TOKEN_FILE" || k == "AWS_ROLE_ARN" {
 				delete(env, k)

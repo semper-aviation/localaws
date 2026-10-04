@@ -113,6 +113,29 @@ func TestSend(t *testing.T) {
 		}
 	})
 
+	t.Run("sends an automatic Stripe event with the object it was given, not the latest intent", func(t *testing.T) {
+		s, _, got := newTestSender(t,
+			map[string]config.WebhookTarget{"stripe": {Function: "payments-hook", SecretEnv: "HOOK_SECRET"}},
+			map[string][]string{"payments-hook-sandbox": {"HOOK_SECRET=whsec_from_env"}})
+		charge := map[string]any{"id": "ch_1", "object": "charge", "captured": false, "payment_intent": "pi_1"}
+
+		res, err := s.StripeEvent(context.Background(), "charge.succeeded", charge)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var event struct {
+			Type string `json:"type"`
+			Data struct {
+				Object map[string]any `json:"object"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte((*got)[0].body), &event)
+		if res.Event != "charge.succeeded" || event.Type != "charge.succeeded" || event.Data.Object["id"] != "ch_1" || event.Data.Object["captured"] != false {
+			t.Fatalf("event %s", (*got)[0].body)
+		}
+	})
+
 	t.Run("signs a Twilio status callback against the URL in urlEnv and marks the SMS", func(t *testing.T) {
 		const callbackURL = "https://hooks.example.test/twilio"
 		s, store, got := newTestSender(t,
@@ -158,7 +181,7 @@ func TestSend(t *testing.T) {
 		s, store, got := newTestSender(t,
 			map[string]config.WebhookTarget{"sendgrid": {Function: "mail-hook"}},
 			map[string][]string{"mail-hook": nil})
-		store.Add(outbox.Item{Kind: outbox.Mail, To: []string{"a@example.test", "b@example.test"}, Payload: json.RawMessage(`{"custom_args":{"tripId":"7"}}`)})
+		store.Add(outbox.Item{Kind: outbox.Mail, To: []string{"a@example.test", "b@example.test"}, Payload: json.RawMessage(`{"custom_args":{"tripId":"7"},"personalizations":[{"to":[{"email":"a@example.test"},{"email":"b@example.test"}]}]}`)})
 
 		send(t, s, Request{Provider: "sendgrid", Event: "bounce"})
 
@@ -177,6 +200,40 @@ func TestSend(t *testing.T) {
 		_ = json.Unmarshal([]byte(req.body), &events)
 		if len(events) != 2 || events[1]["email"] != "b@example.test" || events[0]["event"] != "bounce" || events[0]["tripId"] != "7" {
 			t.Fatalf("events %s", req.body)
+		}
+	})
+
+	t.Run("reports each SendGrid recipient with its own personalization's custom args, keeping their types", func(t *testing.T) {
+		s, store, got := newTestSender(t,
+			map[string]config.WebhookTarget{"sendgrid": {Function: "mail-hook"}},
+			map[string][]string{"mail-hook": nil})
+		store.Add(outbox.Item{Kind: outbox.Mail, Payload: json.RawMessage(`{
+			"custom_args":{"trackable":true,"environment":"sandbox"},
+			"personalizations":[
+				{"to":[{"email":"a@example.test"}],"custom_args":{"referenceKeyId":"qro-1"}},
+				{"to":[{"email":"b@example.test"}],"cc":[{"email":"c@example.test"}],"custom_args":{"referenceKeyId":"qro-2","emailCc":["c@example.test"]}}]}`)})
+
+		send(t, s, Request{Provider: "sendgrid", Event: "delivered"})
+
+		var events []map[string]any
+		_ = json.Unmarshal([]byte((*got)[0].body), &events)
+		want := []struct {
+			email, ref string
+			cc         []any
+		}{
+			{"a@example.test", "qro-1", nil},
+			{"b@example.test", "qro-2", []any{"c@example.test"}},
+			{"c@example.test", "qro-2", []any{"c@example.test"}},
+		}
+		if len(events) != len(want) {
+			t.Fatalf("events %s", (*got)[0].body)
+		}
+		for i, w := range want {
+			e := events[i]
+			cc, _ := e["emailCc"].([]any)
+			if e["email"] != w.email || e["referenceKeyId"] != w.ref || e["trackable"] != true || e["environment"] != "sandbox" || len(cc) != len(w.cc) {
+				t.Errorf("event %d: %v", i, e)
+			}
 		}
 	})
 

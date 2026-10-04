@@ -103,7 +103,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 
 	s.Outbox = outbox.New(500)
-	s.HubSpot = hubspot.New(local.HubSpot.Strict, hubspotProperties(local))
+	s.HubSpot = hubspot.New(hubspotConfig(local))
 	s.Stripe = stripe.New()
 	hookResponses := map[string]hooks.Response{}
 	for name, h := range local.Hooks {
@@ -113,6 +113,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	if s.Replay, err = replay.New(filepath.Join(local.DataDir, "replay")); err != nil {
 		return nil, err
 	}
+	s.Replay.Region = local.Region
 	s.replayServices = ReplayServices(local, s.FileEnv, replay.LoadUpstreams(UpstreamsFile(local)))
 	for _, svc := range s.replayServices {
 		s.Replay.Add(svc)
@@ -131,6 +132,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		Environment:      manifest.Environment,
 		AsyncRetryDelays: delays,
 		BuildCommand:     local.BuildCommand,
+		NoFreeze:         local.FreezeIdleFunctions != nil && !*local.FreezeIdleFunctions,
 	})
 	if err != nil {
 		return nil, err
@@ -233,16 +235,16 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
 	for _, c := range local.Slack.Channels {
-		channels = append(channels, slack.Channel{ID: c.ID, Name: c.Name})
+		channels = append(channels, slack.Channel{ID: c.ID, Name: c.Name, NotMember: c.Member != nil && !*c.Member})
 	}
-	s.slackAPI = slack.New(s.Outbox, channels)
+	s.slackAPI = slack.New(s.Outbox, channels, local.Slack.Strict)
 	s.twilioAPI = &twilio.API{Outbox: s.Outbox}
 	if local.Twilio.AutoStatusCallbacks {
 		s.twilioAPI.AfterSend = s.reportSMSDelivery
 	}
 	s.pushAPI = &push.API{Outbox: s.Outbox}
 	if local.Stripe.AutoWebhooks {
-		s.Stripe.OnEvent = func(eventType string, object stripe.Intent) {
+		s.Stripe.OnEvent = func(eventType string, object map[string]any) {
 			res, err := s.Webhooks.StripeEvent(context.Background(), eventType, object)
 			if err != nil {
 				logx.Warnf("stripe", "sending %s: %v", eventType, err)
@@ -292,7 +294,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 			}
 			s.bridge = &pgbridge.Bridge{
 				URL:           url,
-				AllowedHosts:  local.Postgres.AllowedHosts,
+				Settings:      PostgresSettings(local, manifest),
 				PendingMaxAge: time.Duration(local.Postgres.PendingMaxAgeMinutes) * time.Minute,
 				Lambda:        manager,
 			}
@@ -300,6 +302,21 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		}
 	}
 	return s, nil
+}
+
+// PostgresSettings are what the trigger shim checks invocations against.
+func PostgresSettings(local *config.Local, manifest *config.Manifest) pgbridge.Settings {
+	names := make([]string, 0, len(manifest.Functions))
+	for _, fn := range manifest.Functions {
+		names = append(names, fn.Name)
+	}
+	return pgbridge.Settings{
+		AllowedHosts:      local.Postgres.AllowedHosts,
+		Functions:         names,
+		ExternalFunctions: local.Postgres.ExternalFunctions,
+		Environment:       manifest.Environment,
+		Immediate:         local.Postgres.Immediate,
+	}
 }
 
 // reportSMSDelivery sends the status callbacks a Messaging Service would.
@@ -315,14 +332,22 @@ func (s *Server) reportSMSDelivery(item outbox.Item) {
 	}
 }
 
-func hubspotProperties(local *config.Local) map[string]hubspot.Property {
-	out := map[string]hubspot.Property{}
+func hubspotConfig(local *config.Local) hubspot.Config {
+	out := hubspot.Config{
+		Strict:            local.HubSpot.Strict,
+		Properties:        map[string]hubspot.Property{},
+		AssociationTypes:  map[string]hubspot.PairTypes{},
+		AssociationLabels: local.HubSpot.AssociationLabels,
+	}
 	for key, p := range local.HubSpot.Properties {
 		options := make([]hubspot.Option, 0, len(p.Options))
 		for _, o := range p.Options {
 			options = append(options, hubspot.Option{Value: o.Value, Label: o.Label})
 		}
-		out[key] = hubspot.Property{Label: p.Label, Type: p.Type, FieldType: p.FieldType, Options: options}
+		out.Properties[key] = hubspot.Property{Label: p.Label, Type: p.Type, FieldType: p.FieldType, Options: options}
+	}
+	for key, t := range local.HubSpot.AssociationTypes {
+		out.AssociationTypes[key] = hubspot.PairTypes{DefaultTypeID: t.DefaultTypeID, InverseDefaultTypeID: t.InverseDefaultTypeID}
 	}
 	return out
 }

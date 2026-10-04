@@ -5,10 +5,15 @@
 //
 // Modes: auto (play back, record what is missing), replay (play back only),
 // record (always call the service and save), passthrough (call, don't save).
+//
+// An AWS service (sigv4) is re-signed on the way out with the credentials
+// localaws itself runs with: the caller signed for 127.0.0.1, and only
+// localaws needs real credentials, and only to record.
 package replay
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +32,10 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 
 	"github.com/semper-aviation/localaws/internal/logx"
 )
@@ -44,6 +54,14 @@ type Service struct {
 	Upstream  string `json:"upstream"`
 	Mode      string `json:"mode"`
 	MatchBody bool   `json:"matchBody"`
+	// SigV4 is the AWS signing name (e.g. "bedrock") for an AWS service.
+	SigV4 string `json:"sigv4,omitempty"`
+}
+
+// failure is a scripted answer for a service's next requests.
+type failure struct {
+	Status    int `json:"status"`
+	Remaining int `json:"remaining"`
 }
 
 // Cassette is one recorded exchange.
@@ -61,12 +79,19 @@ type Cassette struct {
 
 // Proxy serves /_replay/<VAR>/...
 type Proxy struct {
+	// Region signs AWS services whose upstream host does not name one.
+	Region string
+	// Credentials signs AWS services; nil loads the default chain (env,
+	// profile, SSO) on first use.
+	Credentials aws.CredentialsProvider
+	OnChange    func()
+
 	dir      string
 	client   *http.Client
 	mu       sync.Mutex
 	services map[string]*Service
 	defaults map[string]string
-	OnChange func()
+	failures map[string]*failure
 }
 
 // New returns a proxy storing cassettes under dir.
@@ -74,7 +99,72 @@ func New(dir string) (*Proxy, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	return &Proxy{dir: dir, client: &http.Client{Timeout: 2 * time.Minute}, services: map[string]*Service{}, defaults: map[string]string{}}, nil
+	return &Proxy{dir: dir, client: &http.Client{Timeout: 2 * time.Minute}, services: map[string]*Service{}, defaults: map[string]string{}, failures: map[string]*failure{}}, nil
+}
+
+// Fail makes a service's next count requests answer status without
+// reaching the recording or the service; status 0 stops it.
+func (p *Proxy) Fail(name string, status, count int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.services[name]; !ok {
+		return fmt.Errorf("no replay service %s", name)
+	}
+	if status == 0 {
+		delete(p.failures, name)
+		return nil
+	}
+	if status < 400 || status > 599 {
+		return fmt.Errorf("status must be 400-599")
+	}
+	if count < 1 {
+		count = 1
+	}
+	p.failures[name] = &failure{Status: status, Remaining: count}
+	return nil
+}
+
+// takeFailure uses up one scripted failure.
+func (p *Proxy) takeFailure(name string) (int, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f, ok := p.failures[name]
+	if !ok {
+		return 0, false
+	}
+	f.Remaining--
+	if f.Remaining <= 0 {
+		delete(p.failures, name)
+	}
+	return f.Status, true
+}
+
+// awsErrorTypes are what AWS services answer for each scripted status.
+var awsErrorTypes = map[int]string{
+	400: "ValidationException",
+	403: "AccessDeniedException",
+	404: "ResourceNotFoundException",
+	408: "ModelTimeoutException",
+	424: "ModelErrorException",
+	429: "ThrottlingException",
+	500: "InternalServerException",
+	503: "ServiceUnavailableException",
+}
+
+func writeFailure(w http.ResponseWriter, s Service, status int) {
+	message := fmt.Sprintf("localaws: scripted %d for %s", status, s.Var)
+	if s.SigV4 == "" {
+		http.Error(w, message, status)
+		return
+	}
+	errorType := awsErrorTypes[status]
+	if errorType == "" {
+		errorType = "InternalServerException"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Amzn-Errortype", errorType)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
 // Add registers a service.
@@ -101,7 +191,11 @@ func (p *Proxy) Services() []map[string]any {
 	for _, n := range names {
 		s := p.services[n]
 		entries, _ := os.ReadDir(filepath.Join(p.dir, n))
-		out = append(out, map[string]any{"var": n, "upstream": s.Upstream, "mode": s.Mode, "matchBody": s.MatchBody, "recordings": len(entries)})
+		entry := map[string]any{"var": n, "upstream": s.Upstream, "mode": s.Mode, "matchBody": s.MatchBody, "recordings": len(entries)}
+		if f, ok := p.failures[n]; ok {
+			entry["failing"] = *f
+		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -222,7 +316,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if path == "/" && !strings.HasSuffix(r.URL.Path, "/") {
 		path = ""
 	}
-	key := cassetteKey(r.Method, path, r.URL.RawQuery, body, s.MatchBody)
+	if status, failing := p.takeFailure(name); failing {
+		logx.Warnf("replay", "%s %s%s → %d (scripted failure)", r.Method, name, path, status)
+		writeFailure(w, s, status)
+		return
+	}
+	key := cassetteKey(r.Method, path, r.URL.RawQuery, r.Header.Get("Content-Type"), body, s.MatchBody)
 	file := filepath.Join(p.dir, name, key+".json")
 
 	if s.Mode == Auto || s.Mode == Replay {
@@ -278,8 +377,17 @@ func (p *Proxy) forward(r *http.Request, s Service, path string, body []byte) (C
 		switch strings.ToLower(k) {
 		case "host", "connection", "content-length", "accept-encoding", "keep-alive", "transfer-encoding":
 			continue
+		case "authorization", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256":
+			if s.SigV4 != "" {
+				continue // signed for 127.0.0.1 with dummy credentials
+			}
 		}
 		req.Header[k] = v
+	}
+	if s.SigV4 != "" {
+		if err := p.sign(req, s, body); err != nil {
+			return Cassette{}, err
+		}
 	}
 	res, err := p.client.Do(req)
 	if err != nil {
@@ -314,22 +422,57 @@ func (p *Proxy) forward(r *http.Request, s Service, path string, body []byte) (C
 	return c, nil
 }
 
+// sign signs a request for an AWS service with localaws's own credentials.
+func (p *Proxy) sign(req *http.Request, s Service, body []byte) error {
+	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
+	defer cancel()
+	p.mu.Lock()
+	provider := p.Credentials
+	p.mu.Unlock()
+	if provider == nil {
+		cfg, err := awsconfig.LoadDefaultConfig(ctx)
+		if err != nil {
+			return fmt.Errorf("loading AWS credentials to record %s: %w", s.Var, err)
+		}
+		p.mu.Lock()
+		if p.Credentials == nil {
+			p.Credentials = cfg.Credentials
+		}
+		provider = p.Credentials
+		p.mu.Unlock()
+	}
+	creds, err := provider.Retrieve(ctx)
+	if err != nil {
+		return fmt.Errorf("%s needs AWS credentials to record (sign in, e.g. `aws sso login`, and restart localaws): %w", s.Var, err)
+	}
+	region := p.Region
+	if host := strings.Split(req.URL.Hostname(), "."); len(host) >= 4 && host[len(host)-2] == "amazonaws" {
+		region = host[len(host)-3]
+	}
+	sum := sha256.Sum256(body)
+	return v4.NewSigner().SignHTTP(ctx, creds, req, hex.EncodeToString(sum[:]), s.SigV4, region, time.Now())
+}
+
 // cassetteKey identifies a request; credentials in headers never are part
 // of it, so a recording is shared by anyone with the same request.
-func cassetteKey(method, path, query string, body []byte, matchBody bool) string {
+func cassetteKey(method, path, query, contentType string, body []byte, matchBody bool) string {
 	values, _ := url.ParseQuery(query)
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\n%s\n%s\n", method, path, values.Encode())
 	if matchBody {
-		h.Write(canonicalJSON(body))
+		h.Write(canonicalBody(contentType, body))
 	}
 	sum := h.Sum(nil)
 	return strings.ToLower(method) + "-" + hex.EncodeToString(sum[:10])
 }
 
-// canonicalJSON re-encodes JSON with sorted keys so key order does not
-// change the cassette; other bodies are used as they are.
-func canonicalJSON(body []byte) []byte {
+// canonicalBody makes equal requests hash equally: JSON is re-encoded with
+// sorted keys, and a multipart body's random boundary is replaced. Other
+// bodies are used as they are.
+func canonicalBody(contentType string, body []byte) []byte {
+	if mediaType, params, err := mime.ParseMediaType(contentType); err == nil && strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
+		return bytes.ReplaceAll(body, []byte(params["boundary"]), []byte("localaws-boundary"))
+	}
 	var v any
 	if json.Unmarshal(body, &v) != nil {
 		return body

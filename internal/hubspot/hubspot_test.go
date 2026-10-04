@@ -29,18 +29,27 @@ func ids(out map[string]any) []string {
 	return got
 }
 
-func newCRM(t *testing.T) *API {
+func newCRM(t *testing.T) *API { return newCRMWith(t, false) }
+
+// newCRMWith returns a CRM holding deals 41000000001 to 41000000003.
+func newCRMWith(t *testing.T, strict bool) *API {
 	logx.SetQuiet(true)
-	api := New(false, map[string]Property{
-		"deal/dealstage": {Label: "Deal Stage", Type: "enumeration", Options: []Option{{Value: "closedwon", Label: "Booked"}}},
+	api := New(Config{
+		Strict: strict,
+		Properties: map[string]Property{
+			"deal/dealstage": {Label: "Deal Stage", Type: "enumeration", Options: []Option{{Value: "closedwon", Label: "Booked"}, {Value: "quoted", Label: "Quoted"}}},
+			"deal/amount":    {Label: "Amount", Type: "number"},
+		},
+		AssociationTypes:  map[string]PairTypes{"p51409086_flight_legs/deals": {DefaultTypeID: 186, InverseDefaultTypeID: 185}},
+		AssociationLabels: map[int]string{289: "Operator", 253: "Operator"},
 	})
 	for _, deal := range []string{
 		`{"properties":{"dealname":"Teterboro to Palm Beach","amount":"42000","dealstage":"closedwon"}}`,
 		`{"properties":{"dealname":"Van Nuys to Aspen","amount":"18000","dealstage":"quoted"}}`,
 		`{"properties":{"dealname":"Palm Beach to Teterboro","amount":"39000"}}`,
 	} {
-		if code, _ := call(t, api, "POST", "/crm/v3/objects/deals", deal); code != http.StatusCreated {
-			t.Fatalf("create %d", code)
+		if code, out := call(t, api, "POST", "/crm/v3/objects/deals", deal); code != http.StatusCreated {
+			t.Fatalf("create %d %v", code, out)
 		}
 	}
 	return api
@@ -99,18 +108,56 @@ func TestObjects(t *testing.T) {
 		}
 	})
 
-	t.Run("strict mode answers 404 for an unknown deal", func(t *testing.T) {
-		api := New(true, nil)
-		if code, out := call(t, api, "PATCH", "/crm/v3/objects/deals/9876", `{"properties":{"dealstage":"x"}}`); code != 404 || out["category"] != "OBJECT_NOT_FOUND" {
+	t.Run("reading an unknown deal creates it empty (lenient)", func(t *testing.T) {
+		api := newCRM(t)
+		code, out := call(t, api, "GET", "/crm/v3/objects/deals/9876?properties=dealstage", "")
+		props, _ := out["properties"].(map[string]any)
+		stage, hasStage := props["dealstage"]
+		_, search := call(t, api, "POST", "/crm/v3/objects/deals/search", `{"filterGroups":[{"filters":[{"propertyName":"hs_object_id","operator":"EQ","value":"9876"}]}]}`)
+		if code != 200 || !hasStage || stage != nil || props["hs_object_id"] != "9876" || strings.Join(ids(search), ",") != "9876" {
+			t.Fatalf("%d %v; search %v", code, out, ids(search))
+		}
+	})
+
+	t.Run("batch read creates unknown ids (lenient)", func(t *testing.T) {
+		api := newCRM(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/deals/batch/read", `{"inputs":[{"id":"41000000002"},{"id":"9876"}],"properties":["dealname"]}`)
+		if code != http.StatusOK || strings.Join(ids(out), ",") != "41000000002,9876" || out["errors"] != nil {
 			t.Fatalf("%d %v", code, out)
 		}
 	})
 
-	t.Run("batch read reports missing ids with 207", func(t *testing.T) {
+	t.Run("an archived or non-numeric id still answers 404 outside strict mode", func(t *testing.T) {
 		api := newCRM(t)
+		call(t, api, "DELETE", "/crm/v3/objects/deals/41000000001", "")
+		for _, path := range []string{"/crm/v3/objects/deals/41000000001", "/crm/v3/objects/deals/undefined"} {
+			if code, out := call(t, api, "GET", path, ""); code != 404 || out["category"] != "OBJECT_NOT_FOUND" {
+				t.Fatalf("GET %s: %d %v", path, code, out)
+			}
+		}
+		if code, _ := call(t, api, "PATCH", "/crm/v3/objects/deals/41000000001", `{"properties":{"dealname":"x"}}`); code != 404 {
+			t.Fatalf("PATCH of an archived deal: %d", code)
+		}
+	})
+
+	strict := []struct{ name, method, path, body string }{
+		{"an update", "PATCH", "/crm/v3/objects/deals/9876", `{"properties":{"dealstage":"closedwon"}}`},
+		{"a read", "GET", "/crm/v3/objects/deals/9876", ""},
+	}
+	for _, c := range strict {
+		t.Run("strict mode answers 404 to "+c.name+" of an unknown deal", func(t *testing.T) {
+			api := newCRMWith(t, true)
+			if code, out := call(t, api, c.method, c.path, c.body); code != 404 || out["category"] != "OBJECT_NOT_FOUND" {
+				t.Fatalf("%d %v", code, out)
+			}
+		})
+	}
+
+	t.Run("strict mode reports missing ids in a batch read with 207", func(t *testing.T) {
+		api := newCRMWith(t, true)
 		code, out := call(t, api, "POST", "/crm/v3/objects/deals/batch/read", `{"inputs":[{"id":"41000000002"},{"id":"404"}],"properties":["dealname"]}`)
-		errs := out["errors"].([]any)
-		if code != http.StatusMultiStatus || strings.Join(ids(out), ",") != "41000000002" || !strings.Contains(asJSON(errs), `"404"`) {
+		errs, _ := out["errors"].([]any)
+		if code != http.StatusMultiStatus || strings.Join(ids(out), ",") != "41000000002" || !strings.Contains(asJSON(errs), `"ids":["404"]`) {
 			t.Fatalf("%d %v", code, out)
 		}
 	})
@@ -128,31 +175,283 @@ func TestObjects(t *testing.T) {
 		api := newCRM(t)
 		_, out := call(t, api, "GET", "/crm/v3/properties/deals/dealstage", "")
 		options := out["options"].([]any)
-		if len(options) != 1 || options[0].(map[string]any)["label"] != "Booked" {
+		if len(options) != 2 || options[0].(map[string]any)["label"] != "Booked" {
 			t.Fatalf("%v", out)
+		}
+	})
+
+	t.Run("a malformed body answers HubSpot's validation error", func(t *testing.T) {
+		api := newCRM(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/deals", `{`)
+		errs, _ := out["errors"].([]any)
+		if code != 400 || out["status"] != "error" || out["category"] != "VALIDATION_ERROR" || out["correlationId"] == "" || out["message"] == "" ||
+			len(errs) != 1 || errs[0].(map[string]any)["message"] != out["message"] {
+			t.Fatalf("%d %v", code, out)
 		}
 	})
 }
 
+func TestPropertyValidation(t *testing.T) {
+	rejected := []struct {
+		name, method, path, body string
+		wantErrors               string
+	}{
+		{"an option the enumeration lacks", "PATCH", "/crm/v3/objects/deals/41000000001", `{"properties":{"dealstage":"lost"}}`,
+			`[{"code":"INVALID_OPTION","context":{"propertyName":["dealstage"]},"message":"lost was not one of the allowed options: [closedwon, quoted]"}]`},
+		{"a word for a number", "POST", "/crm/v3/objects/deals", `{"properties":{"amount":"lots"}}`,
+			`[{"code":"INVALID_INTEGER","context":{"propertyName":["amount"]},"message":"lots was not a valid number."}]`},
+		{"a malformed decimal in a batch update", "POST", "/crm/v3/objects/deals/batch/update", `{"inputs":[{"id":"41000000001","properties":{"amount":"12.5k"}}]}`,
+			`[{"code":"INVALID_FLOAT","context":{"propertyName":["amount"]},"message":"12.5k was not a valid number."}]`},
+		{"one bad input in a batch create", "POST", "/crm/v3/objects/deals/batch/create", `{"inputs":[{"properties":{"dealname":"fine"}},{"properties":{"dealstage":"lost"}}]}`,
+			`[{"code":"INVALID_OPTION","context":{"propertyName":["dealstage"]},"message":"lost was not one of the allowed options: [closedwon, quoted]"}]`},
+	}
+	for _, c := range rejected {
+		t.Run("refuses "+c.name+" and writes nothing", func(t *testing.T) {
+			api := newCRM(t)
+			code, out := call(t, api, c.method, c.path, c.body)
+			_, deal := call(t, api, "GET", "/crm/v3/objects/deals/41000000001", "")
+			_, all := call(t, api, "POST", "/crm/v3/objects/deals/search", `{}`)
+			message, _ := out["message"].(string)
+			if code != 400 || out["category"] != "VALIDATION_ERROR" || !strings.HasPrefix(message, "Property values were not valid: [") || asJSON(out["errors"]) != c.wantErrors {
+				t.Fatalf("%d %v", code, out)
+			}
+			props := deal["properties"].(map[string]any)
+			if props["dealstage"] != "closedwon" || props["amount"] != "42000" || all["total"] != float64(3) {
+				t.Fatalf("a refused write changed the CRM: deal %v, %v deals", props, all["total"])
+			}
+		})
+	}
+
+	accepted := []struct{ name, body string }{
+		{"a configured option", `{"properties":{"dealstage":"quoted"}}`},
+		{"a decimal number", `{"properties":{"amount":"1234.5"}}`},
+		{"an empty value, which clears the property", `{"properties":{"dealstage":""}}`},
+		{"a property with no definition", `{"properties":{"pipeline":"anything"}}`},
+	}
+	for _, c := range accepted {
+		t.Run("accepts "+c.name, func(t *testing.T) {
+			api := newCRM(t)
+			if code, out := call(t, api, "PATCH", "/crm/v3/objects/deals/41000000001", c.body); code != 200 {
+				t.Fatalf("%d %v", code, out)
+			}
+		})
+	}
+}
+
+func TestContacts(t *testing.T) {
+	// newContacts holds contact 41000000004, flyer@example.com.
+	newContacts := func(t *testing.T) *API {
+		api := newCRM(t)
+		if code, out := call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"Flyer@Example.com"}}`); code != 201 || out["id"] != "41000000004" {
+			t.Fatalf("%d %v", code, out)
+		}
+		return api
+	}
+	contactsWith := func(t *testing.T, api *API, email string) []string {
+		_, out := call(t, api, "POST", "/crm/v3/objects/contacts/search", `{"filterGroups":[{"filters":[{"propertyName":"email","operator":"EQ","value":"`+email+`"}]}]}`)
+		return ids(out)
+	}
+
+	t.Run("creating a contact whose email exists answers 409 with its id", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":" flyer@example.COM"}}`)
+		if code != http.StatusConflict || out["status"] != "error" || out["category"] != "CONFLICT" || out["message"] != "Contact already exists. Existing ID: 41000000004" || out["correlationId"] == "" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("a batch with one existing email creates none of its contacts", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts/batch/create", `{"inputs":[{"properties":{"email":"new@example.com"}},{"properties":{"email":"FLYER@example.com"}}]}`)
+		if code != http.StatusConflict || out["message"] != "Contact already exists. Existing ID: 41000000004" || len(contactsWith(t, api, "new@example.com")) != 0 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("a batch repeating an email creates none of its contacts", func(t *testing.T) {
+		api := newContacts(t)
+		code, out := call(t, api, "POST", "/crm/v3/objects/contacts/batch/create", `{"inputs":[{"properties":{"email":"new@example.com"}},{"properties":{"email":"New@example.com"}}]}`)
+		if code != 400 || out["category"] != "VALIDATION_ERROR" || len(contactsWith(t, api, "new@example.com")) != 0 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+
+	t.Run("an archived contact's email can be used again", func(t *testing.T) {
+		api := newContacts(t)
+		call(t, api, "DELETE", "/crm/v3/objects/contacts/41000000004", "")
+		if code, out := call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"flyer@example.com"}}`); code != 201 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+}
+
+// associationTypes returns the associationTypes getPage reports between
+// two objects, as JSON ("" when they are not associated).
+func associationTypes(t *testing.T, api *API, fromType, fromID, toType string, toID float64) string {
+	t.Helper()
+	_, out := call(t, api, "GET", "/crm/v4/objects/"+fromType+"/"+fromID+"/associations/"+toType, "")
+	for _, r := range out["results"].([]any) {
+		if r.(map[string]any)["toObjectId"] == toID {
+			return asJSON(r.(map[string]any)["associationTypes"])
+		}
+	}
+	return ""
+}
+
 func TestAssociations(t *testing.T) {
-	api := newCRM(t)
-	// Flight legs are created pointing at their deal; the code then reads
-	// them from the deal's side.
-	code, _ := call(t, api, "POST", "/crm/v3/objects/p51409086_flight_legs/batch/create",
-		`{"inputs":[{"properties":{"leg":"1"},"associations":[{"to":{"id":"41000000001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":7}]}]},
-		           {"properties":{"leg":"2"},"associations":[{"to":{"id":"41000000001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":7}]}]}]}`)
-	if code != http.StatusCreated {
-		t.Fatalf("batch create %d", code)
+	// newCompany adds company 41000000004 to the deals.
+	newCompany := func(t *testing.T) *API {
+		api := newCRM(t)
+		if code, out := call(t, api, "POST", "/crm/v3/objects/companies", `{"properties":{"name":"Jet Excellence"}}`); code != 201 || out["id"] != "41000000004" {
+			t.Fatalf("%d %v", code, out)
+		}
+		return api
 	}
-	_, out := call(t, api, "GET", "/crm/v4/objects/deal/41000000001/associations/p51409086_flight_legs", "")
-	results := out["results"].([]any)
-	if len(results) != 2 || results[0].(map[string]any)["toObjectId"] != float64(41000000004) {
-		t.Fatalf("%v", out)
+	createLegs := func(t *testing.T, api *API, body string) {
+		t.Helper()
+		if code, out := call(t, api, "POST", "/crm/v3/objects/p51409086_flight_legs/batch/create", body); code != http.StatusCreated {
+			t.Fatalf("batch create %d %v", code, out)
+		}
 	}
-	_, none := call(t, api, "GET", "/crm/v4/objects/deal/41000000002/associations/p51409086_flight_legs", "")
-	if len(none["results"].([]any)) != 0 {
-		t.Fatalf("another deal sees the legs: %v", none)
+	operatorOfDeal := `{"inputs":[{"from":{"id":"41000000001"},"to":{"id":"41000000004"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":289}]}]}`
+
+	t.Run("inline associations are read from the other side with the inverse type", func(t *testing.T) {
+		api := newCRM(t)
+		// Flight legs are created pointing at their deal; the code then reads
+		// them from the deal's side.
+		createLegs(t, api, `{"inputs":[{"properties":{"leg":"1"},"associations":[{"to":{"id":"41000000001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":186}]}]},
+		           {"properties":{"leg":"2"},"associations":[{"to":{"id":"41000000001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":186}]}]}]}`)
+		_, out := call(t, api, "GET", "/crm/v4/objects/deal/41000000001/associations/p51409086_flight_legs", "")
+		_, none := call(t, api, "GET", "/crm/v4/objects/deal/41000000002/associations/p51409086_flight_legs", "")
+		if asJSON(out["results"]) != `[{"associationTypes":[{"category":"USER_DEFINED","label":null,"typeId":185}],"toObjectId":41000000004},{"associationTypes":[{"category":"USER_DEFINED","label":null,"typeId":185}],"toObjectId":41000000005}]` {
+			t.Fatalf("%v", asJSON(out))
+		}
+		if len(none["results"].([]any)) != 0 {
+			t.Fatalf("another deal sees the legs: %v", none)
+		}
+	})
+
+	t.Run("an inline association to an unseen id takes its type from the association type", func(t *testing.T) {
+		api := newCRM(t)
+		createLegs(t, api, `{"inputs":[{"properties":{"leg":"1"},"associations":[{"to":{"id":"777"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":186}]}]}]}`)
+		_, companies := call(t, api, "GET", "/crm/v4/objects/p51409086_flight_legs/41000000004/associations/companies", "")
+		if got := associationTypes(t, api, "deals", "777", "p51409086_flight_legs", 41000000004); got != `[{"category":"USER_DEFINED","label":null,"typeId":185}]` || len(companies["results"].([]any)) != 0 {
+			t.Fatalf("from the deal %s; as companies %v", got, companies)
+		}
+	})
+
+	t.Run("an inline association of unknown type to an unseen id is still read back", func(t *testing.T) {
+		api := newCRM(t)
+		createLegs(t, api, `{"inputs":[{"properties":{"leg":"1"},"associations":[{"to":{"id":"888"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":253}]}]}]}`)
+		if got := associationTypes(t, api, "p51409086_flight_legs", "41000000004", "companies", 888); got != `[{"category":"USER_DEFINED","label":"Operator","typeId":253}]` {
+			t.Fatalf("%s", got)
+		}
+	})
+
+	t.Run("a labelled association also carries the pair's unlabelled type, from both sides", func(t *testing.T) {
+		api := newCompany(t)
+		code, created := call(t, api, "POST", "/crm/v4/associations/deal/company/batch/create", operatorOfDeal)
+		fromDeal := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004)
+		fromCompany := associationTypes(t, api, "companies", "41000000004", "deals", 41000000001)
+		if code != http.StatusCreated || asJSON(created["results"]) != `[{"fromObjectId":41000000001,"fromObjectTypeId":"deal","labels":["Operator"],"toObjectId":41000000004,"toObjectTypeId":"company"}]` {
+			t.Fatalf("%d %v", code, created)
+		}
+		if fromDeal != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":341},{"category":"USER_DEFINED","label":"Operator","typeId":289}]` ||
+			fromCompany != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":342},{"category":"USER_DEFINED","label":"Operator","typeId":289}]` {
+			t.Fatalf("from the deal %s; from the company %s", fromDeal, fromCompany)
+		}
+	})
+
+	t.Run("a primary association is labelled Primary from both sides", func(t *testing.T) {
+		api := newCompany(t)
+		code, out := call(t, api, "PUT", "/crm/v4/objects/deals/41000000001/associations/companies/41000000004", `[{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":5}]`)
+		fromCompany := associationTypes(t, api, "companies", "41000000004", "deals", 41000000001)
+		if code != http.StatusCreated || asJSON(out["labels"]) != `["Primary"]` || fromCompany != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":342},{"category":"HUBSPOT_DEFINED","label":"Primary","typeId":6}]` {
+			t.Fatalf("%d %v; from the company %s", code, out, fromCompany)
+		}
+	})
+
+	t.Run("archiving labels removes only them, and the association once none are left", func(t *testing.T) {
+		api := newCompany(t)
+		call(t, api, "POST", "/crm/v4/associations/deals/companies/batch/create", operatorOfDeal)
+		call(t, api, "PUT", "/crm/v4/objects/deals/41000000001/associations/companies/41000000004", `[{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":5}]`)
+
+		code, _ := call(t, api, "POST", "/crm/v4/associations/deal/company/batch/labels/archive",
+			`{"inputs":[{"from":{"id":"41000000001"},"to":{"id":"41000000004"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":289}]}]}`)
+		if got := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004); code != http.StatusNoContent ||
+			got != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":341},{"category":"HUBSPOT_DEFINED","label":"Primary","typeId":5}]` {
+			t.Fatalf("%d, left %s", code, got)
+		}
+		// The SDK sends getPage's numeric toObjectId back as the id.
+		call(t, api, "POST", "/crm/v4/associations/deal/company/batch/labels/archive",
+			`{"inputs":[{"from":{"id":"41000000001"},"to":{"id":41000000004},"types":[{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":341},{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":5}]}]}`)
+		fromDeal := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004)
+		fromCompany := associationTypes(t, api, "companies", "41000000004", "deals", 41000000001)
+		if fromDeal != "" || fromCompany != "" {
+			t.Fatalf("still associated: from the deal %s, from the company %s", fromDeal, fromCompany)
+		}
+	})
+
+	t.Run("archiving the unlabelled type removes just it", func(t *testing.T) {
+		api := newCompany(t)
+		call(t, api, "POST", "/crm/v4/associations/deals/companies/batch/create", operatorOfDeal)
+		call(t, api, "POST", "/crm/v4/associations/deals/companies/batch/labels/archive",
+			`{"inputs":[{"from":{"id":"41000000001"},"to":{"id":"41000000004"},"types":[{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":341}]}]}`)
+		if got := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004); got != `[{"category":"USER_DEFINED","label":"Operator","typeId":289}]` {
+			t.Fatalf("%q", got)
+		}
+	})
+
+	t.Run("archiving the only label of an association made before its target's type was known leaves the unlabelled association", func(t *testing.T) {
+		api := newCRM(t)
+		call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"broker@example.com"},"associations":[{"to":{"id":"888"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":77}]}]}`)
+		call(t, api, "POST", "/crm/v4/associations/contacts/companies/batch/labels/archive",
+			`{"inputs":[{"from":{"id":"41000000004"},"to":{"id":"888"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":77}]}]}`)
+		if got := associationTypes(t, api, "contacts", "41000000004", "companies", 888); got != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":279}]` {
+			t.Fatalf("%q", got)
+		}
+	})
+
+	removals := []struct{ name, method, path, body string }{
+		{"batch archive from the other side", "POST", "/crm/v4/associations/companies/deals/batch/archive", `{"inputs":[{"from":{"id":"41000000004"},"to":[{"id":"41000000001"}]}]}`},
+		{"a single archive", "DELETE", "/crm/v4/objects/deals/41000000001/associations/companies/41000000004", ""},
 	}
+	for _, c := range removals {
+		t.Run(c.name+" removes every type between the pair", func(t *testing.T) {
+			api := newCompany(t)
+			call(t, api, "POST", "/crm/v4/associations/deals/companies/batch/create", operatorOfDeal)
+			code, _ := call(t, api, c.method, c.path, c.body)
+			if got := associationTypes(t, api, "deals", "41000000001", "companies", 41000000004); code != http.StatusNoContent || got != "" {
+				t.Fatalf("%d, left %s", code, got)
+			}
+		})
+	}
+
+	t.Run("batch read lists each object's associations and reports ids with none", func(t *testing.T) {
+		api := newCompany(t)
+		createLegs(t, api, `{"inputs":[{"properties":{"leg":"1"},"associations":[{"to":{"id":"41000000004"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":253}]}]}]}`)
+		code, out := call(t, api, "POST", "/crm/v4/associations/p51409086_flight_legs/company/batch/read", `{"inputs":[{"id":"41000000005"},{"id":"999"}]}`)
+		errs, _ := out["errors"].([]any)
+		if code != http.StatusMultiStatus || out["status"] != "COMPLETE" || out["numErrors"] != float64(1) || len(errs) != 1 ||
+			asJSON(errs[0].(map[string]any)["context"]) != `{"fromObjectId":["999"]}` ||
+			asJSON(out["results"]) != `[{"from":{"id":"41000000005"},"to":[{"associationTypes":[{"category":"USER_DEFINED","label":"Operator","typeId":253}],"toObjectId":41000000004}]}]` {
+			t.Fatalf("%d %s", code, asJSON(out))
+		}
+		if code, out := call(t, api, "POST", "/crm/v4/associations/p51409086_flight_legs/company/batch/read", `{"inputs":[{"id":"41000000005"}]}`); code != http.StatusOK || out["errors"] != nil {
+			t.Fatalf("with every id associated: %d %v", code, out)
+		}
+	})
+
+	t.Run("associate default creates each pair's unlabelled association", func(t *testing.T) {
+		api := newCompany(t)
+		call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"broker@example.com"}}`)
+		code, out := call(t, api, "POST", "/crm/v4/associations/contacts/companies/batch/associate/default", `{"inputs":[{"from":{"id":"41000000005"},"to":{"id":"41000000004"}}]}`)
+		fromCompany := associationTypes(t, api, "companies", "41000000004", "contacts", 41000000005)
+		if code != http.StatusOK || asJSON(out["results"]) != `[{"associationSpec":{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":279},"from":{"id":"41000000005"},"to":{"id":"41000000004"}}]` ||
+			fromCompany != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":280}]` {
+			t.Fatalf("%d %v; from the company %s", code, out, fromCompany)
+		}
+	})
 }
 
 func TestPersistence(t *testing.T) {
@@ -160,7 +459,7 @@ func TestPersistence(t *testing.T) {
 	call(t, api, "POST", "/crm/v3/objects/contacts", `{"properties":{"email":"flyer@example.com"},"associations":[{"to":{"id":"41000000001"},"types":[{"associationCategory":"HUBSPOT_DEFINED","associationTypeId":4}]}]}`)
 	raw, _ := json.Marshal(api.Snapshot())
 
-	restored := New(false, nil)
+	restored := New(Config{})
 	if err := restored.Restore(raw); err != nil {
 		t.Fatal(err)
 	}

@@ -57,17 +57,12 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		subject = "(data message)"
 	}
 
-	// A token starting with "invalid" fails the way an expired one does, so
-	// the stale-token handling can be exercised.
 	responses := make([]map[string]any, 0, len(msg.Tokens))
 	success, failure := 0, 0
 	for _, token := range msg.Tokens {
-		if strings.HasPrefix(token, "invalid") {
+		if fail, ok := tokenFailure(token); ok {
 			failure++
-			responses = append(responses, map[string]any{"success": false, "error": map[string]string{
-				"code":    "messaging/registration-token-not-registered",
-				"message": "Requested entity was not found.",
-			}})
+			responses = append(responses, map[string]any{"success": false, "error": fail})
 			continue
 		}
 		success++
@@ -84,4 +79,26 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logx.Printf("push", "caught push to %d device(s): %s (not sent)", len(msg.Tokens), subject)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"responses": responses, "successCount": success, "failureCount": failure})
+}
+
+// tokenFailures are the per-token errors FCM returns, chosen by a token
+// prefix so each error path in the code can be exercised.
+var tokenFailures = []struct {
+	prefix, code, message string
+}{
+	{"invalid-argument", "messaging/invalid-argument", "The registration token is not a valid FCM registration token"},
+	{"mismatched", "messaging/mismatched-credential", "SenderId mismatch"},
+	{"internal-error", "messaging/internal-error", "Internal error encountered."},
+	{"unavailable", "messaging/server-unavailable", "The service is currently unavailable."},
+	// An expired or uninstalled app's token.
+	{"invalid", "messaging/registration-token-not-registered", "Requested entity was not found."},
+}
+
+func tokenFailure(token string) (map[string]string, bool) {
+	for _, f := range tokenFailures {
+		if strings.HasPrefix(token, f.prefix) {
+			return map[string]string{"code": f.code, "message": f.message}, true
+		}
+	}
+	return nil, false
 }

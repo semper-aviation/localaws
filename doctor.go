@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -103,6 +105,31 @@ func doctor(local *config.Local, manifest *config.Manifest, cl *client) error {
 		c.warn("the env files do not point at localaws for %d variable(s) (%s…) — `localaws env` prints the lines", len(notPointed), strings.Join(notPointed[:min(3, len(notPointed))], ", "))
 	} else {
 		c.ok("the env files point at localaws")
+	}
+	// SDK v3 sends to a QueueUrl's own host, so a real one reaches AWS.
+	var realQueues []string
+	for key, value := range fileEnv {
+		if _, mapped := local.QueueURLEnv[key]; !mapped && realSQSURL.MatchString(value) {
+			realQueues = append(realQueues, key)
+		}
+	}
+	sort.Strings(realQueues)
+	if len(realQueues) > 0 {
+		c.warn("%s hold(s) a real SQS queue URL, which the SDK sends to AWS — add them to localaws.json queueUrlEnv", strings.Join(realQueues, ", "))
+	}
+	declared := map[string]bool{}
+	for _, q := range manifest.Queues {
+		declared[q.Name] = true
+	}
+	var undeclared []string
+	for key, queue := range local.QueueURLEnv {
+		if !declared[queue] {
+			undeclared = append(undeclared, key+" → "+queue)
+		}
+	}
+	sort.Strings(undeclared)
+	if len(undeclared) > 0 {
+		c.warn("queueUrlEnv names queues no stack or extraQueues declares, so sends to them fail: %s", strings.Join(undeclared, ", "))
 	}
 	if len(local.Replay) > 0 {
 		c.ok("%d of %d partner APIs can be recorded (the rest have no URL in the env files)", len(services), len(local.Replay))
@@ -204,3 +231,7 @@ func newest(root string) time.Time {
 	})
 	return latest
 }
+
+// realSQSURL matches a queue URL on AWS (sqs.<region>.amazonaws.com or the
+// legacy <region>.queue.amazonaws.com).
+var realSQSURL = regexp.MustCompile(`^https://(sqs\.[a-z0-9-]+|[a-z0-9-]+\.queue)\.amazonaws\.com(\.cn)?/\d+/`)

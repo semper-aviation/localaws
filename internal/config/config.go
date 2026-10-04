@@ -94,6 +94,7 @@ type Local struct {
 	FunctionOverrides           map[string]FunctionOverride `json:"functionOverrides"`
 	QueueURLEnv                 map[string]string           `json:"queueUrlEnv"`
 	AWSCredentials              string                      `json:"awsCredentials"`
+	FreezeIdleFunctions         *bool                       `json:"freezeIdleFunctions"`
 	Watch                       []string                    `json:"watch"`
 	Schedules                   Schedules                   `json:"schedules"`
 	AsyncRetryDelaysSeconds     []int                       `json:"asyncRetryDelaysSeconds"`
@@ -163,18 +164,31 @@ type Guard struct {
 // Slack lists channels conversations.list reports.
 type Slack struct {
 	Channels []SlackChannel `json:"channels"`
+	// Strict answers channel_not_found for channels not listed here.
+	Strict bool `json:"strict"`
 }
 
-// SlackChannel is a channel name (and optional id).
+// SlackChannel is a channel name (and optional id). Member false makes
+// posting answer not_in_channel.
 type SlackChannel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Member *bool  `json:"member"`
 }
 
 // HubSpot configures the CRM fake.
 type HubSpot struct {
-	Strict     bool                       `json:"strict"`
-	Properties map[string]HubSpotProperty `json:"properties"`
+	Strict            bool                              `json:"strict"`
+	Properties        map[string]HubSpotProperty        `json:"properties"`
+	AssociationTypes  map[string]HubSpotAssociationType `json:"associationTypes"`
+	AssociationLabels map[int]string                    `json:"associationLabels"`
+}
+
+// HubSpotAssociationType is the unlabelled association type between two
+// object types, keyed "<fromType>/<toType>", and its id from the other side.
+type HubSpotAssociationType struct {
+	DefaultTypeID        int `json:"defaultTypeId"`
+	InverseDefaultTypeID int `json:"inverseDefaultTypeId"`
 }
 
 // HubSpotProperty is a property definition, keyed "<objectType>/<name>".
@@ -212,11 +226,15 @@ type ReplayService struct {
 	Upstream  string `json:"upstream"`
 	Mode      string `json:"mode"`
 	MatchBody *bool  `json:"matchBody"`
+	// SigV4 names the AWS service to sign for (e.g. "bedrock").
+	SigV4 string `json:"sigv4"`
 }
 
 type FunctionOverride struct {
 	Env      map[string]*string `json:"env"`
 	Disabled bool               `json:"disabled"`
+	// AWSCredentials overrides the top-level setting for one function.
+	AWSCredentials string `json:"awsCredentials"`
 }
 
 type Schedules struct {
@@ -229,6 +247,12 @@ type Postgres struct {
 	URL                  string   `json:"url"`
 	AllowedHosts         []string `json:"allowedHosts"`
 	PendingMaxAgeMinutes int      `json:"pendingMaxAgeMinutes"`
+	// ExternalFunctions exist in AWS but not in this project's manifest;
+	// triggers may invoke them (recorded as unrouted) without raising.
+	ExternalFunctions []string `json:"externalFunctions"`
+	// Immediate records trigger invocations through dblink so they are
+	// delivered before the write commits and survive a rollback, as on RDS.
+	Immediate bool `json:"immediate"`
 }
 
 // Load reads localaws.json at path and the manifest it points to.
@@ -252,9 +276,19 @@ func Load(path string) (*Local, *Manifest, error) {
 	local.RepoRoot = resolveFrom(dir, local.RepoRoot)
 	local.DataDir = resolveFrom(dir, local.DataDir)
 
+	for name, o := range local.FunctionOverrides {
+		if o.AWSCredentials != "" && o.AWSCredentials != "dummy" && o.AWSCredentials != "inherit" {
+			return nil, nil, fmt.Errorf("%s: functionOverrides.%s.awsCredentials must be dummy or inherit", abs, name)
+		}
+	}
 	for envVar, fake := range local.ServiceURLEnv {
 		if _, ok := ServiceFakes[fake]; !ok {
 			return nil, nil, fmt.Errorf("%s: serviceUrlEnv.%s names unknown fake %q", abs, envVar, fake)
+		}
+	}
+	for pair, t := range local.HubSpot.AssociationTypes {
+		if from, to, ok := strings.Cut(pair, "/"); !ok || from == "" || to == "" || t.DefaultTypeID <= 0 {
+			return nil, nil, fmt.Errorf("%s: hubspot.associationTypes.%s needs a \"<fromType>/<toType>\" key and a defaultTypeId", abs, pair)
 		}
 	}
 	manifestRaw, err := os.ReadFile(local.Manifest)

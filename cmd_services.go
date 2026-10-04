@@ -183,8 +183,11 @@ func summarizeProps(props map[string]string) string {
 }
 
 func (c *client) stripe(args []string) error {
+	if len(args) > 0 && args[0] == "next" {
+		return c.stripeNext(args[1:])
+	}
 	if len(args) > 0 && args[0] != "ls" {
-		return errors.New("usage: localaws stripe ls (capture or cancel through Stripe's API, or send events with `localaws webhook stripe`)")
+		return errors.New("usage: localaws stripe ls | next [outcome] (capture or cancel through Stripe's API, or send events with `localaws webhook stripe`)")
 	}
 	var intents []map[string]any
 	if err := c.get("/_localaws/api/stripe/intents", &intents); err != nil {
@@ -200,6 +203,32 @@ func (c *client) stripe(args []string) error {
 	})
 }
 
+// stripeNext shows or sets the outcome of the next confirmation, which the
+// server checks against stripe.Outcomes.
+func (c *client) stripeNext(args []string) error {
+	var out struct {
+		Outcome *string `json:"outcome"`
+	}
+	switch len(args) {
+	case 0:
+		if err := c.get("/_localaws/api/stripe/next", &out); err != nil {
+			return err
+		}
+	case 1:
+		if err := c.post("/_localaws/api/stripe/next", map[string]string{"outcome": args[0]}, &out); err != nil {
+			return err
+		}
+	default:
+		return errors.New("usage: localaws stripe next [outcome]")
+	}
+	if out.Outcome == nil {
+		fmt.Println("no outcome set: each confirmation token decides its own")
+		return nil
+	}
+	fmt.Printf("the next confirmation will be %s, whatever its token; after that tokens decide again\n", *out.Outcome)
+	return nil
+}
+
 func (c *client) replay(args []string) error {
 	if len(args) == 0 || args[0] == "ls" {
 		s, err := c.status()
@@ -210,9 +239,13 @@ func (c *client) replay(args []string) error {
 			fmt.Println("no partner APIs are recorded: none of the replay variables in localaws.json are set in the env files")
 			return nil
 		}
-		return table("VARIABLE\tMODE\tRECORDINGS\tUPSTREAM", func(w *tabwriter.Writer) {
+		return table("VARIABLE\tMODE\tRECORDINGS\tUPSTREAM\tFAILING", func(w *tabwriter.Writer) {
 			for _, r := range s.Replay {
-				fmt.Fprintf(w, "%v\t%v\t%v\t%v\n", r["var"], r["mode"], r["recordings"], r["upstream"])
+				failing := "-"
+				if f, ok := r["failing"].(map[string]any); ok {
+					failing = fmt.Sprintf("%v ×%v", f["status"], f["remaining"])
+				}
+				fmt.Fprintf(w, "%v\t%v\t%v\t%v\t%s\n", r["var"], r["mode"], r["recordings"], r["upstream"], failing)
 			}
 		})
 	}
@@ -221,8 +254,26 @@ func (c *client) replay(args []string) error {
 		return c.post("/_localaws/api/replay/mode", map[string]string{"var": args[1], "mode": args[2]}, nil)
 	case args[0] == "clear" && len(args) == 2:
 		return c.post("/_localaws/api/replay/clear", map[string]string{"var": args[1]}, nil)
+	case args[0] == "fail" && (len(args) == 3 || len(args) == 4):
+		status := 0
+		if args[2] != "off" {
+			n, err := strconv.Atoi(args[2])
+			if err != nil {
+				return fmt.Errorf("status must be a number or off")
+			}
+			status = n
+		}
+		count := 1
+		if len(args) == 4 {
+			n, err := strconv.Atoi(args[3])
+			if err != nil || n < 1 {
+				return fmt.Errorf("count must be a positive number")
+			}
+			count = n
+		}
+		return c.post("/_localaws/api/replay/fail", map[string]any{"var": args[1], "status": status, "count": count}, nil)
 	}
-	return errors.New("usage: localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>")
+	return errors.New("usage: localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all> | fail <VAR> <status|off> [count]")
 }
 
 // reset clears saved state through the server, or deletes the files when

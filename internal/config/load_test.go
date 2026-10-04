@@ -40,6 +40,7 @@ func TestLoad(t *testing.T) {
 	}{
 		{"an unknown key", `{"manifest": "m.json", "prot": 1}`, manifestV1, `unknown field "prot"`},
 		{"a serviceUrlEnv naming no fake", `{"manifest": "m.json", "serviceUrlEnv": {"X_URL": "paypal"}}`, manifestV1, `serviceUrlEnv.X_URL names unknown fake "paypal"`},
+		{"a HubSpot association pair with no default type", `{"manifest": "m.json", "hubspot": {"associationTypes": {"deals/p1_legs": {"inverseDefaultTypeId": 9}}}}`, manifestV1, `hubspot.associationTypes.deals/p1_legs needs a "<fromType>/<toType>" key and a defaultTypeId`},
 		{"a manifest of another schema", `{"manifest": "m.json"}`, `{"schemaVersion": 2}`, "has manifest schema 2; this localaws reads schema 1"},
 		{"a manifest with no schema", `{"manifest": "m.json"}`, `{"functions": []}`, "has manifest schema 0"},
 		{"a missing manifest, naming the command that makes it", `{"manifest": "gone.json", "manifestCommand": "make manifest"}`, manifestV1, "generate it with `make manifest`"},

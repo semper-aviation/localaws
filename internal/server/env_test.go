@@ -18,12 +18,15 @@ func TestFunctionEnv(t *testing.T) {
 	str := func(s string) *string { return &s }
 	local := &config.Local{
 		Port: 4566, AccountID: "000000000000", Region: "us-east-2", DataDir: t.TempDir(),
-		FunctionEnv:       map[string]*string{"APP_ENV": null, "IS_API": str("false")},
-		FunctionOverrides: map[string]config.FunctionOverride{"twilio-fn": {Env: map[string]*string{"TWILIO_WEBHOOK_CALLBACK_URL": str("localaws:function-url:twilio-fn")}}},
-		EnvDefaults:       map[string]string{"SLACK_API_KEY": "xoxb-localaws", "STRIPE_API_KEY": "sk_test_localaws"},
-		QueueURLEnv:       map[string]string{"HUBSPOT_QUEUE_URL": "goodwin-hubspot-book-trip-sandbox"},
-		HookURLEnv:        map[string]string{"MAILMODO_API_URL": "mailmodo"},
-		ServiceURLEnv:     map[string]string{"SLACK_API_BASE_URL": "slack", "STRIPE_API_BASE_URL": "stripe"},
+		FunctionEnv: map[string]*string{"APP_ENV": null, "IS_API": str("false")},
+		FunctionOverrides: map[string]config.FunctionOverride{
+			"twilio-fn":  {Env: map[string]*string{"TWILIO_WEBHOOK_CALLBACK_URL": str("localaws:function-url:twilio-fn")}},
+			"bedrock-fn": {AWSCredentials: "inherit", Env: map[string]*string{"TZ": str("America/New_York")}},
+		},
+		EnvDefaults:   map[string]string{"SLACK_API_KEY": "xoxb-localaws", "STRIPE_API_KEY": "sk_test_localaws"},
+		QueueURLEnv:   map[string]string{"HUBSPOT_QUEUE_URL": "goodwin-hubspot-book-trip-sandbox"},
+		HookURLEnv:    map[string]string{"MAILMODO_API_URL": "mailmodo"},
+		ServiceURLEnv: map[string]string{"SLACK_API_BASE_URL": "slack", "STRIPE_API_BASE_URL": "stripe"},
 	}
 	manager, err := lambda.NewManager(lambda.Options{DataDir: local.DataDir, Region: "us-east-2", Account: "000000000000", Environment: "sandbox"})
 	if err != nil {
@@ -63,6 +66,7 @@ func TestFunctionEnv(t *testing.T) {
 		{"AWS_ACCESS_KEY_ID", "localaws"}, // dummy credentials beat real ones
 		{"AWS_REGION", "us-east-2"},
 		{"REGION", "us-east-2"}, // only functionEnv nulls unset an env-file variable
+		{"TZ", ":UTC"},          // Lambda runs every function in UTC
 	}
 	for _, c := range cases {
 		if got := env[c.key]; got != c.want {
@@ -74,6 +78,13 @@ func TestFunctionEnv(t *testing.T) {
 			t.Errorf("%s should be unset, is %q", key, v)
 		}
 	}
+
+	t.Run("a function that inherits credentials keeps the real ones, but not its own TZ", func(t *testing.T) {
+		env := guard.EnvMap(s.functionEnv("bedrock-fn", nil))
+		if env["AWS_PROFILE"] != "my-sandbox" || env["AWS_ACCESS_KEY_ID"] != "AKIAREAL" || env["TZ"] != ":UTC" {
+			t.Fatalf("AWS_PROFILE=%q AWS_ACCESS_KEY_ID=%q TZ=%q", env["AWS_PROFILE"], env["AWS_ACCESS_KEY_ID"], env["TZ"])
+		}
+	})
 }
 
 func TestMissingDefaults(t *testing.T) {

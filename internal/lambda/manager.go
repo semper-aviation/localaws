@@ -73,6 +73,10 @@ type Options struct {
 	AsyncRetryDelays []time.Duration
 	// BuildCommand is suggested when a handler has not been built.
 	BuildCommand string
+	// NoFreeze keeps idle environments running. Lambda freezes them, so
+	// work a handler leaves running (an un-awaited promise, a timer) stalls
+	// until the next event; turn it off to attach a debugger.
+	NoFreeze bool
 }
 
 // ErrUnknownFunction is returned for a name no stack defines.
@@ -461,6 +465,19 @@ func (w *worker) kill() {
 	}
 }
 
+// freeze stops (or resumes) the environment's processes while it waits for
+// an event, as Lambda does.
+func (w *worker) freeze(stop bool) {
+	if w.fn.m.opts.NoFreeze || w.cmd == nil || w.cmd.Process == nil {
+		return
+	}
+	signal := syscall.SIGCONT
+	if stop {
+		signal = syscall.SIGSTOP
+	}
+	_ = syscall.Kill(-w.cmd.Process.Pid, signal)
+}
+
 func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 	f := w.fn
 	w.mu.Lock()
@@ -486,8 +503,14 @@ func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 	var inv *invocation
 	select {
 	case inv = <-f.queue:
-	case <-w.recycle:
-	case <-r.Context().Done():
+	default:
+		w.freeze(true)
+		select {
+		case inv = <-f.queue:
+		case <-w.recycle:
+		case <-r.Context().Done():
+		}
+		w.freeze(false)
 	}
 	f.idle.Add(-1)
 	if inv == nil {

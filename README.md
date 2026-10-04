@@ -9,22 +9,22 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 
 | Piece | What localaws does |
 |---|---|
-| **Lambda** | Each function in the manifest, run by a Node process that speaks the Lambda Runtime API. Warm environments are reused, then recycled after a rebuild. The function's timeout is enforced. Failed async events are retried twice. Functions with a function URL get a local one (payload format 2.0). |
+| **Lambda** | Each function in the manifest, run by a Node process that speaks the Lambda Runtime API, in UTC. Warm environments are reused, then recycled after a rebuild, and frozen between events as Lambda freezes them, so work a handler leaves running waits for the next event. The function's timeout is enforced. Failed async events are retried twice. Functions with a function URL get a local one (payload format 2.0). |
 | **Postgres triggers** | A local database gets a stand-in for RDS's `aws_lambda.invoke`, so triggers that invoke Lambdas invoke the local functions. |
-| **SQS** | Standard and FIFO queues (JSON protocol) with visibility timeouts, long polling, delays, deduplication and dead-letter redrive. Queues that feed a Lambda are polled the way its event source mapping polls them, including `ReportBatchItemFailures`. |
+| **SQS** | Standard and FIFO queues (JSON protocol) with visibility timeouts, long polling, delays, deduplication and dead-letter redrive. A standard queue keeps a message group id, as fair queues do, and refuses a deduplication id. A send to a queue nobody declared fails with `QueueDoesNotExist`. Queues that feed a Lambda are polled the way its event source mapping polls them, including `ReportBatchItemFailures`. |
 | **EventBridge** | `cron(...)` and `rate(...)` schedules (off by default; run one on demand). Rules with an event pattern receive S3 "Object Created" events from buckets that send them. |
-| **S3** | Path-style S3 backed by plain files, with multipart uploads and presigned URLs. |
+| **S3** | Path-style S3 backed by plain files, with multipart uploads and presigned URLs. Keys are case-sensitive, even on a macOS disk that is not. |
 | **KMS** | Encrypt, Decrypt and GenerateDataKey under a key kept in the data directory. |
 | **Secrets Manager** | `GetSecretValue` for the secrets in `localaws.json`. |
-| **SendGrid** | Mail is caught; email validation always answers. |
-| **Slack** | `chat.postMessage` is caught; `conversations.list` knows the configured channels plus every channel the code posts to. |
-| **Twilio** | SMS is caught; Lookup v2 normalises numbers. Each message gets the "sent" and "delivered" status callbacks a Messaging Service would send. |
-| **Push notifications** | Firebase Cloud Messaging sends are caught. A token starting with `invalid` fails like an expired one. |
-| **Stripe** | PaymentIntents: create, confirm, capture, cancel. Each change sends the matching signed event to the configured webhook function. A confirmation token containing `decline` is declined; one containing `3ds` requires authentication. |
-| **HubSpot** | An in-memory CRM: objects (single, batch, search), associations and property definitions. |
+| **SendGrid** | Mail is caught once it passes the checks SendGrid makes (a `to` in every personalization, no address twice in one). Custom args keep their JSON types, and `localaws webhook sendgrid` reports each recipient with its own personalization's args. Email validation answers Invalid for a malformed address, a local part starting `invalid` or an `.invalid` domain. |
+| **Slack** | `chat.postMessage` (refusing blocks Slack would refuse) and `files.uploadV2` are caught; `conversations.list` knows the configured channels plus every channel the code posts to. `slack.strict` answers `channel_not_found` for others. |
+| **Twilio** | SMS is caught: a Messaging Service send starts `accepted`, and a `To` Twilio can't route fails with 21211. Each message gets the "sent" and "delivered" status callbacks a Messaging Service would send. Lookup v2 normalises and validates numbers. |
+| **Push notifications** | Firebase Cloud Messaging sends are caught. A token starting with `invalid` fails like an expired one; `invalid-argument`, `mismatched`, `internal-error` or `unavailable` give those FCM errors. |
+| **Stripe** | PaymentIntents: create, confirm, capture, cancel, refusing what Stripe refuses (empty parameters, a bad `return_url`, confirming with no payment method) and replaying requests that repeat an `Idempotency-Key`. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error; one containing `3ds` requires authentication. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. |
+| **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique, and values are checked against the property definitions you give it. |
 | **Outbound webhooks** | Any URL configured as a hook (`/_hooks/<name>`) is caught. You choose what each one answers, to test failure handling. |
 | **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com or Nylas webhook to the local function that receives it, so its signature check runs for real. |
-| **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that. |
+| **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. |
 
 State survives restarts (queues, captured messages, HubSpot, Stripe,
 invocation history, S3, recordings) in the data directory. `localaws reset
@@ -35,7 +35,7 @@ invocation history, S3, recordings) in the data directory. `localaws reset
 Releases carry a binary for macOS and Linux on amd64 and arm64:
 
 ```bash
-gh release download v0.1.0 --repo semper-aviation/localaws --pattern 'localaws_darwin_arm64.tar.gz' --output - | tar -xz localaws
+gh release download v0.2.0 --repo semper-aviation/localaws --pattern 'localaws_darwin_arm64.tar.gz' --output - | tar -xz localaws
 ```
 
 A project usually pins a version with a small wrapper script that
@@ -106,8 +106,10 @@ localaws hooks respond zapier 503                # make a hook's deliveries fail
 localaws hubspot ls deals
 localaws hubspot put deals 123456 dealname="Example" dealstage=closedwon
 localaws stripe ls
+localaws stripe next insufficient_funds          # the next confirmation fails so, whatever its token
 localaws replay ls
 localaws replay mode FLIGHTAWARE_API_URL replay  # offline: never call the real API
+localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 2  # throttle the next two calls
 
 localaws sqs ls | peek <queue> | redrive <dlq>
 localaws reset outbox                            # or sqs, hubspot, stripe, invocations, all
@@ -126,8 +128,8 @@ Each function gets, in order (later wins):
 5. localaws's URLs: `serviceUrlEnv`, `hookUrlEnv`, `queueUrlEnv` and the replay proxies
 6. `functionEnv`
 7. `functionOverrides.<function>.env`
-8. the region, the AWS endpoints and, unless `awsCredentials` is
-   `"inherit"`, dummy AWS credentials
+8. the region, `TZ=:UTC`, the AWS endpoints and, unless `awsCredentials`
+   is `"inherit"`, dummy AWS credentials
 
 A `null` value in `functionEnv` or an override unsets a variable. A value can also be one of these
 markers, which are expanded per function:
@@ -155,25 +157,32 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envFiles` | none | Variables every function gets |
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
-| `functionOverrides` | none | Per function: `{ "env": {...}, "disabled": true }` |
+| `functionOverrides` | none | Per function: `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
 | `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot` or `push`. Set to that fake's URL for functions; printed by `localaws env` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (default 200) |
-| `replay` | none | Variable → `{ "mode", "upstream", "matchBody" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`. The upstream defaults to the variable's value in the env files |
+| `replay` | none | Variable → `{ "mode", "upstream", "matchBody", "sigv4" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`. The upstream defaults to the variable's value in the env files. `sigv4` names an AWS service to sign for (e.g. `"bedrock"`): the caller's signature is dropped and the request re-signed with the credentials localaws runs with, which only recording needs |
 | `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs; `authorizationEnv` (Checkout.com) the `Authorization` header |
 | `secrets` | none | Secret name → value (a string, or JSON that is sent as a string) |
-| `slack.channels` | none | `[{ "name", "id" }]` that `conversations.list` reports up front |
-| `hubspot` | lenient, no properties | `strict: true` answers 404 for updates to unknown objects; `properties` (keyed `"<objectType>/<name>"`) gives `getByName` its options |
+| `slack.channels` | none | `[{ "name", "id", "member" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel` |
+| `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them |
+| `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
+| `hubspot.properties` | none | Keyed `"<objectType>/<name>"`: `{ "label", "type", "fieldType", "options" }`. `getByName` serves them, and writes are refused as HubSpot would: a value missing from an enumeration's options, or a `number` that is not one |
+| `hubspot.associationTypes` | contacts, companies, deals | Keyed `"<fromType>/<toType>"`: `{ "defaultTypeId", "inverseDefaultTypeId" }`, the unlabelled type every association between the two carries and its id read from the other side. Built in between contacts, companies and deals |
+| `hubspot.associationLabels` | `Primary` | Association type id → label. A label's id read from the other side stays the same |
 | `twilio.autoStatusCallbacks` | `false` | Send the callbacks a Messaging Service would |
-| `stripe.autoWebhooks` | `false` | Send the events Stripe would for each PaymentIntent change |
-| `awsCredentials` | `"dummy"` | `"inherit"` passes your shell's AWS credentials through, for functions that call real AWS services such as Bedrock |
+| `stripe.autoWebhooks` | `false` | Send the events Stripe would for each PaymentIntent and charge change |
+| `awsCredentials` | `"dummy"` | `"inherit"` passes your shell's AWS credentials through, for functions that call real AWS services; `functionOverrides` can set it per function |
+| `freezeIdleFunctions` | `true` | Freeze an environment between events, as Lambda does; `false` keeps it running, e.g. for a debugger |
 | `watch` | none | Directories whose changes restart warm functions (a rebuild) |
 | `schedules` | off | `{ "enabled": true, "only": [functions] }`; same as `serve --schedules` |
 | `asyncRetryDelaysSeconds` | `[5, 10]` | Lambda waits about 1 and 2 minutes |
 | `sqsFailureVisibilitySeconds` | the queue's | How long a failed batch stays invisible; AWS uses the queue's visibility timeout |
 | `functionConcurrency` | `1` | Environments per function, unless the manifest reserves fewer |
-| `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes" }`. Without `url`, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
+| `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes", "externalFunctions", "immediate" }`. Without `url`, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
+| `postgres.externalFunctions` | none | Functions that triggers call but another project deploys. Their invocations are recorded as `unrouted` instead of raising `ResourceNotFoundException` |
+| `postgres.immediate` | `false` | Invoke inside the writing transaction, as RDS does, through `dblink` (see [Postgres triggers](#postgres-triggers)) |
 | `extraQueues`, `extraBuckets` | none | Resources the manifest does not have, in its format |
 | `guard.allow` | none | Production-guard rules to waive, by id |
 | `appEnvFile` | none | Named in `localaws env`'s output |
@@ -187,9 +196,42 @@ enabled, localaws installs a schema named `aws_lambda` with the same
 function on the local database. Each call becomes a row in
 `localaws.lambda_invocations` plus a `NOTIFY`. localaws listens, runs the
 function, and records the outcome on the row:
-- `succeeded`, `failed` or `unrouted` (no such function)
+- `succeeded`, `failed` or `unrouted` (an external or disabled function)
 - the request id
 - any error
+
+As on RDS, a call that Lambda would reject raises an error, which aborts the
+statement that fired the trigger:
+- **A payload over Lambda's limit:** 1 MB (1,048,576 bytes) for an `Event`
+  invocation, 6 MB (6,291,456 bytes) otherwise. The error names
+  `RequestEntityTooLargeException`, the function and the payload's size.
+- **A function that does not exist:** `ResourceNotFoundException: Function
+  not found: <arn>`. The functions that exist are the manifest's plus
+  `postgres.externalFunctions`, which lists functions that triggers call but
+  another project deploys. Calls to those are recorded as `unrouted` and
+  never raise. A trigger may name a function by bare name, as
+  `<name>:<region>` (what `aws_commons.create_lambda_function_arn`
+  returns), by full ARN, or without its environment suffix. localaws
+  rewrites this list (`localaws.functions`) each time it installs the shim.
+
+**When the function runs.** By default an invocation is delivered when the
+writing transaction commits, and a rolled-back write invokes nothing. RDS
+invokes inside the transaction instead. Set `postgres.immediate` to do the
+same: the function can run before the write commits, and a rolled-back
+write still invokes it. localaws then creates the `dblink` extension, and
+the shim records each call over its own connection back to the database,
+which commits independently of the write. That connection uses the writing
+role, the local socket and no password, so:
+- the writing role must be a superuser (`dblink` refuses a connection
+  without a password for any other role)
+- `pg_hba.conf` must trust (or peer-authenticate) local socket connections
+
+The official `postgres` Docker image meets both for its `POSTGRES_USER`.
+If localaws cannot create `dblink` or open that connection when it installs
+the shim, it warns and delivers after the commit. If one call cannot open
+it (say, a write by a role that is not a superuser), that call is delivered
+after the commit with a `NOTICE`; the write still succeeds. Each call opens
+a new connection, so a write that fires many triggers is slower.
 
 `localaws db install` installs it without serving.
 
@@ -201,20 +243,26 @@ extension.
 
 - **Trigger timing.** RDS invokes the Lambda inside the writing transaction:
   a rolled-back write still fires, and the function can run before the
-  commit. Locally the invocation is delivered after the commit, and a
-  rolled-back write does not fire.
+  commit. By default the invocation is delivered after the commit, and a
+  rolled-back write does not fire. `postgres.immediate` behaves like RDS
+  (see [Postgres triggers](#postgres-triggers) for what it needs).
+- **Trigger results.** `aws_lambda.invoke` returns nothing and does not wait
+  for the function: a `RequestResponse` call runs like an `Event`, so a
+  trigger cannot read the function's response.
 - **Retries.** Retry delays are shortened. Retry counts, receive counts and
   dead-letter redrive match AWS.
 - **Concurrency.** One environment per function by default, so a function's
   events run one at a time.
 - **Not emulated.** IAM and VPC networking. Other AWS services fail with the
-  dummy credentials unless `awsCredentials` is `"inherit"`.
+  dummy credentials unless `awsCredentials` is `"inherit"`, or are recorded
+  through `replay` with `sigv4`.
 - **KMS.** Data encrypted by real KMS cannot be decrypted locally.
 - **The fakes cover what Lambdas commonly call, not whole APIs.** SendGrid
   renders dynamic templates on its side, so the outbox shows a template's id
-  and data rather than the finished email. Slack accepts any channel.
-- **S3.** Path-style only. On a default macOS disk, bucket and object names
-  are case-insensitive. There are no versions, ACLs or tags.
+  and data rather than the finished email. Slack accepts any channel unless
+  `slack.strict` is on.
+- **S3.** Path-style only. A write to a bucket nobody declared creates it,
+  where S3 would answer `NoSuchBucket`. There are no versions, ACLs or tags.
 
 ## Safety
 

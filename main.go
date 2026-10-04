@@ -61,7 +61,11 @@ Webhooks into the local webhook functions (signed like the real thing)
 Service fakes
   localaws hubspot ls [type] | show <type> <id> | put <type> <id> key=value…
   localaws stripe ls
+  localaws stripe next [outcome]                  the next confirmation's outcome, whatever its token:
+      succeed | decline | insufficient_funds | lost_card | stolen_card |
+      expired_card | incorrect_cvc | processing_error | 3ds
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
+  localaws replay fail <VAR> <status|off> [count]  next requests answer status (an outage)
   localaws reset [component|all]                  forget saved state
   localaws db install                             install the trigger shim without serving
   localaws version
@@ -214,9 +218,14 @@ func dbInstall(local *config.Local, manifest *config.Manifest, args []string) er
 			return err
 		}
 	}
-	if err := pgbridge.Install(context.Background(), url, local.Postgres.AllowedHosts); err != nil {
+	immediate, err := pgbridge.Install(context.Background(), url, server.PostgresSettings(local, manifest))
+	if err != nil {
 		return err
 	}
-	fmt.Println("installed the aws_lambda shim on", pgbridge.Redacted(url))
+	if immediate {
+		fmt.Println("installed the aws_lambda shim on", pgbridge.Redacted(url), "(invocations recorded immediately, through dblink)")
+	} else {
+		fmt.Println("installed the aws_lambda shim on", pgbridge.Redacted(url))
+	}
 	return nil
 }

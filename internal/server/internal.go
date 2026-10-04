@@ -432,6 +432,27 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/stripe/intents":
 		writeJSON(w, http.StatusOK, s.Stripe.List())
 
+	case path == "/api/stripe/next" && r.Method == http.MethodPost:
+		var req struct {
+			Outcome string `json:"outcome"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.Stripe.SetNext(req.Outcome); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"outcome": req.Outcome})
+
+	case path == "/api/stripe/next":
+		var next any // null when the tokens decide
+		if n := s.Stripe.Next(); n != "" {
+			next = n
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"outcome": next})
+
 	// --- replay
 	case path == "/api/replay/mode" && r.Method == http.MethodPost:
 		var req struct {
@@ -440,6 +461,19 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = decode(r, &req)
 		if err := s.Replay.SetMode(req.Var, req.Mode); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Replay.Services())
+
+	case path == "/api/replay/fail" && r.Method == http.MethodPost:
+		var req struct {
+			Var    string `json:"var"`
+			Status int    `json:"status"`
+			Count  int    `json:"count"`
+		}
+		_ = decode(r, &req)
+		if err := s.Replay.Fail(req.Var, req.Status, req.Count); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}

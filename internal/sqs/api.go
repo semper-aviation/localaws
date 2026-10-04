@@ -353,9 +353,10 @@ func (a *API) dispatch(r *http.Request, action string, body []byte) (any, error)
 	return nil, &Error{"UnsupportedOperation", "AWS.SimpleQueueService.UnsupportedOperation", "localaws does not implement SQS " + action}
 }
 
-// queueName takes the queue from a URL of any host, so a real
-// https://sqs.<region>.amazonaws.com/<account>/<name> URL left in an env file
-// still reaches the local queue of that name.
+// queueName takes the queue from the URL's last segment. Only URLs on
+// localaws arrive here: SDK v3 sends a request to its QueueUrl's host, so a
+// real sqs.<region>.amazonaws.com URL goes to AWS (`localaws doctor` flags
+// one in the env files).
 func (a *API) queueName(queueURL string) (string, error) {
 	if queueURL == "" {
 		return "", errMissing("The request must contain the parameter QueueUrl.")
@@ -427,6 +428,8 @@ func SystemAttributes(m Message, names []string, account string) map[string]stri
 	}
 	if m.GroupID != "" {
 		all["MessageGroupId"] = m.GroupID
+	}
+	if m.SequenceNumber != "" { // FIFO only
 		all["MessageDeduplicationId"] = m.DeduplicationID
 		all["SequenceNumber"] = m.SequenceNumber
 	}

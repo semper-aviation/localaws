@@ -56,7 +56,51 @@ func NewStore(root string) (*Store, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
+	if err := migrateCase(root); err != nil {
+		return nil, err
+	}
 	return &Store{root: root}, nil
+}
+
+// migrateCase renames files stored before uppercase letters were escaped.
+func migrateCase(root string) error {
+	var paths []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		depth := len(strings.Split(rel, string(filepath.Separator)))
+		if d.IsDir() && d.Name() == ".uploads" {
+			return filepath.SkipDir
+		}
+		if depth >= 2 { // below a bucket
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// Deepest first, so renaming a directory doesn't move paths still to do.
+	sort.Slice(paths, func(i, j int) bool {
+		return strings.Count(paths[i], string(filepath.Separator)) > strings.Count(paths[j], string(filepath.Separator))
+	})
+	for _, path := range paths {
+		name := filepath.Base(path)
+		suffix := ""
+		for _, sfx := range []string{objectSuffix, metaSuffix} {
+			if strings.HasSuffix(name, sfx) {
+				name, suffix = strings.TrimSuffix(name, sfx), sfx
+			}
+		}
+		if encoded := encodeSegment(decodeSegment(name)); encoded != name {
+			if err := os.Rename(path, filepath.Join(filepath.Dir(path), encoded+suffix)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Root is the directory buckets live in.
@@ -109,7 +153,23 @@ func encodeSegment(seg string) string {
 	case "..":
 		return "%2E%2E"
 	}
-	return url.PathEscape(seg)
+	// S3 keys are case-sensitive and a default macOS disk is not, so
+	// uppercase letters are escaped too: IMG.JPG and img.jpg are two files.
+	escaped := url.PathEscape(seg)
+	var b strings.Builder
+	for i := 0; i < len(escaped); i++ {
+		c := escaped[i]
+		switch {
+		case c == '%' && i+2 < len(escaped):
+			b.WriteString(escaped[i : i+3])
+			i += 2
+		case c >= 'A' && c <= 'Z':
+			fmt.Fprintf(&b, "%%%02X", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func decodeSegment(seg string) string {

@@ -234,8 +234,7 @@ func (e *Engine) DeleteQueue(name string) error {
 	return nil
 }
 
-// Send enqueues a message. A send to an unknown queue creates it, because
-// several queues the code writes to are created outside these stacks.
+// Send enqueues a message.
 func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 	if in.Body == "" {
 		return SendOutput{}, errMissing("The request must contain the parameter MessageBody.")
@@ -247,8 +246,8 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 	defer e.mu.Unlock()
 	q, ok := e.queues[name]
 	if !ok {
-		logx.Warnf("sqs", "send to unknown queue %s: creating it (no consumer is attached)", name)
-		q = e.createLocked(QueueConfig{Name: name})
+		logx.Warnf("sqs", "send to unknown queue %s (declare queues the stacks don't create in localaws.json extraQueues)", name)
+		return SendOutput{}, errQueueMissing(name)
 	}
 	now := time.Now()
 	msg := &Message{
@@ -282,14 +281,17 @@ func (e *Engine) Send(name string, in SendInput) (SendOutput, error) {
 			return SendOutput{MessageID: entry.messageID, MD5OfBody: msg.MD5OfBody, MD5OfAttributes: msg.MD5OfAttributes, SequenceNumber: entry.sequence}, nil
 		}
 		e.sequence++
-		msg.GroupID = in.GroupID
 		msg.DeduplicationID = dedupID
 		msg.SequenceNumber = fmt.Sprintf("%020d", e.sequence)
 		q.dedup[dedupID] = dedupEntry{messageID: msg.ID, sequence: msg.SequenceNumber, at: now}
 		if in.Delay != nil && *in.Delay > 0 {
 			return SendOutput{}, errInvalid("Value for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type.")
 		}
+	} else if in.DeduplicationID != "" {
+		return SendOutput{}, errInvalid("Value " + in.DeduplicationID + " for parameter MessageDeduplicationId is invalid. Reason: The request includes a parameter that is not valid for this queue type.")
 	}
+	// A standard queue keeps a group id too (fair queues) and reports it.
+	msg.GroupID = in.GroupID
 	delay := q.cfg.Delay
 	if in.Delay != nil {
 		delay = *in.Delay

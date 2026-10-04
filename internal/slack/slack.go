@@ -1,13 +1,17 @@
 // Package slack is the part of Slack's Web API the code uses:
-// chat.postMessage (captured to the outbox) and conversations.list.
+// chat.postMessage and file uploads (captured to the outbox), and
+// conversations.list.
 package slack
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"sort"
@@ -15,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/outbox"
@@ -24,20 +29,33 @@ import (
 type Channel struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// NotMember makes posting answer not_in_channel, as Slack does when the
+	// bot has not been added to the channel.
+	NotMember bool `json:"-"`
 }
 
-// API serves /_slack/api/<method>.
+// API serves /_slack/api/<method> and the file upload URLs it hands out.
 type API struct {
 	Outbox *outbox.Store
+	// Strict answers channel_not_found for channels it does not know,
+	// instead of adding them.
+	Strict bool
 
 	mu       sync.Mutex
 	channels map[string]Channel // by id
+	uploads  map[string]*upload // by file id
 	seq      atomic.Int64
 }
 
+type upload struct {
+	filename string
+	data     []byte
+	uploaded bool
+}
+
 // New returns a Slack fake that knows the configured channels.
-func New(store *outbox.Store, channels []Channel) *API {
-	a := &API{Outbox: store, channels: map[string]Channel{}}
+func New(store *outbox.Store, channels []Channel, strict bool) *API {
+	a := &API{Outbox: store, Strict: strict, channels: map[string]Channel{}, uploads: map[string]*upload{}}
 	for _, c := range channels {
 		if c.ID == "" {
 			c.ID = channelID(c.Name)
@@ -67,6 +85,10 @@ func looksLikeID(s string) bool {
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if id, ok := strings.CutPrefix(r.URL.Path, "/_slack/upload/"); ok {
+		a.receiveUpload(w, r, id)
+		return
+	}
 	method := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/_slack"), "/api/")
 	params, err := readParams(r)
 	if err != nil {
@@ -76,11 +98,15 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch method {
 	case "chat.postMessage":
 		a.postMessage(w, params)
+	case "files.getUploadURLExternal":
+		a.getUploadURL(w, r, params)
+	case "files.completeUploadExternal":
+		a.completeUpload(w, params)
 	case "conversations.list":
 		a.mu.Lock()
 		list := make([]map[string]any, 0, len(a.channels))
 		for _, c := range a.channels {
-			list = append(list, map[string]any{"id": c.ID, "name": c.Name, "is_channel": true, "is_private": false, "is_member": true, "is_archived": false})
+			list = append(list, map[string]any{"id": c.ID, "name": c.Name, "is_channel": true, "is_private": false, "is_member": !c.NotMember, "is_archived": false})
 		}
 		a.mu.Unlock()
 		sort.Slice(list, func(i, j int) bool { return list[i]["name"].(string) < list[j]["name"].(string) })
@@ -88,18 +114,20 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "auth.test":
 		writeJSON(w, map[string]any{"ok": true, "url": "https://localaws.slack.com/", "team": "localaws", "user": "localaws-bot", "team_id": "T0LOCALAWS", "user_id": "U0LOCALAWS", "bot_id": "B0LOCALAWS"})
 	default:
-		writeJSON(w, map[string]any{"ok": false, "error": "unknown_method", "localaws": "only chat.postMessage, conversations.list and auth.test are emulated"})
+		writeJSON(w, map[string]any{"ok": false, "error": "unknown_method", "localaws": "only chat.postMessage, files.getUploadURLExternal, files.completeUploadExternal, conversations.list and auth.test are emulated"})
 	}
 }
 
-func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
-	channel, _ := params["channel"].(string)
-	if channel == "" {
-		writeJSON(w, map[string]any{"ok": false, "error": "channel_not_found"})
-		return
-	}
+// resolveChannel finds the channel a name or id refers to. Outside strict
+// mode an unknown channel is added, so a message is never lost; Slack would
+// answer channel_not_found. It returns the Slack error, if any.
+func (a *API) resolveChannel(channel string) (Channel, string) {
 	channel = strings.TrimPrefix(channel, "#")
+	if channel == "" {
+		return Channel{}, "channel_not_found"
+	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	resolved, ok := a.channels[channel]
 	if !ok {
 		for _, c := range a.channels {
@@ -110,8 +138,9 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 		}
 	}
 	if !ok {
-		// Slack would answer channel_not_found for a channel the bot is not
-		// in; locally any channel is accepted so a message is never lost.
+		if a.Strict {
+			return Channel{}, "channel_not_found"
+		}
 		name := channel
 		if looksLikeID(channel) {
 			name = strings.ToLower(channel)
@@ -122,10 +151,41 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 		}
 		a.channels[resolved.ID] = resolved
 	}
-	a.mu.Unlock()
+	if resolved.NotMember {
+		return Channel{}, "not_in_channel"
+	}
+	return resolved, ""
+}
+
+func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
+	channel, _ := params["channel"].(string)
+	text, _ := params["text"].(string)
+	blocks := decodeJSONString(params["blocks"])
+	if problems := checkBlocks(blocks); len(problems) > 0 {
+		messages := make([]string, len(problems))
+		for i, p := range problems {
+			messages[i] = "[ERROR] " + p
+		}
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_blocks", "errors": problems, "response_metadata": map[string]any{"messages": messages}})
+		return
+	}
+	_, hasBlocks := params["blocks"]
+	_, hasAttachments := params["attachments"]
+	if text == "" && !hasBlocks && !hasAttachments {
+		writeJSON(w, map[string]any{"ok": false, "error": "no_text"})
+		return
+	}
+	if len([]rune(text)) > maxTextLength {
+		writeJSON(w, map[string]any{"ok": false, "error": "msg_too_long"})
+		return
+	}
+	resolved, slackErr := a.resolveChannel(channel)
+	if slackErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": slackErr})
+		return
+	}
 
 	ts := fmt.Sprintf("%d.%06d", time.Now().Unix(), a.seq.Add(1)%1000000)
-	text, _ := params["text"].(string)
 	message := map[string]any{"channel": resolved.ID, "text": text}
 	for _, key := range []string{"blocks", "attachments"} {
 		if v, ok := params[key]; ok {
@@ -157,6 +217,174 @@ func (a *API) postMessage(w http.ResponseWriter, params map[string]any) {
 		"ts":      ts,
 		"message": map[string]any{"type": "message", "text": text, "bot_id": "B0LOCALAWS", "ts": ts},
 	})
+}
+
+// Slack's limits on what chat.postMessage accepts.
+const (
+	maxTextLength        = 40000
+	maxBlocks            = 50
+	maxSectionTextLength = 3000
+	maxHeaderTextLength  = 150
+)
+
+// checkBlocks returns what Slack would reject in Block Kit blocks, in its
+// "message [json-pointer:...]" form.
+func checkBlocks(blocks any) []string {
+	list, ok := blocks.([]any)
+	if !ok {
+		return nil
+	}
+	var problems []string
+	if len(list) > maxBlocks {
+		problems = append(problems, fmt.Sprintf("no more than %d items allowed [json-pointer:/blocks]", maxBlocks))
+	}
+	for i, b := range list {
+		block, _ := b.(map[string]any)
+		text, hasText := block["text"].(map[string]any)
+		value, _ := text["text"].(string)
+		pointer := fmt.Sprintf("[json-pointer:/blocks/%d/text/text]", i)
+		switch block["type"] {
+		case "section":
+			_, hasFields := block["fields"]
+			switch {
+			case hasText && value == "" && !hasFields:
+				problems = append(problems, "must be more than 0 characters "+pointer)
+			case len([]rune(value)) > maxSectionTextLength:
+				problems = append(problems, fmt.Sprintf("must be less than %d characters %s", maxSectionTextLength+1, pointer))
+			}
+		case "header":
+			if len([]rune(value)) > maxHeaderTextLength {
+				problems = append(problems, fmt.Sprintf("must be less than %d characters %s", maxHeaderTextLength+1, pointer))
+			}
+		}
+	}
+	return problems
+}
+
+// getUploadURL is step 1 of files.uploadV2: a URL for the file's bytes.
+func (a *API) getUploadURL(w http.ResponseWriter, r *http.Request, params map[string]any) {
+	filename, _ := params["filename"].(string)
+	if filename == "" {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
+		return
+	}
+	id := fmt.Sprintf("F0LOCAL%06d", a.seq.Add(1)%1000000)
+	a.mu.Lock()
+	a.uploads[id] = &upload{filename: filename}
+	a.mu.Unlock()
+	writeJSON(w, map[string]any{"ok": true, "upload_url": "http://" + r.Host + "/_slack/upload/" + id, "file_id": id})
+}
+
+// receiveUpload is step 2: the bytes, posted to the URL from step 1.
+func (a *API) receiveUpload(w http.ResponseWriter, r *http.Request, id string) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, 50*1024*1024))
+	a.mu.Lock()
+	up, ok := a.uploads[id]
+	if ok && err == nil {
+		up.data, up.uploaded = fileContent(r.Header.Get("Content-Type"), data), true
+	}
+	a.mu.Unlock()
+	if !ok || err != nil {
+		http.Error(w, "upload not found", http.StatusNotFound)
+		return
+	}
+	fmt.Fprintf(w, "OK - %d", len(data))
+}
+
+// fileContent takes the file out of a multipart body (the SDK sends one
+// part, named "body"); any other body is the file itself.
+func fileContent(contentType string, body []byte) []byte {
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") {
+		return body
+	}
+	part, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).NextPart()
+	if err != nil {
+		return body
+	}
+	content, err := io.ReadAll(part)
+	if err != nil {
+		return body
+	}
+	return content
+}
+
+// completeUpload is step 3: share the uploaded files in a channel, which is
+// what lands in the outbox.
+func (a *API) completeUpload(w http.ResponseWriter, params map[string]any) {
+	var files []struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if raw, ok := decodeJSONString(params["files"]).([]any); ok {
+		encoded, _ := json.Marshal(raw)
+		_ = json.Unmarshal(encoded, &files)
+	}
+	if len(files) == 0 {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_arguments"})
+		return
+	}
+	channelID, _ := params["channel_id"].(string)
+	if channelID == "" {
+		channelID, _ = params["channels"].(string)
+	}
+	type shared struct {
+		ID       string `json:"id"`
+		Title    string `json:"title"`
+		Filename string `json:"filename"`
+		Size     int    `json:"size"`
+		Content  string `json:"content,omitempty"`
+	}
+	var out []shared
+	a.mu.Lock()
+	for _, f := range files {
+		up, ok := a.uploads[f.ID]
+		if !ok || !up.uploaded {
+			a.mu.Unlock()
+			writeJSON(w, map[string]any{"ok": false, "error": "file_not_found"})
+			return
+		}
+		entry := shared{ID: f.ID, Title: f.Title, Filename: up.filename, Size: len(up.data)}
+		if utf8.Valid(up.data) && len(up.data) <= 256*1024 {
+			entry.Content = string(up.data)
+		}
+		out = append(out, entry)
+		delete(a.uploads, f.ID)
+	}
+	a.mu.Unlock()
+	answer := make([]map[string]string, len(out))
+	for i, f := range out {
+		answer[i] = map[string]string{"id": f.ID, "title": f.Title}
+	}
+	titles := make([]string, len(out))
+	for i, f := range out {
+		titles[i] = f.Title
+		if titles[i] == "" {
+			titles[i] = f.Filename
+		}
+	}
+	comment, _ := params["initial_comment"].(string)
+	if channelID == "" {
+		// Uploaded but not shared anywhere: Slack keeps it private.
+		writeJSON(w, map[string]any{"ok": true, "files": answer})
+		return
+	}
+	resolved, slackErr := a.resolveChannel(channelID)
+	if slackErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": slackErr})
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"channel": resolved.ID, "initial_comment": comment, "thread_ts": params["thread_ts"], "files": out})
+	a.Outbox.Add(outbox.Item{
+		Kind:    outbox.Slack,
+		From:    "localaws-bot",
+		To:      []string{"#" + resolved.Name},
+		Subject: truncate("file: "+strings.Join(titles, ", "), 140),
+		Meta:    map[string]string{"channel": resolved.Name, "channelId": resolved.ID, "files": strings.Join(titles, ", ")},
+		Payload: payload,
+	})
+	logx.Printf("slack", "caught file upload to #%s: %s", resolved.Name, strings.Join(titles, ", "))
+	writeJSON(w, map[string]any{"ok": true, "files": answer})
 }
 
 // readParams accepts both encodings the Web API takes: form fields (the

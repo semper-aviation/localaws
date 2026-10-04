@@ -2,17 +2,19 @@
 // makes: CRM objects (single, batch, search), v4 associations and property
 // definitions. Objects persist across restarts.
 //
-// Lenient by default: updating an object that does not exist creates it,
-// because deal ids in a local database copy point at HubSpot records this
-// fake has never seen. Reads still answer 404/207 for missing objects.
+// Lenient by default: reading or updating an object that does not exist
+// creates an empty one, because deal ids in a local database copy point at
+// HubSpot records this fake has never seen. Strict mode answers 404/207.
 package hubspot
 
 import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,7 +41,8 @@ type AssociationType struct {
 	TypeID   int    `json:"associationTypeId"`
 }
 
-// Association links two objects (stored once; read in both directions).
+// Association links two objects. It is stored once, with its types as read
+// from the From side, and read from either side.
 type Association struct {
 	FromType string            `json:"fromType"`
 	FromID   string            `json:"fromId"`
@@ -54,12 +57,28 @@ type Option struct {
 	Label string `json:"label"`
 }
 
-// Property is a property definition (only options matter to the code).
+// Property is a property definition: getByName serves it, and writes are
+// checked against its options (enumerations) or its type (numbers).
 type Property struct {
 	Label     string   `json:"label"`
 	Type      string   `json:"type"`
 	FieldType string   `json:"fieldType"`
 	Options   []Option `json:"options"`
+}
+
+// Config is localaws.json's hubspot section.
+type Config struct {
+	Strict            bool
+	Properties        map[string]Property  // "<objectType>/<name>"
+	AssociationTypes  map[string]PairTypes // "<fromType>/<toType>"
+	AssociationLabels map[int]string       // type id → label
+}
+
+// PairTypes is the unlabelled association type HubSpot gives every
+// association between two object types, and its id read from the other side.
+type PairTypes struct {
+	DefaultTypeID        int
+	InverseDefaultTypeID int
 }
 
 // API serves /_hubspot/crm/...
@@ -70,17 +89,70 @@ type API struct {
 	nextID       int64
 	strict       bool
 	properties   map[string]Property // "<type>/<name>"
+	defaults     map[pair]int        // each pair's unlabelled type
+	inverses     map[int]int         // type id → the same type read from the other side
+	pairs        map[int]pair        // type id → the object types it links
+	labels       map[int]string
 	OnChange     func()
 }
 
-// New returns an empty CRM. properties keys are "<objectType>/<name>".
-func New(strict bool, properties map[string]Property) *API {
-	a := &API{objects: map[string]map[string]*Object{}, nextID: 41000000001, strict: strict, properties: map[string]Property{}}
-	for k, v := range properties {
+// pair is two object types, in the direction an association is read.
+type pair struct{ from, to string }
+
+// builtInTypes are HubSpot's fixed association types between standard
+// objects: each pair's unlabelled type, and the "Primary" company labels.
+var builtInTypes = []struct {
+	from, to          string
+	typeID, inverseID int
+	label             string
+}{
+	{"contacts", "companies", 279, 280, ""},
+	{"deals", "contacts", 3, 4, ""},
+	{"deals", "companies", 341, 342, ""},
+	{"contacts", "companies", 1, 2, "Primary"},
+	{"deals", "companies", 5, 6, "Primary"},
+}
+
+// New returns an empty CRM.
+func New(cfg Config) *API {
+	a := &API{
+		objects: map[string]map[string]*Object{}, nextID: 41000000001, strict: cfg.Strict, properties: map[string]Property{},
+		defaults: map[pair]int{}, inverses: map[int]int{}, pairs: map[int]pair{}, labels: map[int]string{},
+	}
+	for k, v := range cfg.Properties {
 		typ, name, _ := strings.Cut(k, "/")
 		a.properties[normalizeType(typ)+"/"+name] = v
 	}
+	for _, t := range builtInTypes {
+		a.registerType(pair{t.from, t.to}, t.typeID, t.inverseID, t.label == "")
+		if t.label != "" {
+			a.labels[t.typeID], a.labels[t.inverseID] = t.label, t.label
+		}
+	}
+	for k, v := range cfg.AssociationTypes {
+		from, to, _ := strings.Cut(k, "/")
+		a.registerType(pair{normalizeType(from), normalizeType(to)}, v.DefaultTypeID, v.InverseDefaultTypeID, true)
+	}
+	for id, label := range cfg.AssociationLabels {
+		a.labels[id] = label
+	}
 	return a
+}
+
+func (a *API) registerType(p pair, typeID, inverseID int, isDefault bool) {
+	a.pairs[typeID] = p
+	if isDefault {
+		a.defaults[p] = typeID
+	}
+	if inverseID == 0 {
+		return
+	}
+	back := pair{p.to, p.from}
+	a.pairs[inverseID] = back
+	a.inverses[typeID], a.inverses[inverseID] = inverseID, typeID
+	if isDefault {
+		a.defaults[back] = inverseID
+	}
 }
 
 var standardTypes = map[string]string{
@@ -100,15 +172,34 @@ func normalizeType(t string) string {
 }
 
 var (
-	reBatch      = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/batch/(create|update|read|archive|upsert)$`)
-	reSearch     = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/search$`)
-	reObjects    = regexp.MustCompile(`^/crm/v3/objects/([^/]+)$`)
-	reObject     = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/([^/]+)$`)
-	reAssocPage  = regexp.MustCompile(`^/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/]+)$`)
-	reAssocPut   = regexp.MustCompile(`^/crm/v4/objects/([^/]+)/([^/]+)/associations/(?:default/)?([^/]+)/([^/]+)$`)
-	reAssocBatch = regexp.MustCompile(`^/crm/v4/associations/([^/]+)/([^/]+)/batch/create$`)
-	reProperty   = regexp.MustCompile(`^/crm/v3/properties/([^/]+)/([^/]+)$`)
+	reBatch        = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/batch/(create|update|read|archive|upsert)$`)
+	reSearch       = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/search$`)
+	reObjects      = regexp.MustCompile(`^/crm/v3/objects/([^/]+)$`)
+	reObject       = regexp.MustCompile(`^/crm/v3/objects/([^/]+)/([^/]+)$`)
+	reAssocPage    = regexp.MustCompile(`^/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/]+)$`)
+	reAssocDefault = regexp.MustCompile(`^/crm/v4/objects/([^/]+)/([^/]+)/associations/default/([^/]+)/([^/]+)$`)
+	reAssocPut     = regexp.MustCompile(`^/crm/v4/objects/([^/]+)/([^/]+)/associations/([^/]+)/([^/]+)$`)
+	reAssocBatch   = regexp.MustCompile(`^/crm/v4/associations/([^/]+)/([^/]+)/batch/(create|archive|labels/archive|read|associate/default)$`)
+	reProperty     = regexp.MustCompile(`^/crm/v3/properties/([^/]+)/([^/]+)$`)
 )
+
+// flexID is an object id sent as a JSON string or number: the SDK hands
+// getPage's numeric toObjectId straight back in later requests.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(raw []byte) error {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		*f = flexID(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return err
+	}
+	*f = flexID(n.String())
+	return nil
+}
 
 type input struct {
 	ID           string         `json:"id"`
@@ -116,7 +207,7 @@ type input struct {
 	Properties   map[string]any `json:"properties"`
 	Associations []struct {
 		To struct {
-			ID string `json:"id"`
+			ID flexID `json:"id"`
 		} `json:"to"`
 		Types []AssociationType `json:"types"`
 	} `json:"associations"`
@@ -137,36 +228,45 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			validation(w, err.Error())
 			return
 		}
-		obj := a.create(normalizeType(reObjects.FindStringSubmatch(path)[1]), in)
-		writeJSON(w, http.StatusCreated, a.view(obj, nil))
+		objs, apiErr := a.createAll(normalizeType(reObjects.FindStringSubmatch(path)[1]), []input{in})
+		if apiErr != nil {
+			apiErr.write(w)
+			return
+		}
+		writeJSON(w, http.StatusCreated, a.view(objs[0], nil))
 	case reObjects.MatchString(path) && r.Method == http.MethodGet:
 		a.list(w, r, normalizeType(reObjects.FindStringSubmatch(path)[1]))
 	case reAssocPage.MatchString(path) && r.Method == http.MethodGet:
 		m := reAssocPage.FindStringSubmatch(path)
-		a.associationPage(w, r, normalizeType(m[1]), m[2], normalizeType(m[3]))
+		a.associationPage(w, normalizeType(m[1]), m[2], normalizeType(m[3]))
+	case reAssocDefault.MatchString(path) && r.Method == http.MethodPut:
+		m := reAssocDefault.FindStringSubmatch(path)
+		started := now()
+		a.mu.Lock()
+		result := a.associateDefaultLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4])
+		a.mu.Unlock()
+		a.changed()
+		writeJSON(w, http.StatusOK, batchResponse(started, []map[string]any{result}))
 	case reAssocPut.MatchString(path) && r.Method == http.MethodPut:
 		m := reAssocPut.FindStringSubmatch(path)
 		var types []AssociationType
 		_ = json.Unmarshal(body, &types)
-		a.associate(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], types)
-		writeJSON(w, http.StatusOK, map[string]any{"fromObjectTypeId": m[1], "fromObjectId": m[2], "toObjectTypeId": m[3], "toObjectId": m[4], "labels": []string{}})
+		a.mu.Lock()
+		a.associateLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], types)
+		result := a.labelsBetweenLocked(m[1], m[2], m[3], m[4])
+		a.mu.Unlock()
+		a.changed()
+		writeJSON(w, http.StatusCreated, result)
+	case reAssocPut.MatchString(path) && r.Method == http.MethodDelete:
+		m := reAssocPut.FindStringSubmatch(path)
+		a.mu.Lock()
+		a.unassociateLocked(normalizeType(m[1]), m[2], normalizeType(m[3]), m[4], nil)
+		a.mu.Unlock()
+		a.changed()
+		w.WriteHeader(http.StatusNoContent)
 	case reAssocBatch.MatchString(path) && r.Method == http.MethodPost:
 		m := reAssocBatch.FindStringSubmatch(path)
-		var req struct {
-			Inputs []struct {
-				From  struct{ ID string } `json:"from"`
-				To    struct{ ID string } `json:"to"`
-				Types []AssociationType   `json:"types"`
-			} `json:"inputs"`
-		}
-		if err := json.Unmarshal(body, &req); err != nil {
-			validation(w, err.Error())
-			return
-		}
-		for _, in := range req.Inputs {
-			a.associate(normalizeType(m[1]), in.From.ID, normalizeType(m[2]), in.To.ID, in.Types)
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"status": "COMPLETE", "results": []any{}, "startedAt": now(), "completedAt": now()})
+		a.associationBatch(w, m[1], m[2], m[3], body)
 	case reProperty.MatchString(path) && r.Method == http.MethodGet:
 		m := reProperty.FindStringSubmatch(path)
 		a.property(w, normalizeType(m[1]), m[2])
@@ -182,7 +282,7 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, typ, id string, bod
 	idProperty := r.URL.Query().Get("idProperty")
 	switch r.Method {
 	case http.MethodGet:
-		obj, ok := a.find(typ, id, idProperty, r.URL.Query().Get("archived") == "true")
+		obj, ok := a.read(typ, id, idProperty, r.URL.Query().Get("archived") == "true")
 		if !ok {
 			writeError(w, http.StatusNotFound, "OBJECT_NOT_FOUND", fmt.Sprintf("Object not found. localaws has no %s %s; seed it with `localaws hubspot put %s %s key=value`.", typ, id, typ, id))
 			return
@@ -192,6 +292,10 @@ func (a *API) object(w http.ResponseWriter, r *http.Request, typ, id string, bod
 		var in input
 		if err := json.Unmarshal(body, &in); err != nil {
 			validation(w, err.Error())
+			return
+		}
+		if apiErr := a.checkProperties(typ, []input{in}); apiErr != nil {
+			apiErr.write(w)
 			return
 		}
 		obj, ok := a.update(typ, id, idProperty, in.Properties)
@@ -223,12 +327,29 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 		return
 	}
 	started := now()
-	var results []map[string]any
+	results := []map[string]any{}
+	switch op {
+	case "create":
+		objs, apiErr := a.createAll(typ, req.Inputs)
+		if apiErr != nil {
+			apiErr.write(w)
+			return
+		}
+		for _, obj := range objs {
+			results = append(results, a.view(obj, nil))
+		}
+		writeJSON(w, http.StatusCreated, batchResponse(started, results))
+		return
+	case "update", "upsert":
+		// HubSpot refuses the whole batch when any value is invalid.
+		if apiErr := a.checkProperties(typ, req.Inputs); apiErr != nil {
+			apiErr.write(w)
+			return
+		}
+	}
 	var missing []string
 	for _, in := range req.Inputs {
 		switch op {
-		case "create":
-			results = append(results, a.view(a.create(typ, in), nil))
 		case "update", "upsert":
 			idProp := in.IDProperty
 			if idProp == "" {
@@ -244,7 +365,7 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 			}
 			results = append(results, a.view(obj, nil))
 		case "read":
-			obj, ok := a.find(typ, in.ID, req.IDProperty, false)
+			obj, ok := a.read(typ, in.ID, req.IDProperty, false)
 			if !ok {
 				missing = append(missing, in.ID)
 				continue
@@ -258,14 +379,8 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if results == nil {
-		results = []map[string]any{}
-	}
-	resp := map[string]any{"status": "COMPLETE", "results": results, "startedAt": started, "completedAt": now()}
+	resp := batchResponse(started, results)
 	status := http.StatusOK
-	if op == "create" {
-		status = http.StatusCreated
-	}
 	if len(missing) > 0 {
 		status = http.StatusMultiStatus
 		resp["numErrors"] = 1
@@ -279,8 +394,41 @@ func (a *API) batch(w http.ResponseWriter, typ, op string, body []byte) {
 	writeJSON(w, status, resp)
 }
 
+// createAll creates every input or none: HubSpot refuses a whole batch when
+// one input is invalid.
+func (a *API) createAll(typ string, inputs []input) ([]*Object, *apiError) {
+	if apiErr := a.checkProperties(typ, inputs); apiErr != nil {
+		return nil, apiErr
+	}
+	a.mu.Lock()
+	if typ == "contacts" {
+		if apiErr := a.checkNewContactsLocked(inputs); apiErr != nil {
+			a.mu.Unlock()
+			return nil, apiErr
+		}
+	}
+	objs := make([]*Object, 0, len(inputs))
+	for _, in := range inputs {
+		objs = append(objs, a.createLocked(typ, in))
+	}
+	a.mu.Unlock()
+	a.changed()
+	for _, obj := range objs {
+		logx.Printf("hubspot", "created %s %s", typ, obj.ID)
+	}
+	return objs, nil
+}
+
 func (a *API) create(typ string, in input) *Object {
 	a.mu.Lock()
+	obj := a.createLocked(typ, in)
+	a.mu.Unlock()
+	a.changed()
+	logx.Printf("hubspot", "created %s %s", typ, obj.ID)
+	return obj
+}
+
+func (a *API) createLocked(typ string, in input) *Object {
 	id := in.ID
 	if id == "" {
 		id = strconv.FormatInt(a.nextID, 10)
@@ -289,11 +437,9 @@ func (a *API) create(typ string, in input) *Object {
 	obj := a.newObjectLocked(typ, id)
 	setProperties(obj, in.Properties)
 	for _, assoc := range in.Associations {
-		a.associateLocked(typ, id, a.typeOfLocked(assoc.To.ID), assoc.To.ID, assoc.Types)
+		toID := string(assoc.To.ID)
+		a.associateLocked(typ, id, a.targetTypeLocked(typ, toID, assoc.Types), toID, assoc.Types)
 	}
-	a.mu.Unlock()
-	a.changed()
-	logx.Printf("hubspot", "created %s %s", typ, id)
 	return obj
 }
 
@@ -312,20 +458,51 @@ func (a *API) newObjectLocked(typ, id string) *Object {
 
 func (a *API) update(typ, id, idProperty string, props map[string]any) (*Object, bool) {
 	a.mu.Lock()
-	obj, ok := a.findLocked(typ, id, idProperty, false)
-	if !ok {
-		if a.strict || idProperty != "" {
-			a.mu.Unlock()
-			return nil, false
-		}
-		obj = a.newObjectLocked(typ, id)
-		logx.Warnf("hubspot", "updated %s %s, which did not exist locally: created it (set hubspot.strict to answer 404 instead)", typ, id)
+	obj, _ := a.findOrSeedLocked(typ, id, idProperty, "updated")
+	if obj == nil {
+		a.mu.Unlock()
+		return nil, false
 	}
 	setProperties(obj, props)
 	obj.UpdatedAt = time.Now().UTC()
 	a.mu.Unlock()
 	a.changed()
 	return obj, true
+}
+
+// read finds an object for a GET or batch read, seeding an unknown one the
+// way an update does.
+func (a *API) read(typ, id, idProperty string, archived bool) (*Object, bool) {
+	if archived {
+		return a.find(typ, id, idProperty, true)
+	}
+	a.mu.Lock()
+	obj, seeded := a.findOrSeedLocked(typ, id, idProperty, "read")
+	a.mu.Unlock()
+	if seeded {
+		a.changed()
+	}
+	return obj, obj != nil
+}
+
+// findOrSeedLocked finds a live object or, outside strict mode, creates an
+// empty one. Only for a plain numeric id: an id property value, an archived
+// object or an id like "undefined" is a 404 in HubSpot too.
+func (a *API) findOrSeedLocked(typ, id, idProperty, verb string) (obj *Object, seeded bool) {
+	if obj, ok := a.findLocked(typ, id, idProperty, false); ok {
+		return obj, false
+	}
+	if a.strict || (idProperty != "" && idProperty != "hs_object_id") {
+		return nil, false
+	}
+	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+		return nil, false
+	}
+	if _, archived := a.objects[typ][id]; archived {
+		return nil, false
+	}
+	logx.Warnf("hubspot", "%s %s %s, which did not exist locally: created it (set hubspot.strict to answer 404 instead)", verb, typ, id)
+	return a.newObjectLocked(typ, id), true
 }
 
 func (a *API) archive(typ, id string) {
@@ -369,66 +546,441 @@ func (a *API) typeOfLocked(id string) string {
 	return ""
 }
 
-func (a *API) associate(fromType, fromID, toType, toID string, types []AssociationType) {
+// checkNewContactsLocked refuses a contact whose email a live contact
+// already has: HubSpot keys contacts by email, case-insensitively.
+func (a *API) checkNewContactsLocked(inputs []input) *apiError {
+	existing := map[string]string{}
+	for _, obj := range a.objects["contacts"] {
+		if email := normalizeEmail(obj.Properties["email"]); email != "" && !obj.Archived {
+			existing[email] = obj.ID
+		}
+	}
+	inBatch := map[string]bool{}
+	for _, in := range inputs {
+		email := normalizeEmail(stringify(in.Properties["email"]))
+		if email == "" {
+			continue
+		}
+		if id, ok := existing[email]; ok {
+			return &apiError{status: http.StatusConflict, category: "CONFLICT", message: "Contact already exists. Existing ID: " + id}
+		}
+		if inBatch[email] {
+			message := fmt.Sprintf("Duplicate IDs found in batch input: [%s]. IDs must be unique", email)
+			return &apiError{status: http.StatusBadRequest, category: "VALIDATION_ERROR", message: message,
+				details: []errorDetail{{Message: message, Context: map[string][]string{"ids": {email}}}}}
+		}
+		inBatch[email] = true
+	}
+	return nil
+}
+
+func normalizeEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
+
+// checkProperties checks values against their definitions in localaws.json
+// as HubSpot does. Properties with no definition are not checked.
+func (a *API) checkProperties(typ string, inputs []input) *apiError {
+	var details []errorDetail
+	var summary []map[string]any
+	for _, in := range inputs {
+		names := make([]string, 0, len(in.Properties))
+		for name := range in.Properties {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			code, message := a.invalidValue(typ, name, stringify(in.Properties[name]))
+			if code == "" {
+				continue
+			}
+			details = append(details, errorDetail{Message: message, Code: code, Context: map[string][]string{"propertyName": {name}}})
+			summary = append(summary, map[string]any{"isValid": false, "message": message, "error": code, "name": name})
+		}
+	}
+	if len(details) == 0 {
+		return nil
+	}
+	raw, _ := json.Marshal(summary)
+	return &apiError{status: http.StatusBadRequest, category: "VALIDATION_ERROR", message: "Property values were not valid: " + string(raw), details: details}
+}
+
+// invalidValue returns HubSpot's error code and message for a value its
+// definition refuses, or an empty code.
+func (a *API) invalidValue(typ, name, value string) (code, message string) {
+	def, ok := a.properties[typ+"/"+name]
+	if !ok || value == "" { // "" clears a property
+		return "", ""
+	}
+	switch {
+	case def.Type == "enumeration" && len(def.Options) > 0:
+		allowed := make([]string, 0, len(def.Options))
+		for _, o := range def.Options {
+			allowed = append(allowed, o.Value)
+		}
+		values := []string{value}
+		if def.FieldType == "checkbox" { // multiple checkboxes: "a;b"
+			values = strings.Split(value, ";")
+		}
+		for _, v := range values {
+			if v != "" && !slices.Contains(allowed, v) {
+				return "INVALID_OPTION", fmt.Sprintf("%s was not one of the allowed options: [%s]", v, strings.Join(allowed, ", "))
+			}
+		}
+	case def.Type == "number":
+		if f, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			code := "INVALID_INTEGER"
+			if strings.Contains(value, ".") {
+				code = "INVALID_FLOAT"
+			}
+			return code, fmt.Sprintf("%s was not a valid number.", value)
+		}
+	}
+	return "", ""
+}
+
+func (a *API) associationBatch(w http.ResponseWriter, rawFrom, rawTo, op string, body []byte) {
+	var req struct {
+		Inputs []struct {
+			ID   flexID `json:"id"`
+			From struct {
+				ID flexID `json:"id"`
+			} `json:"from"`
+			To    json.RawMessage   `json:"to"`
+			Types []AssociationType `json:"types"`
+		} `json:"inputs"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		validation(w, err.Error())
+		return
+	}
+	fromType, toType := normalizeType(rawFrom), normalizeType(rawTo)
+	started := now()
+	results := []map[string]any{}
+	var errs []map[string]any
 	a.mu.Lock()
-	a.associateLocked(fromType, fromID, toType, toID, types)
+	for _, in := range req.Inputs {
+		fromID := string(in.From.ID)
+		for _, toID := range targetIDs(in.To) {
+			switch op {
+			case "create":
+				a.associateLocked(fromType, fromID, toType, toID, in.Types)
+				results = append(results, a.labelsBetweenLocked(rawFrom, fromID, rawTo, toID))
+			case "archive":
+				a.unassociateLocked(fromType, fromID, toType, toID, nil)
+			case "labels/archive":
+				if len(in.Types) > 0 { // nil would remove every type
+					a.unassociateLocked(fromType, fromID, toType, toID, in.Types)
+				}
+			case "associate/default":
+				results = append(results, a.associateDefaultLocked(fromType, fromID, toType, toID))
+			}
+		}
+		if op == "read" {
+			id := string(in.ID)
+			links := a.linksFromLocked(fromType, id, toType)
+			if len(links) == 0 {
+				errs = append(errs, map[string]any{
+					"status": "error", "category": "OBJECT_NOT_FOUND", "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+					"message": fmt.Sprintf("No %s associated with %s %s.", toType, fromType, id),
+					"context": map[string][]string{"fromObjectId": {id}}, "errors": []any{}, "links": map[string]any{},
+				})
+				continue
+			}
+			results = append(results, map[string]any{"from": map[string]any{"id": id}, "to": a.renderLinks(links)})
+		}
+	}
 	a.mu.Unlock()
-	a.changed()
+	switch op {
+	case "archive", "labels/archive":
+		a.changed()
+		w.WriteHeader(http.StatusNoContent)
+	case "create":
+		a.changed()
+		writeJSON(w, http.StatusCreated, batchResponse(started, results))
+	case "associate/default":
+		a.changed()
+		writeJSON(w, http.StatusOK, batchResponse(started, results))
+	case "read":
+		resp := batchResponse(started, results)
+		status := http.StatusOK
+		if len(errs) > 0 {
+			// HubSpot reports ids with no associations as errors; the SDK
+			// takes a 207 as a response, not a failure.
+			status = http.StatusMultiStatus
+			resp["numErrors"], resp["errors"] = len(errs), errs
+		}
+		writeJSON(w, status, resp)
+	}
+}
+
+// targetIDs reads a batch input's `to`: one {"id"}, or a list of them
+// (batch/archive).
+func targetIDs(raw json.RawMessage) []string {
+	var one struct {
+		ID flexID `json:"id"`
+	}
+	if json.Unmarshal(raw, &one) == nil && one.ID != "" {
+		return []string{string(one.ID)}
+	}
+	var many []struct {
+		ID flexID `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &many)
+	out := make([]string, 0, len(many))
+	for _, to := range many {
+		out = append(out, string(to.ID))
+	}
+	return out
+}
+
+// targetTypeLocked works out the type of the object an inline association
+// points at, from its association type or else from the object itself. ""
+// (neither knows) matches any type until a call names it.
+func (a *API) targetTypeLocked(fromType, toID string, types []AssociationType) string {
+	for _, t := range types {
+		if p, ok := a.pairs[t.TypeID]; ok && p.from == fromType {
+			return p.to
+		}
+	}
+	return a.typeOfLocked(toID)
+}
+
+// linksLocked reports whether assoc joins (typ, id) to (otherType, otherID),
+// and whether it was made from the other side. An empty otherID matches any
+// object, and a target of unknown type matches any type.
+func (a *API) linksLocked(assoc *Association, typ, id, otherType, otherID string) (match, reversed bool) {
+	target := assoc.ToType
+	if target == "" {
+		target = a.typeOfLocked(assoc.ToID)
+	}
+	if assoc.FromType == typ && assoc.FromID == id && sameType(target, otherType) && (otherID == "" || assoc.ToID == otherID) {
+		return true, false
+	}
+	if assoc.FromType == otherType && assoc.ToID == id && sameType(target, typ) && (otherID == "" || assoc.FromID == otherID) {
+		return true, true
+	}
+	return false, false
+}
+
+func sameType(a, b string) bool { return a == "" || b == "" || a == b }
+
+// learnType records an association's target type once a call names it.
+func learnType(assoc *Association, reversed bool, fromType, toType string) {
+	if assoc.ToType != "" {
+		return
+	}
+	if reversed {
+		assoc.ToType = fromType
+	} else {
+		assoc.ToType = toType
+	}
 }
 
 func (a *API) associateLocked(fromType, fromID, toType, toID string, types []AssociationType) {
-	for i, existing := range a.associations {
-		if existing.FromType == fromType && existing.FromID == fromID && existing.ToID == toID {
-			a.associations[i].Types = mergeTypes(existing.Types, types)
-			return
+	for i := range a.associations {
+		assoc := &a.associations[i]
+		match, reversed := a.linksLocked(assoc, fromType, fromID, toType, toID)
+		if !match {
+			continue
+		}
+		if reversed {
+			types = a.invert(types)
+		}
+		learnType(assoc, reversed, fromType, toType)
+		assoc.Types = a.withDefaultLocked(mergeTypes(assoc.Types, types), assoc)
+		return
+	}
+	assoc := Association{FromType: fromType, FromID: fromID, ToType: toType, ToID: toID}
+	assoc.Types = a.withDefaultLocked(mergeTypes(nil, types), &assoc)
+	a.associations = append(a.associations, assoc)
+}
+
+// associateDefaultLocked makes the pair's unlabelled association and answers
+// with HubSpot's PublicDefaultAssociation.
+func (a *API) associateDefaultLocked(fromType, fromID, toType, toID string) map[string]any {
+	result := map[string]any{"from": map[string]any{"id": fromID}, "to": map[string]any{"id": toID}}
+	p := pair{fromType, toType}
+	id, ok := a.defaults[p]
+	if !ok {
+		logx.Warnf("hubspot", "no default association type for %s/%s; add it to hubspot.associationTypes in localaws.json", fromType, toType)
+		a.associateLocked(fromType, fromID, toType, toID, nil)
+		return result
+	}
+	spec := AssociationType{Category: defaultCategory(p), TypeID: id}
+	a.associateLocked(fromType, fromID, toType, toID, []AssociationType{spec})
+	result["associationSpec"] = spec
+	return result
+}
+
+// unassociateLocked removes types from the association between two objects,
+// and the association once it has none left; nil types removes it outright.
+func (a *API) unassociateLocked(fromType, fromID, toType, toID string, types []AssociationType) {
+	kept := a.associations[:0]
+	for _, assoc := range a.associations {
+		match, reversed := a.linksLocked(&assoc, fromType, fromID, toType, toID)
+		if match && types != nil {
+			gone := types
+			if reversed {
+				gone = a.invert(types)
+			}
+			learnType(&assoc, reversed, fromType, toType)
+			// With its unlabelled type in place, removing a label leaves the
+			// association, as in HubSpot.
+			assoc.Types = removeTypes(a.withDefaultLocked(assoc.Types, &assoc), gone)
+		}
+		if !match || (types != nil && len(assoc.Types) > 0) {
+			kept = append(kept, assoc)
 		}
 	}
-	a.associations = append(a.associations, Association{FromType: fromType, FromID: fromID, ToType: toType, ToID: toID, Types: types})
+	a.associations = kept
+}
+
+// withDefaultLocked adds the unlabelled type of assoc's pair, which HubSpot
+// gives every association. It waits until the target's type is known.
+func (a *API) withDefaultLocked(types []AssociationType, assoc *Association) []AssociationType {
+	target := assoc.ToType
+	if target == "" {
+		target = a.typeOfLocked(assoc.ToID)
+	}
+	if target == "" {
+		return types
+	}
+	return a.withDefault(types, pair{assoc.FromType, target})
+}
+
+func (a *API) withDefault(types []AssociationType, p pair) []AssociationType {
+	id, ok := a.defaults[p]
+	if !ok || hasType(types, id) {
+		return types
+	}
+	return append([]AssociationType{{Category: defaultCategory(p), TypeID: id}}, types...)
+}
+
+// defaultCategory is a pair's unlabelled type's category: HubSpot defines
+// those between standard objects, and a custom object's are user defined.
+func defaultCategory(p pair) string {
+	_, fromStandard := standardTypes[p.from]
+	_, toStandard := standardTypes[p.to]
+	if fromStandard && toStandard {
+		return "HUBSPOT_DEFINED"
+	}
+	return "USER_DEFINED"
+}
+
+// invert reads types from the other side. A label whose inverse id is not
+// configured keeps its id.
+func (a *API) invert(types []AssociationType) []AssociationType {
+	out := make([]AssociationType, 0, len(types))
+	for _, t := range types {
+		if inverse, ok := a.inverses[t.TypeID]; ok {
+			t.TypeID = inverse
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// Type ids are unique in a portal, so types match on id alone.
+func hasType(types []AssociationType, id int) bool {
+	return slices.ContainsFunc(types, func(t AssociationType) bool { return t.TypeID == id })
 }
 
 func mergeTypes(a, b []AssociationType) []AssociationType {
 	out := append([]AssociationType(nil), a...)
 	for _, t := range b {
-		dup := false
-		for _, e := range out {
-			if e == t {
-				dup = true
-			}
-		}
-		if !dup {
+		if !hasType(out, t.TypeID) {
 			out = append(out, t)
 		}
 	}
 	return out
 }
 
-func (a *API) associationPage(w http.ResponseWriter, r *http.Request, fromType, fromID, toType string) {
+func removeTypes(types, gone []AssociationType) []AssociationType {
+	var out []AssociationType
+	for _, t := range types {
+		if !hasType(gone, t.TypeID) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// link is one associated object and the association's types as read from
+// the object it was looked up from.
+type link struct {
+	id    string
+	types []AssociationType
+}
+
+func (a *API) linksFromLocked(typ, id, toType string) []link {
+	var links []link
+	for i := range a.associations {
+		assoc := &a.associations[i]
+		match, reversed := a.linksLocked(assoc, typ, id, toType, "")
+		if !match {
+			continue
+		}
+		other, types := assoc.ToID, assoc.Types
+		if reversed {
+			other, types = assoc.FromID, a.invert(assoc.Types)
+		}
+		if assoc.ToType == "" { // stored before its pair, so its unlabelled type, was known
+			types = a.withDefault(types, pair{typ, toType})
+		}
+		j := slices.IndexFunc(links, func(l link) bool { return l.id == other })
+		if j < 0 {
+			links = append(links, link{id: other})
+			j = len(links) - 1
+		}
+		links[j].types = mergeTypes(links[j].types, types)
+	}
+	return links
+}
+
+// renderLinks is HubSpot's MultiAssociatedObjectWithLabel list.
+func (a *API) renderLinks(links []link) []map[string]any {
+	out := make([]map[string]any, 0, len(links))
+	for _, l := range links {
+		types := make([]map[string]any, 0, len(l.types))
+		for _, t := range l.types {
+			var label any
+			if a.labels[t.TypeID] != "" {
+				label = a.labels[t.TypeID]
+			}
+			types = append(types, map[string]any{"category": t.Category, "typeId": t.TypeID, "label": label})
+		}
+		out = append(out, map[string]any{"toObjectId": numericID(l.id), "associationTypes": types})
+	}
+	return out
+}
+
+// labelsBetweenLocked is HubSpot's LabelsBetweenObjectPair for one association.
+func (a *API) labelsBetweenLocked(rawFrom, fromID, rawTo, toID string) map[string]any {
+	labels := []string{}
+	for _, l := range a.linksFromLocked(normalizeType(rawFrom), fromID, normalizeType(rawTo)) {
+		if l.id != toID {
+			continue
+		}
+		for _, t := range l.types {
+			if a.labels[t.TypeID] != "" {
+				labels = append(labels, a.labels[t.TypeID])
+			}
+		}
+	}
+	return map[string]any{"fromObjectTypeId": rawFrom, "fromObjectId": numericID(fromID), "toObjectTypeId": rawTo, "toObjectId": numericID(toID), "labels": labels}
+}
+
+// numericID renders an id as association responses do: as a number.
+func numericID(id string) any {
+	if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+		return n
+	}
+	return id
+}
+
+func (a *API) associationPage(w http.ResponseWriter, fromType, fromID, toType string) {
 	a.mu.Lock()
-	var results []map[string]any
-	add := func(id string, types []AssociationType) {
-		n, err := strconv.ParseInt(id, 10, 64)
-		var toObjectID any = id
-		if err == nil {
-			toObjectID = n
-		}
-		labels := make([]map[string]any, 0, len(types))
-		for _, t := range types {
-			labels = append(labels, map[string]any{"category": t.Category, "typeId": t.TypeID, "label": nil})
-		}
-		results = append(results, map[string]any{"toObjectId": toObjectID, "associationTypes": labels})
-	}
-	for _, assoc := range a.associations {
-		switch {
-		case assoc.FromType == fromType && assoc.FromID == fromID && (assoc.ToType == toType || (assoc.ToType == "" && a.typeOfLocked(assoc.ToID) == toType)):
-			add(assoc.ToID, assoc.Types)
-		case assoc.FromType == toType && assoc.ToID == fromID && (assoc.ToType == fromType || assoc.ToType == ""):
-			add(assoc.FromID, assoc.Types)
-		}
-	}
+	results := a.renderLinks(a.linksFromLocked(fromType, fromID, toType))
 	a.mu.Unlock()
-	if results == nil {
-		results = []map[string]any{}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 
@@ -891,12 +1443,45 @@ func (a *API) Reset() {
 	a.changed()
 }
 
+func batchResponse(started string, results []map[string]any) map[string]any {
+	return map[string]any{"status": "COMPLETE", "results": results, "startedAt": started, "completedAt": now()}
+}
+
+// errorDetail is one entry of an error's errors[], where HubSpot puts the
+// specific reason (the code reads it before the generic message).
+type errorDetail struct {
+	Message string              `json:"message"`
+	Code    string              `json:"code,omitempty"`
+	Context map[string][]string `json:"context,omitempty"`
+}
+
+// apiError is a refusal decided before anything is written.
+type apiError struct {
+	status   int
+	category string
+	message  string
+	details  []errorDetail
+}
+
+func (e *apiError) write(w http.ResponseWriter) {
+	writeError(w, e.status, e.category, e.message, e.details...)
+}
+
 func validation(w http.ResponseWriter, message string) {
 	writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", message)
 }
 
-func writeError(w http.ResponseWriter, status int, category, message string) {
-	writeJSON(w, status, map[string]any{"status": "error", "message": message, "correlationId": outbox.NewID(8), "category": category})
+// writeError answers HubSpot's error body. Validation errors always carry
+// errors[], with the message itself when there is nothing more specific.
+func writeError(w http.ResponseWriter, status int, category, message string, details ...errorDetail) {
+	body := map[string]any{"status": "error", "message": message, "correlationId": outbox.NewID(8), "category": category}
+	if len(details) == 0 && category == "VALIDATION_ERROR" {
+		details = []errorDetail{{Message: message}}
+	}
+	if len(details) > 0 {
+		body["errors"] = details
+	}
+	writeJSON(w, status, body)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

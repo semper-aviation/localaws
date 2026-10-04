@@ -18,20 +18,29 @@ import (
 // These tests run real Node processes against testdata/handlers.js.
 func newTestManager(t *testing.T, specs ...Spec) *Manager {
 	t.Helper()
+	return newTestManagerWith(t, nil, specs...)
+}
+
+func newTestManagerWith(t *testing.T, configure func(*Options), specs ...Spec) *Manager {
+	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node is not installed")
 	}
 	logx.SetQuiet(true)
 	root, _ := filepath.Abs("testdata")
-	m, err := NewManager(Options{
+	opts := Options{
 		Node:             node,
 		DataDir:          t.TempDir(),
 		Region:           "us-east-2",
 		Account:          "000000000000",
 		Environment:      "sandbox",
 		AsyncRetryDelays: []time.Duration{10 * time.Millisecond, 10 * time.Millisecond},
-	})
+	}
+	if configure != nil {
+		configure(&opts)
+	}
+	m, err := NewManager(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,6 +99,31 @@ func TestManager(t *testing.T) {
 		}
 		if strings.Join(second.Logs, "\n") != `echo {"n":2}` {
 			t.Fatalf("logs %q", second.Logs)
+		}
+	})
+
+	t.Run("freezes an idle environment, so work left running waits for the next event", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "worker", Handler: "handlers.leaveWorkRunning"})
+		marker := filepath.Join(markerDir(t, m, "worker"), "frozen")
+		if res := invoke(t, m, "worker", `{"key":"frozen","schedule":true}`); string(res.Payload) != "false" {
+			t.Fatalf("first event: %s", res.Payload)
+		}
+		time.Sleep(600 * time.Millisecond)
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("the left-running write happened while the environment was idle")
+		}
+		if res := invoke(t, m, "worker", `{"key":"frozen"}`); string(res.Payload) != "true" {
+			t.Fatalf("the write did not run once the next event thawed the environment: %s", res.Payload)
+		}
+	})
+
+	t.Run("with NoFreeze, work left running finishes while idle", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.NoFreeze = true }, Spec{Name: "worker", Handler: "handlers.leaveWorkRunning"})
+		marker := filepath.Join(markerDir(t, m, "worker"), "running")
+		invoke(t, m, "worker", `{"key":"running","schedule":true}`)
+		time.Sleep(600 * time.Millisecond)
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatal("the left-running write never happened")
 		}
 	})
 
@@ -274,4 +308,14 @@ func TestHistoryPersistence(t *testing.T) {
 	if got, ok := restored.Get(done.id[:8]); !ok || got.Response != `"ok"` {
 		t.Fatalf("lookup by prefix: %+v %v", got, ok)
 	}
+}
+
+// markerDir is the MARKER_DIR a test function's environment was given.
+func markerDir(t *testing.T, m *Manager, name string) string {
+	t.Helper()
+	dir, ok := m.EnvValue(name, "MARKER_DIR")
+	if !ok {
+		t.Fatal("no MARKER_DIR")
+	}
+	return dir
 }

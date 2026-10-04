@@ -32,6 +32,20 @@ exports.partial = async event => ({
   batchItemFailures: event.Records.filter(r => r.body === 'fail').map(r => ({ itemIdentifier: r.messageId })),
 })
 
+// The first event leaves a write running after the handler returns, as an
+// un-awaited promise would; a later one reports whether it has happened.
+exports.leaveWorkRunning = async event => {
+  const fs = require('node:fs')
+  const marker = `${process.env.MARKER_DIR}/${event.key}`
+  if (event.schedule) {
+    setTimeout(() => fs.writeFileSync(marker, 'done'), 200)
+    return false
+  }
+  // Give a timer that came due while frozen its turn first.
+  await new Promise(resolve => setTimeout(resolve, 50))
+  return fs.existsSync(marker)
+}
+
 exports.failOnce = async event => {
   const fs = require('node:fs')
   const marker = `${process.env.MARKER_DIR}/${event.key}`

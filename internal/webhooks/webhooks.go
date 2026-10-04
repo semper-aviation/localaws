@@ -220,8 +220,9 @@ func (s *Sender) bodyOr(req Request, fallback any) []byte {
 	return raw
 }
 
-// StripeEvent sends one event for an intent (used for automatic events).
-func (s *Sender) StripeEvent(ctx context.Context, eventType string, object stripe.Intent) (Result, error) {
+// StripeEvent sends one automatic event whose data.object is the intent or
+// charge as it was when the event happened.
+func (s *Sender) StripeEvent(ctx context.Context, eventType string, object map[string]any) (Result, error) {
 	raw, _ := json.Marshal(object)
 	return s.Send(ctx, Request{Provider: "stripe", Event: eventType, Body: raw})
 }
@@ -321,24 +322,24 @@ func (s *Sender) sendgridEvents(req Request) ([]byte, string, error) {
 	}
 	var mail sendgrid.Mail
 	_ = json.Unmarshal(item.Payload, &mail)
-	args := mail.AllCustomArgs()
 	now := time.Now().Unix()
 	var events []map[string]any
-	for _, email := range item.To {
-		e := map[string]any{
-			"email":         email,
-			"timestamp":     now,
-			"event":         eventType,
-			"sg_event_id":   outbox.NewID(11),
-			"sg_message_id": item.ID + ".filterdrecv-localaws-0",
-			"smtp-id":       "<" + item.ID + "@localaws>",
+	// One event per recipient, carrying that recipient's personalization's
+	// custom args with their JSON types, as SendGrid reports them.
+	for _, rcpt := range mail.EventRecipients() {
+		e := map[string]any{}
+		for k, v := range rcpt.Args {
+			e[k] = v
 		}
+		e["email"] = rcpt.Email
+		e["timestamp"] = now
+		e["event"] = eventType
+		e["sg_event_id"] = outbox.NewID(11)
+		e["sg_message_id"] = item.ID + ".filterdrecv-localaws-0"
+		e["smtp-id"] = "<" + item.ID + "@localaws>"
 		if eventType == "bounce" || eventType == "dropped" {
 			e["reason"] = "localaws simulated " + eventType
 			e["type"] = eventType
-		}
-		for k, v := range args {
-			e[k] = v
 		}
 		events = append(events, e)
 	}

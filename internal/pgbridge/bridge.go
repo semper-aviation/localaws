@@ -27,9 +27,32 @@ const channel = "localaws_lambda_invoke"
 // Bridge listens for trigger invocations and runs them.
 type Bridge struct {
 	URL           string
-	AllowedHosts  []string
+	Settings      Settings
 	PendingMaxAge time.Duration
 	Lambda        *lambda.Manager
+}
+
+// Settings are what Install records for the shim.
+type Settings struct {
+	AllowedHosts []string
+	// Functions are the functions localaws runs; ExternalFunctions exist in
+	// AWS but not in this project, so their invocations are recorded as
+	// unrouted. A trigger naming any other function raises, as on RDS;
+	// with neither list, nothing is refused.
+	Functions         []string
+	ExternalFunctions []string
+	// Environment is the suffix a function name may leave off, as
+	// lambda.Manager.Resolve allows.
+	Environment string
+	// Immediate records each invocation over a dblink loopback connection,
+	// so it is delivered before the write commits and survives a rollback.
+	Immediate bool
+}
+
+// external reports whether name is one of ExternalFunctions, matched the
+// way the shim matches it.
+func (s Settings) external(name string) bool {
+	return slices.Contains(s.ExternalFunctions, name) || slices.Contains(s.ExternalFunctions, name+"-"+s.Environment)
 }
 
 // CheckLocal refuses anything but an allowed (local) host, so the shim can
@@ -88,25 +111,72 @@ func Redacted(rawURL string) string {
 	return u.Redacted()
 }
 
-// Install puts the shim in place.
-func Install(ctx context.Context, rawURL string, allowed []string) error {
-	if err := CheckLocal(rawURL, allowed); err != nil {
-		return err
+// Install puts the shim in place and records s for it. It reports whether
+// invocations are dispatched immediately: when s.Immediate is set but dblink
+// cannot be used, it warns and falls back to dispatching after the commit.
+func Install(ctx context.Context, rawURL string, s Settings) (bool, error) {
+	if err := CheckLocal(rawURL, s.AllowedHosts); err != nil {
+		return false, err
 	}
 	conn, err := pgx.Connect(ctx, rawURL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Close(ctx)
 	var hasRealExtension bool
 	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'aws_lambda')`).Scan(&hasRealExtension); err != nil {
-		return err
+		return false, err
 	}
 	if hasRealExtension {
-		return errors.New("this database has the real aws_lambda extension (it is RDS); refusing to replace it")
+		return false, errors.New("this database has the real aws_lambda extension (it is RDS); refusing to replace it")
 	}
-	_, err = conn.Exec(ctx, shimSQL)
-	return err
+	if _, err := conn.Exec(ctx, shimSQL); err != nil {
+		return false, err
+	}
+	immediate := false
+	if s.Immediate {
+		if err := enableImmediate(ctx, conn); err != nil {
+			logx.Warnf("postgres", "postgres.immediate is on, but %v; trigger invocations are delivered after the write commits instead", err)
+		} else {
+			immediate = true
+		}
+	}
+	dispatch := "after_commit"
+	if immediate {
+		dispatch = "immediate"
+	}
+	err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		// Replaced as a whole, so a function removed from the manifest raises.
+		if _, err := tx.Exec(ctx, `DELETE FROM localaws.functions`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO localaws.functions (name)
+			SELECT DISTINCT unnest($1::text[])
+			ON CONFLICT DO NOTHING`, slices.Concat(s.Functions, s.ExternalFunctions)); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			INSERT INTO localaws.settings (key, value) VALUES ('dispatch', $1), ('environment', $2)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, dispatch, s.Environment)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	return immediate, nil
+}
+
+// enableImmediate creates dblink and checks that this role can open the
+// loopback connection the shim uses.
+func enableImmediate(ctx context.Context, conn *pgx.Conn) error {
+	if _, err := conn.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS dblink SCHEMA localaws`); err != nil {
+		return fmt.Errorf("the dblink extension could not be created (%w)", err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT localaws.loopback_exec('DO $$BEGIN END$$')`); err != nil {
+		return fmt.Errorf("the dblink loopback connection failed (%w)", err)
+	}
+	return nil
 }
 
 // Run installs the shim, then processes invocations until ctx is done,
@@ -129,7 +199,8 @@ func (b *Bridge) Run(ctx context.Context) {
 }
 
 func (b *Bridge) session(ctx context.Context, first bool) error {
-	if err := Install(ctx, b.URL, b.AllowedHosts); err != nil {
+	immediate, err := Install(ctx, b.URL, b.Settings)
+	if err != nil {
 		return fmt.Errorf("installing the aws_lambda shim on %s: %w", Redacted(b.URL), err)
 	}
 	conn, err := pgx.Connect(ctx, b.URL)
@@ -140,7 +211,11 @@ func (b *Bridge) session(ctx context.Context, first bool) error {
 	if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
 		return err
 	}
-	logx.Printf("postgres", "aws_lambda.invoke shim installed on %s; triggers now invoke local functions", Redacted(b.URL))
+	when := "once the writing transaction commits"
+	if immediate {
+		when = "immediately, as RDS does"
+	}
+	logx.Printf("postgres", "aws_lambda.invoke shim installed on %s; triggers now invoke local functions %s", Redacted(b.URL), when)
 
 	if first {
 		if err := b.expireStale(ctx, conn); err != nil {
@@ -233,6 +308,11 @@ func (b *Bridge) dispatch(c claimed) {
 		}
 		b.finish(c.id, status, res.RequestID, message)
 	})
+	if errors.Is(err, lambda.ErrUnknownFunction) && b.Settings.external(name) {
+		logx.Printf("postgres", "trigger invocation #%d for %s not run: it is in postgres.externalFunctions", c.id, name)
+		b.finish(c.id, "unrouted", "", name+" is in postgres.externalFunctions: it runs in AWS, not in this project")
+		return
+	}
 	if err != nil {
 		logx.Warnf("postgres", "trigger invocation #%d for %s not run: %v", c.id, name, err)
 		b.finish(c.id, "unrouted", "", err.Error())
@@ -258,7 +338,8 @@ func (b *Bridge) finish(id int64, status, requestID, message string) {
 }
 
 // FunctionName extracts the function from what the trigger passed:
-// the shim's "<name>:<region>", a full ARN, or a bare name.
+// the shim's "<name>:<region>", a full ARN, or a bare name. The shim's
+// localaws.function_name must match it.
 func FunctionName(arn string) string {
 	if strings.HasPrefix(arn, "arn:") {
 		if i := strings.Index(arn, ":function:"); i >= 0 {
