@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "hand-written example",
+  "environment": "sandbox",
+  "functions": [
+    {
+      "name": "order-processor-sandbox",
+      "stack": "Orders",
+      "handler": "dist/orders/processor.handler",
+      "timeoutSeconds": 30,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": { "ORDER_EVENTS_QUEUE_URL": "localaws:sqs-url:order-events-sandbox" }
+    },
+    {
+      "name": "nightly-report-sandbox",
+      "stack": "Reports",
+      "handler": "dist/reports/nightly.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 1024,
+      "reservedConcurrency": 1,
+      "functionUrl": false,
+      "environment": {}
+    },
+    {
+      "name": "stripe-webhook-sandbox",
+      "stack": "Webhooks",
+      "handler": "dist/webhooks/stripe.handler",
+      "timeoutSeconds": 10,
+      "memoryMB": 256,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {}
+    }
+  ],
+  "queues": [
+    { "name": "orders-sandbox", "fifo": false, "visibilityTimeoutSeconds": 180, "contentBasedDeduplication": false, "deadLetterQueue": "orders-dlq-sandbox", "maxReceiveCount": 3, "external": false },
+    { "name": "orders-dlq-sandbox", "fifo": false, "visibilityTimeoutSeconds": 30, "contentBasedDeduplication": false, "deadLetterQueue": null, "maxReceiveCount": null, "external": false },
+    { "name": "order-events-sandbox", "fifo": false, "visibilityTimeoutSeconds": 30, "contentBasedDeduplication": false, "deadLetterQueue": null, "maxReceiveCount": null, "external": false }
+  ],
+  "eventSourceMappings": [
+    { "queue": "orders-sandbox", "function": "order-processor-sandbox", "batchSize": 10, "maxConcurrency": null, "maxBatchingWindowSeconds": 0, "reportBatchItemFailures": true }
+  ],
+  "rules": [
+    {
+      "name": "nightly-report-schedule",
+      "stack": "Reports",
+      "schedule": "cron(0 6 * * ? *)",
+      "eventPattern": null,
+      "targets": [{ "function": "nightly-report-sandbox", "queue": null, "input": null }]
+    },
+    {
+      "name": "uploaded-orders",
+      "stack": "Orders",
+      "schedule": null,
+      "eventPattern": { "source": ["aws.s3"], "detail-type": ["Object Created"], "detail": { "bucket": { "name": ["order-uploads-sandbox"] } } },
+      "targets": [{ "function": null, "queue": "orders-sandbox", "input": null }]
+    }
+  ],
+  "buckets": [
+    { "name": "order-uploads-sandbox", "eventBridge": true, "external": false }
+  ]
+}

@@ -1,0 +1,85 @@
+package server
+
+import (
+	"testing"
+
+	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/guard"
+	"github.com/semper-aviation/localaws/internal/lambda"
+	"github.com/semper-aviation/localaws/internal/logx"
+	"github.com/semper-aviation/localaws/internal/replay"
+)
+
+func TestFunctionEnv(t *testing.T) {
+	logx.SetQuiet(true)
+	t.Setenv("AWS_PROFILE", "my-sandbox")
+	t.Setenv("LOCALAWS_TEST_SHELL", "from-shell")
+	null := (*string)(nil)
+	str := func(s string) *string { return &s }
+	local := &config.Local{
+		Port: 4566, AccountID: "000000000000", Region: "us-east-2", DataDir: t.TempDir(),
+		FunctionEnv:       map[string]*string{"APP_ENV": null, "IS_API": str("false")},
+		FunctionOverrides: map[string]config.FunctionOverride{"twilio-fn": {Env: map[string]*string{"TWILIO_WEBHOOK_CALLBACK_URL": str("localaws:function-url:twilio-fn")}}},
+		EnvDefaults:       map[string]string{"SLACK_API_KEY": "xoxb-localaws", "STRIPE_API_KEY": "sk_test_localaws"},
+		QueueURLEnv:       map[string]string{"HUBSPOT_QUEUE_URL": "goodwin-hubspot-book-trip-sandbox"},
+		HookURLEnv:        map[string]string{"MAILMODO_API_URL": "mailmodo"},
+		ServiceURLEnv:     map[string]string{"SLACK_API_BASE_URL": "slack", "STRIPE_API_BASE_URL": "stripe"},
+	}
+	manager, err := lambda.NewManager(lambda.Options{DataDir: local.DataDir, Region: "us-east-2", Account: "000000000000", Environment: "sandbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Shutdown)
+	s := &Server{
+		Local:  local,
+		Lambda: manager,
+		FileEnv: map[string]string{
+			"REGION": "us-east-2", "APP_ENV": "local", "IS_API": "true", "SLACK_API_KEY": "",
+			"STRIPE_API_KEY": "sk_test_real", "ENVIRONMENT": "local", "AWS_ACCESS_KEY_ID": "AKIAREAL",
+		},
+		replayServices: []replay.Service{{Var: "FLIGHTAWARE_API_URL", Upstream: "https://aeroapi.flightaware.com/aeroapi/"}},
+	}
+
+	env := guard.EnvMap(s.functionEnv("twilio-fn", map[string]string{
+		"ENVIRONMENT":               "sandbox",
+		"ZAPIER_DELIVERY_QUEUE_URL": "localaws:sqs-url:goodwin-zapier-integration-delivery-sandbox.fifo",
+	}))
+
+	cases := []struct{ key, want string }{
+		{"LOCALAWS_TEST_SHELL", "from-shell"},
+		{"ENVIRONMENT", "sandbox"},         // the stack's value beats the env file
+		{"IS_API", "false"},                // functionEnv beats the env file
+		{"SLACK_API_KEY", "xoxb-localaws"}, // a default fills an empty value…
+		{"STRIPE_API_KEY", "sk_test_real"}, // …but not a set one
+		{"ZAPIER_DELIVERY_QUEUE_URL", "http://127.0.0.1:4566/000000000000/goodwin-zapier-integration-delivery-sandbox.fifo"},
+		{"HUBSPOT_QUEUE_URL", "http://127.0.0.1:4566/000000000000/goodwin-hubspot-book-trip-sandbox"},
+		{"MAILMODO_API_URL", "http://127.0.0.1:4566/_hooks/mailmodo"},
+		{"FLIGHTAWARE_API_URL", "http://127.0.0.1:4566/_replay/FLIGHTAWARE_API_URL/"},
+		{"SLACK_API_BASE_URL", "http://127.0.0.1:4566/_slack/api/"},
+		{"STRIPE_API_BASE_URL", "http://127.0.0.1:4566"},
+		{"AWS_ENDPOINT_URL_KMS", "http://127.0.0.1:4566"},
+		{"AWS_ENDPOINT_URL_SECRETS_MANAGER", "http://127.0.0.1:4566"},
+		{"TWILIO_WEBHOOK_CALLBACK_URL", "http://127.0.0.1:4566/lambda-url/twilio-fn/"},
+		{"AWS_ACCESS_KEY_ID", "localaws"}, // dummy credentials beat real ones
+		{"AWS_REGION", "us-east-2"},
+		{"REGION", "us-east-2"}, // only functionEnv nulls unset an env-file variable
+	}
+	for _, c := range cases {
+		if got := env[c.key]; got != c.want {
+			t.Errorf("%s = %q, want %q", c.key, got, c.want)
+		}
+	}
+	for _, key := range []string{"APP_ENV", "AWS_PROFILE"} {
+		if v, ok := env[key]; ok {
+			t.Errorf("%s should be unset, is %q", key, v)
+		}
+	}
+}
+
+func TestMissingDefaults(t *testing.T) {
+	local := &config.Local{EnvDefaults: map[string]string{"SLACK_API_KEY": "xoxb-localaws", "STRIPE_API_KEY": "sk_test_localaws", "X": "localaws:function-url:f"}}
+	got := MissingDefaults(local, map[string]string{"STRIPE_API_KEY": "sk_test_real", "SLACK_API_KEY": ""})
+	if len(got) != 1 || got[0].Key != "SLACK_API_KEY" {
+		t.Fatalf("got %+v", got)
+	}
+}

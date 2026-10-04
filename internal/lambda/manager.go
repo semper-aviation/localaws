@@ -1,0 +1,672 @@
+// Package lambda runs Node.js handlers the way Lambda does: one long-lived
+// process per execution environment, driven over the Lambda Runtime API.
+package lambda
+
+import (
+	"bufio"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/semper-aviation/localaws/internal/logx"
+)
+
+//go:embed bootstrap.cjs
+var bootstrapSource []byte
+
+const (
+	maxPayloadBytes = 6 * 1024 * 1024
+	queueCapacity   = 10000
+)
+
+// Spec is one function as localaws runs it.
+type Spec struct {
+	Name        string
+	Stack       string
+	Handler     string // "<module path relative to TaskRoot>.<export>"
+	TaskRoot    string
+	Timeout     time.Duration
+	MemoryMB    int
+	Concurrency int
+	Env         []string
+	FunctionURL bool
+	Disabled    bool
+}
+
+// Result is the outcome of one invocation.
+type Result struct {
+	RequestID     string
+	Payload       []byte
+	FunctionError string // "" on success, "Unhandled" otherwise
+	ErrorType     string
+	ErrorMessage  string
+	Duration      time.Duration
+	Logs          []string
+}
+
+// Failed reports whether the function errored.
+func (r *Result) Failed() bool { return r.FunctionError != "" }
+
+// Options configures a Manager.
+type Options struct {
+	Node             string
+	NodeArgs         []string
+	DataDir          string
+	Region           string
+	Account          string
+	Environment      string
+	AsyncRetryDelays []time.Duration
+	// BuildCommand is suggested when a handler has not been built.
+	BuildCommand string
+}
+
+// ErrUnknownFunction is returned for a name no stack defines.
+var ErrUnknownFunction = errors.New("function not found")
+
+// Manager owns every function's workers and invocation queue.
+type Manager struct {
+	opts      Options
+	bootstrap string
+	mu        sync.Mutex
+	functions map[string]*function
+	History   *History
+	version   atomic.Int64
+	closed    atomic.Bool
+	stop      chan struct{}
+}
+
+// NewManager writes the runtime bootstrap and starts the worker reconciler.
+func NewManager(opts Options) (*Manager, error) {
+	dir := filepath.Join(opts.DataDir, "runtime")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	bootstrap := filepath.Join(dir, "bootstrap.cjs")
+	if err := os.WriteFile(bootstrap, bootstrapSource, 0o644); err != nil {
+		return nil, err
+	}
+	m := &Manager{
+		opts:      opts,
+		bootstrap: bootstrap,
+		functions: map[string]*function{},
+		History:   NewHistory(300),
+		stop:      make(chan struct{}),
+	}
+	go m.reconcile()
+	return m, nil
+}
+
+// Register adds a function.
+func (m *Manager) Register(spec Spec) {
+	if spec.Concurrency <= 0 {
+		spec.Concurrency = 1
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.functions[spec.Name] = &function{
+		m:       m,
+		spec:    spec,
+		queue:   make(chan *invocation, queueCapacity),
+		workers: map[*worker]struct{}{},
+	}
+}
+
+// Resolve maps a name, ARN or environment-less name to a registered function.
+func (m *Manager) Resolve(name string) (string, bool) {
+	if strings.HasPrefix(name, "arn:") {
+		if i := strings.Index(name, ":function:"); i >= 0 {
+			name = name[i+len(":function:"):]
+		}
+	}
+	if i := strings.Index(name, ":"); i >= 0 {
+		name = name[:i] // drop a qualifier
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.functions[name]; ok {
+		return name, true
+	}
+	withEnv := name + "-" + m.opts.Environment
+	if _, ok := m.functions[withEnv]; ok {
+		return withEnv, true
+	}
+	return name, false
+}
+
+// Spec returns a function's spec.
+func (m *Manager) Spec(name string) (Spec, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.functions[name]
+	if !ok {
+		return Spec{}, false
+	}
+	return f.spec, true
+}
+
+// Specs lists every function.
+func (m *Manager) Specs() []Spec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Spec, 0, len(m.functions))
+	for _, f := range m.functions {
+		out = append(out, f.spec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ARN returns a function's ARN.
+func (m *Manager) ARN(name string) string {
+	return fmt.Sprintf("arn:aws:lambda:%s:%s:function:%s", m.opts.Region, m.opts.Account, name)
+}
+
+func (m *Manager) lookup(name string) (*function, error) {
+	resolved, ok := m.Resolve(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownFunction, name)
+	}
+	m.mu.Lock()
+	f := m.functions[resolved]
+	m.mu.Unlock()
+	if f.spec.Disabled {
+		return nil, fmt.Errorf("function %s is disabled in localaws.json", resolved)
+	}
+	return f, nil
+}
+
+// Invoke runs one synchronous (RequestResponse) invocation.
+func (m *Manager) Invoke(ctx context.Context, name string, payload []byte, source string) (*Result, error) {
+	f, err := m.lookup(name)
+	if err != nil {
+		return nil, err
+	}
+	return f.invoke(ctx, payload, source), nil
+}
+
+// InvokeAsync queues an Event invocation. Like Lambda, a failed event is
+// retried (twice by default) before it is given up on.
+func (m *Manager) InvokeAsync(name string, payload []byte, source string, onDone func(*Result)) error {
+	f, err := m.lookup(name)
+	if err != nil {
+		return err
+	}
+	go func() {
+		var res *Result
+		delays := m.opts.AsyncRetryDelays
+		for attempt := 0; ; attempt++ {
+			label := source
+			if attempt > 0 {
+				label = fmt.Sprintf("%s, retry %d", source, attempt)
+			}
+			res = f.invoke(context.Background(), payload, label)
+			if !res.Failed() || attempt >= len(delays) || m.closed.Load() {
+				if res.Failed() && len(delays) > 0 {
+					logx.Errorf(f.spec.Name, "async event failed %d times; Lambda would drop it now (these functions have no on-failure destination)", attempt+1)
+				}
+				break
+			}
+			logx.Warnf(f.spec.Name, "async event failed (%s); Lambda retries async events, retrying in %s", res.ErrorType, delays[attempt])
+			select {
+			case <-time.After(delays[attempt]):
+			case <-m.stop:
+				return
+			}
+		}
+		if onDone != nil {
+			onDone(res)
+		}
+	}()
+	return nil
+}
+
+// CodeChanged makes every warm worker cold-start on its next invocation.
+func (m *Manager) CodeChanged() {
+	m.version.Add(1)
+	m.mu.Lock()
+	functions := make([]*function, 0, len(m.functions))
+	for _, f := range m.functions {
+		functions = append(functions, f)
+	}
+	m.mu.Unlock()
+	for _, f := range functions {
+		f.recycleIdle()
+	}
+}
+
+// Shutdown kills every worker.
+func (m *Manager) Shutdown() {
+	if !m.closed.CompareAndSwap(false, true) {
+		return
+	}
+	close(m.stop)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.functions {
+		f.mu.Lock()
+		for w := range f.workers {
+			w.kill()
+		}
+		f.mu.Unlock()
+	}
+}
+
+// reconcile starts workers for queued invocations the enqueue path missed.
+func (m *Manager) reconcile() {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+			m.mu.Lock()
+			functions := make([]*function, 0, len(m.functions))
+			for _, f := range m.functions {
+				functions = append(functions, f)
+			}
+			m.mu.Unlock()
+			for _, f := range functions {
+				f.ensureWorkers()
+			}
+		}
+	}
+}
+
+type function struct {
+	m        *Manager
+	spec     Spec
+	queue    chan *invocation
+	mu       sync.Mutex
+	workers  map[*worker]struct{}
+	starting int
+	idle     atomic.Int32
+	nextID   int
+}
+
+func (f *function) invoke(ctx context.Context, payload []byte, source string) *Result {
+	inv := newInvocation(f.spec.Name, payload, source)
+	inv.onFinish = f.m.History.changed
+	f.m.History.add(inv)
+	select {
+	case f.queue <- inv:
+	default:
+		inv.finish(errorResult("TooManyRequestsException", "localaws: too many queued invocations"))
+		return inv.result
+	}
+	logx.Printf(f.spec.Name, "→ %s  %s", inv.short(), source)
+	f.ensureWorkers()
+	select {
+	case <-inv.done:
+	case <-ctx.Done():
+		return errorResult("Client.Cancelled", "the caller stopped waiting; the invocation keeps running")
+	}
+	res := inv.result
+	if res.Failed() {
+		logx.Errorf(f.spec.Name, "← %s  %s: %s (%s)", inv.short(), res.ErrorType, truncate(res.ErrorMessage, 300), res.Duration.Round(time.Millisecond))
+	} else {
+		logx.Printf(f.spec.Name, "← %s  ok (%s)", inv.short(), res.Duration.Round(time.Millisecond))
+	}
+	return res
+}
+
+func (f *function) ensureWorkers() {
+	if f.m.closed.Load() {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	need := len(f.queue) - int(f.idle.Load()) - f.starting
+	for need > 0 && len(f.workers) < f.spec.Concurrency {
+		if err := f.spawnLocked(); err != nil {
+			logx.Errorf(f.spec.Name, "cannot start the Node runtime: %v", err)
+			select {
+			case inv := <-f.queue:
+				inv.finish(errorResult("Runtime.ExitError", "localaws could not start node: "+err.Error()))
+			default:
+			}
+			return
+		}
+		need--
+	}
+}
+
+func (f *function) recycleIdle() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for w := range f.workers {
+		w.signalRecycle()
+	}
+}
+
+func (f *function) spawnLocked() error {
+	if _, err := os.Stat(f.handlerFile()); err != nil {
+		hint := ""
+		if f.m.opts.BuildCommand != "" {
+			hint = " (" + f.m.opts.BuildCommand + ")"
+		}
+		return fmt.Errorf("%s is missing; build the functions first%s", f.handlerFile(), hint)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	f.nextID++
+	w := &worker{
+		fn:      f,
+		id:      f.nextID,
+		ln:      ln,
+		version: f.m.version.Load(),
+		recycle: make(chan struct{}),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /2018-06-01/runtime/invocation/next", w.handleNext)
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/response", w.handleResponse)
+	mux.HandleFunc("POST /2018-06-01/runtime/invocation/{id}/error", w.handleError)
+	mux.HandleFunc("POST /2018-06-01/runtime/init/error", w.handleInitError)
+	w.srv = &http.Server{Handler: mux}
+	go func() { _ = w.srv.Serve(ln) }()
+
+	args := append(append([]string{}, f.m.opts.NodeArgs...), f.m.bootstrap)
+	cmd := exec.Command(f.m.opts.Node, args...)
+	cmd.Dir = f.spec.TaskRoot
+	cmd.Env = append(append([]string{}, f.spec.Env...),
+		"AWS_LAMBDA_RUNTIME_API="+ln.Addr().String(),
+		"_HANDLER="+f.spec.Handler,
+		"LAMBDA_TASK_ROOT="+f.spec.TaskRoot,
+		"AWS_LAMBDA_FUNCTION_NAME="+f.spec.Name,
+		"AWS_LAMBDA_FUNCTION_VERSION=$LATEST",
+		"AWS_LAMBDA_FUNCTION_MEMORY_SIZE="+strconv.Itoa(f.spec.MemoryMB),
+		"AWS_LAMBDA_LOG_GROUP_NAME=/aws/lambda/"+f.spec.Name,
+		"AWS_LAMBDA_LOG_STREAM_NAME=localaws/"+strconv.Itoa(w.id),
+	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		ln.Close()
+		return err
+	}
+	w.cmd = cmd
+	f.workers[w] = struct{}{}
+	f.starting++
+	w.pumps.Add(2)
+	go w.pump(stdout)
+	go w.pump(stderr)
+	go w.wait()
+	logx.Printf(f.spec.Name, "cold start (environment %d, pid %d)", w.id, cmd.Process.Pid)
+	return nil
+}
+
+func (f *function) handlerFile() string {
+	module := f.spec.Handler
+	if i := strings.LastIndex(module, "."); i >= 0 {
+		module = module[:i]
+	}
+	return filepath.Join(f.spec.TaskRoot, module+".js")
+}
+
+type worker struct {
+	fn         *function
+	id         int
+	ln         net.Listener
+	srv        *http.Server
+	cmd        *exec.Cmd
+	version    int64
+	pumps      sync.WaitGroup
+	recycle    chan struct{}
+	recycled   atomic.Bool
+	killing    atomic.Bool
+	mu         sync.Mutex
+	current    *invocation
+	ready      bool
+	initFailed bool
+}
+
+func (w *worker) signalRecycle() {
+	if w.recycled.CompareAndSwap(false, true) {
+		close(w.recycle)
+	}
+}
+
+func (w *worker) kill() {
+	if !w.killing.CompareAndSwap(false, true) {
+		return
+	}
+	if w.cmd != nil && w.cmd.Process != nil {
+		_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
+
+func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
+	f := w.fn
+	w.mu.Lock()
+	firstCall := !w.ready
+	w.ready = true
+	previous := w.current
+	w.current = nil
+	w.mu.Unlock()
+	if firstCall {
+		f.mu.Lock()
+		f.starting--
+		f.mu.Unlock()
+	}
+	if previous != nil {
+		previous.finish(errorResult("Runtime.InvalidResponse", "the runtime asked for the next event without answering the previous one"))
+	}
+	if w.version != f.m.version.Load() || w.recycled.Load() {
+		w.kill()
+		return
+	}
+
+	f.idle.Add(1)
+	var inv *invocation
+	select {
+	case inv = <-f.queue:
+	case <-w.recycle:
+	case <-r.Context().Done():
+	}
+	f.idle.Add(-1)
+	if inv == nil {
+		w.kill()
+		return
+	}
+
+	timeout := f.spec.Timeout
+	inv.start(timeout, func() {
+		res := errorResult("Sandbox.Timedout", fmt.Sprintf("RequestId: %s Error: Task timed out after %.2f seconds", inv.id, timeout.Seconds()))
+		if inv.finish(res) {
+			w.kill()
+		}
+	})
+	w.mu.Lock()
+	w.current = inv
+	w.mu.Unlock()
+
+	h := rw.Header()
+	h.Set("Lambda-Runtime-Aws-Request-Id", inv.id)
+	h.Set("Lambda-Runtime-Deadline-Ms", strconv.FormatInt(time.Now().Add(timeout).UnixMilli(), 10))
+	h.Set("Lambda-Runtime-Invoked-Function-Arn", f.m.ARN(f.spec.Name))
+	h.Set("Lambda-Runtime-Trace-Id", "Root=1-"+strconv.FormatInt(time.Now().Unix(), 16)+"-"+strings.ReplaceAll(inv.id, "-", "")[:24]+";Sampled=0")
+	h.Set("Content-Type", "application/json")
+	rw.WriteHeader(http.StatusOK)
+	_, _ = rw.Write(inv.payload)
+}
+
+func (w *worker) take(id string) *invocation {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.current == nil || w.current.id != id {
+		return nil
+	}
+	inv := w.current
+	return inv
+}
+
+func (w *worker) handleResponse(rw http.ResponseWriter, r *http.Request) {
+	inv := w.take(r.PathValue("id"))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes+1))
+	if inv == nil {
+		http.Error(rw, `{"errorMessage":"unknown request id","errorType":"InvalidRequestID"}`, http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxPayloadBytes {
+		inv.finish(errorResult("Function.ResponseSizeTooLarge", "Response payload size exceeded maximum allowed payload size (6291556 bytes)."))
+	} else {
+		inv.finish(&Result{Payload: body})
+	}
+	rw.WriteHeader(http.StatusAccepted)
+	_, _ = rw.Write([]byte(`{"status":"OK"}`))
+}
+
+func (w *worker) handleError(rw http.ResponseWriter, r *http.Request) {
+	inv := w.take(r.PathValue("id"))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
+	if inv == nil {
+		http.Error(rw, `{"errorMessage":"unknown request id","errorType":"InvalidRequestID"}`, http.StatusBadRequest)
+		return
+	}
+	inv.finish(functionError(body, r.Header.Get("Lambda-Runtime-Function-Error-Type")))
+	rw.WriteHeader(http.StatusAccepted)
+	_, _ = rw.Write([]byte(`{"status":"OK"}`))
+}
+
+func (w *worker) handleInitError(rw http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
+	w.mu.Lock()
+	w.initFailed = true
+	w.mu.Unlock()
+	res := functionError(body, r.Header.Get("Lambda-Runtime-Function-Error-Type"))
+	logx.Errorf(w.fn.spec.Name, "INIT failed: %s %s", res.ErrorType, res.ErrorMessage)
+	// The invocation that caused this cold start fails with the init error,
+	// as in Lambda; the next one gets a fresh environment.
+	select {
+	case inv := <-w.fn.queue:
+		inv.finish(res)
+	default:
+	}
+	rw.WriteHeader(http.StatusAccepted)
+	_, _ = rw.Write([]byte(`{"status":"OK"}`))
+}
+
+func (w *worker) pump(r io.Reader) {
+	defer w.pumps.Done()
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		w.mu.Lock()
+		inv := w.current
+		w.mu.Unlock()
+		if inv != nil {
+			inv.appendLog(line)
+		}
+		logx.Line(w.fn.spec.Name, line)
+	}
+}
+
+func (w *worker) wait() {
+	w.pumps.Wait()
+	err := w.cmd.Wait()
+	_ = w.srv.Close()
+	f := w.fn
+
+	w.mu.Lock()
+	current, ready, initFailed := w.current, w.ready, w.initFailed
+	w.current = nil
+	w.mu.Unlock()
+
+	f.mu.Lock()
+	delete(f.workers, w)
+	if !ready {
+		f.starting--
+	}
+	f.mu.Unlock()
+
+	reason := "exited"
+	if err != nil {
+		reason = err.Error()
+	}
+	switch {
+	case current != nil:
+		current.finish(errorResult("Runtime.ExitError", "RequestId: "+current.id+" Error: Runtime exited ("+reason+")"))
+	case !ready && !initFailed && !w.killing.Load():
+		// Died before asking for work (bad node flag, syntax error in the
+		// bootstrap): fail the waiting event rather than respawn forever.
+		select {
+		case inv := <-f.queue:
+			inv.finish(errorResult("Runtime.ExitError", "the Node runtime exited before it was ready ("+reason+"); see the log lines above"))
+		default:
+		}
+	}
+	if !w.killing.Load() && !initFailed {
+		logx.Warnf(f.spec.Name, "environment %d %s", w.id, reason)
+	}
+	f.ensureWorkers()
+}
+
+func functionError(body []byte, headerType string) *Result {
+	var payload struct {
+		ErrorType    string `json:"errorType"`
+		ErrorMessage string `json:"errorMessage"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	errorType := payload.ErrorType
+	if errorType == "" {
+		errorType = headerType
+	}
+	if errorType == "" {
+		errorType = "Error"
+	}
+	return &Result{Payload: body, FunctionError: "Unhandled", ErrorType: errorType, ErrorMessage: payload.ErrorMessage}
+}
+
+func errorResult(errorType, message string) *Result {
+	body, _ := json.Marshal(map[string]any{"errorType": errorType, "errorMessage": message})
+	return &Result{Payload: body, FunctionError: "Unhandled", ErrorType: errorType, ErrorMessage: message}
+}
+
+func truncate(s string, n int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// EnvValue returns a variable from a function's environment.
+func (m *Manager) EnvValue(name, key string) (string, bool) {
+	spec, ok := m.Spec(name)
+	if !ok {
+		return "", false
+	}
+	for _, kv := range spec.Env {
+		if k, v, found := strings.Cut(kv, "="); found && k == key {
+			return v, true
+		}
+	}
+	return "", false
+}

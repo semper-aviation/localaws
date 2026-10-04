@@ -1,0 +1,479 @@
+package server
+
+import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/semper-aviation/localaws/internal/hooks"
+	"github.com/semper-aviation/localaws/internal/hubspot"
+	"github.com/semper-aviation/localaws/internal/outbox"
+	"github.com/semper-aviation/localaws/internal/sendgrid"
+	"github.com/semper-aviation/localaws/internal/sqs"
+	"github.com/semper-aviation/localaws/internal/webhooks"
+)
+
+//go:embed dashboard.html
+var dashboardHTML []byte
+
+// FunctionInfo describes a function and what invokes it.
+type FunctionInfo struct {
+	Name        string   `json:"name"`
+	Stack       string   `json:"stack"`
+	Handler     string   `json:"handler"`
+	TimeoutSec  int      `json:"timeoutSeconds"`
+	Concurrency int      `json:"concurrency"`
+	Disabled    bool     `json:"disabled"`
+	URL         string   `json:"functionUrl,omitempty"`
+	Triggers    []string `json:"triggers"`
+}
+
+// RuleInfo describes a schedule or pattern rule.
+type RuleInfo struct {
+	Name     string    `json:"name"`
+	Schedule string    `json:"schedule,omitempty"`
+	Enabled  bool      `json:"enabled"`
+	NextRun  time.Time `json:"nextRun,omitempty"`
+	Targets  []string  `json:"targets"`
+}
+
+// Status is the dashboard's, CLI's and TUI's view of everything.
+type Status struct {
+	BaseURL       string            `json:"baseUrl"`
+	Postgres      string            `json:"postgres,omitempty"`
+	DataDir       string            `json:"dataDir"`
+	Functions     []FunctionInfo    `json:"functions"`
+	Queues        []sqs.Stats       `json:"queues"`
+	Rules         []RuleInfo        `json:"rules"`
+	Buckets       []string          `json:"buckets"`
+	S3Root        string            `json:"s3Root"`
+	Outbox        map[string]int    `json:"outbox"`
+	HubSpotTypes  map[string]int    `json:"hubspotTypes"`
+	StripeIntents int               `json:"stripeIntents"`
+	Hooks         []HookInfo        `json:"hooks"`
+	Replay        []map[string]any  `json:"replay"`
+	Components    []string          `json:"components"`
+	Webhooks      map[string]string `json:"webhooks"`
+}
+
+// HookInfo is a catch-all hook and what it answers.
+type HookInfo struct {
+	Name   string          `json:"name"`
+	Status int             `json:"status"`
+	Body   json.RawMessage `json:"body,omitempty"`
+}
+
+func (s *Server) status() Status {
+	triggers := map[string][]string{}
+	for _, m := range s.mappings {
+		triggers[m.Function] = append(triggers[m.Function], "sqs "+m.Queue)
+	}
+	var rules []RuleInfo
+	for _, r := range s.Bus.Rules() {
+		info := RuleInfo{Name: r.Name, Enabled: r.Enabled}
+		label := "eventbridge rule " + r.Name
+		if r.Schedule != nil {
+			info.Schedule = r.Schedule.String()
+			info.NextRun = s.Bus.NextRun(r.Name)
+			label = "schedule " + r.Schedule.String()
+			if !r.Enabled {
+				label += " (off)"
+			}
+		}
+		for _, t := range r.Targets {
+			if t.Function != "" {
+				info.Targets = append(info.Targets, "function "+t.Function)
+				triggers[t.Function] = append(triggers[t.Function], label)
+			} else {
+				info.Targets = append(info.Targets, "queue "+t.Queue)
+			}
+		}
+		rules = append(rules, info)
+	}
+	var functions []FunctionInfo
+	for _, spec := range s.Lambda.Specs() {
+		info := FunctionInfo{
+			Name: spec.Name, Stack: spec.Stack, Handler: spec.Handler,
+			TimeoutSec: int(spec.Timeout / time.Second), Concurrency: spec.Concurrency,
+			Disabled: spec.Disabled, Triggers: triggers[spec.Name],
+		}
+		if spec.FunctionURL {
+			info.URL = s.FunctionURL(spec.Name)
+			info.Triggers = append(info.Triggers, "function URL")
+		}
+		functions = append(functions, info)
+	}
+	var hookInfos []HookInfo
+	for _, name := range s.Hooks.Names() {
+		r := s.Hooks.Response(name)
+		hookInfos = append(hookInfos, HookInfo{Name: name, Status: r.Status, Body: r.Body})
+	}
+	buckets, _ := s.S3.Buckets()
+	return Status{
+		BaseURL:       s.Local.BaseURL(),
+		Postgres:      s.Postgres,
+		DataDir:       s.Local.DataDir,
+		Functions:     functions,
+		Queues:        s.SQS.Stats(),
+		Rules:         rules,
+		Buckets:       buckets,
+		S3Root:        s.S3.Root(),
+		Outbox:        s.Outbox.Counts(),
+		HubSpotTypes:  s.HubSpot.Types(),
+		StripeIntents: len(s.Stripe.List()),
+		Hooks:         hookInfos,
+		Replay:        s.Replay.Services(),
+		Components:    s.State.Names(),
+		Webhooks:      s.webhookFunctions(),
+	}
+}
+
+// webhookFunctions maps each configured provider to its function's full name.
+func (s *Server) webhookFunctions() map[string]string {
+	out := map[string]string{}
+	for provider, target := range s.Local.Webhooks {
+		if name, ok := s.Lambda.Resolve(target.Function); ok {
+			out[provider] = name
+		}
+	}
+	return out
+}
+
+func decode(r *http.Request, v any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 20*1024*1024))
+	if err != nil {
+		return err
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, v)
+}
+
+func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/_localaws")
+	query := r.URL.Query()
+	switch {
+	case path == "" || path == "/":
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(dashboardHTML)
+
+	case path == "/api/status":
+		writeJSON(w, http.StatusOK, s.status())
+
+	// --- invocations
+	case path == "/api/invocations":
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		if limit == 0 {
+			limit = 100
+		}
+		function := query.Get("function")
+		if resolved, ok := s.Lambda.Resolve(function); ok && function != "" {
+			function = resolved
+		}
+		writeJSON(w, http.StatusOK, s.Lambda.History.List(function, limit, query.Get("logs") == "1"))
+
+	case strings.HasPrefix(path, "/api/invocations/") && strings.HasSuffix(path, "/replay") && r.Method == http.MethodPost:
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/invocations/"), "/replay")
+		record, ok := s.Lambda.History.Get(id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, errNotFound)
+			return
+		}
+		res, err := s.Lambda.Invoke(r.Context(), record.Function, []byte(record.Request), "replay of "+record.ID[:8])
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"requestId": res.RequestID, "failed": res.Failed()})
+
+	case strings.HasPrefix(path, "/api/invocations/"):
+		record, ok := s.Lambda.History.Get(strings.TrimPrefix(path, "/api/invocations/"))
+		if !ok {
+			writeErr(w, http.StatusNotFound, errNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, record)
+
+	case path == "/api/invoke" && r.Method == http.MethodPost:
+		var req struct {
+			Function string          `json:"function"`
+			Payload  json.RawMessage `json:"payload"`
+			Async    bool            `json:"async"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if len(req.Payload) == 0 {
+			req.Payload = json.RawMessage("{}")
+		}
+		if req.Async {
+			if err := s.Lambda.InvokeAsync(req.Function, req.Payload, "localaws (Event)", nil); err != nil {
+				writeErr(w, http.StatusBadRequest, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{"queued": true})
+			return
+		}
+		res, err := s.Lambda.Invoke(r.Context(), req.Function, req.Payload, "localaws")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"requestId": res.RequestID, "failed": res.Failed()})
+
+	// --- schedules
+	case path == "/api/schedules/run" && r.Method == http.MethodPost:
+		var req struct {
+			Function string `json:"function"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		results, err := s.Bus.RunNow(r.Context(), req.Function)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		ids := []string{}
+		for _, res := range results {
+			ids = append(ids, res.RequestID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"requestIds": ids})
+
+	// --- queues
+	case path == "/api/sqs/peek":
+		messages, err := s.SQS.Peek(query.Get("queue"), 50)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		type view struct {
+			ID           string `json:"id"`
+			Body         string `json:"body"`
+			GroupID      string `json:"groupId,omitempty"`
+			ReceiveCount int    `json:"receiveCount"`
+			SentAt       string `json:"sentAt"`
+			Visible      bool   `json:"visible"`
+		}
+		out := []view{}
+		for _, m := range messages {
+			out = append(out, view{m.ID, m.Body, m.GroupID, m.ReceiveCount, m.SentAt.Format(time.RFC3339), !time.Now().Before(m.VisibleAt)})
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case path == "/api/sqs/send" && r.Method == http.MethodPost:
+		var req struct {
+			Queue   string `json:"queue"`
+			Body    string `json:"body"`
+			GroupID string `json:"groupId"`
+			DedupID string `json:"dedupId"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		in := sqs.SendInput{Body: req.Body, GroupID: req.GroupID, DeduplicationID: req.DedupID}
+		if strings.HasSuffix(req.Queue, ".fifo") {
+			if in.GroupID == "" {
+				in.GroupID = "localaws"
+			}
+			if in.DeduplicationID == "" {
+				in.DeduplicationID = outbox.NewID(8)
+			}
+		}
+		out, err := s.SQS.Send(req.Queue, in)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"messageId": out.MessageID})
+
+	case path == "/api/sqs/purge" && r.Method == http.MethodPost:
+		var req struct {
+			Queue string `json:"queue"`
+		}
+		_ = decode(r, &req)
+		if err := s.SQS.Purge(req.Queue); err != nil {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"purged": req.Queue})
+
+	case path == "/api/sqs/redrive" && r.Method == http.MethodPost:
+		var req struct {
+			Queue  string `json:"queue"`
+			Target string `json:"target"`
+		}
+		_ = decode(r, &req)
+		target := req.Target
+		if target == "" {
+			for _, q := range s.Manifest.Queues {
+				if q.DeadLetterQueue == req.Queue {
+					target = q.Name
+				}
+			}
+		}
+		if target == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("%s is not any queue's dead-letter queue; pass a target", req.Queue))
+			return
+		}
+		moved, err := s.SQS.Redrive(req.Queue, target)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"moved": moved, "to": target})
+
+	// --- outbox (mail, slack, sms, push, webhook)
+	case path == "/api/outbox" && r.Method == http.MethodDelete:
+		s.Outbox.Clear(query.Get("kind"))
+		writeJSON(w, http.StatusOK, map[string]any{"cleared": true})
+
+	case path == "/api/outbox":
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		items := s.Outbox.List(query.Get("kind"), limit)
+		for i := range items {
+			items[i].Payload = nil
+		}
+		if items == nil {
+			items = []outbox.Item{}
+		}
+		writeJSON(w, http.StatusOK, items)
+
+	case strings.HasPrefix(path, "/api/outbox/"):
+		item, ok := s.Outbox.Get(strings.TrimPrefix(path, "/api/outbox/"))
+		if !ok {
+			writeErr(w, http.StatusNotFound, errNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+
+	case strings.HasPrefix(path, "/outbox/") && strings.HasSuffix(path, "/html"):
+		item, ok := s.Outbox.Get(strings.TrimSuffix(strings.TrimPrefix(path, "/outbox/"), "/html"))
+		if !ok || item.Kind != outbox.Mail {
+			http.NotFound(w, r)
+			return
+		}
+		var mail sendgrid.Mail
+		_ = json.Unmarshal(item.Payload, &mail)
+		// Shown in an iframe on the dashboard: the CSP stops any script in the
+		// mail from running there, while images and inline styles still render.
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; font-src data: https:")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, mail.HTML())
+
+	// --- webhooks into the local webhook functions
+	case path == "/api/webhooks/send" && r.Method == http.MethodPost:
+		var req webhooks.Request
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+		defer cancel()
+		res, err := s.Webhooks.Send(ctx, req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	// --- catch-all hooks
+	case path == "/api/hooks/respond" && r.Method == http.MethodPost:
+		var req HookInfo
+		if err := decode(r, &req); err != nil || req.Name == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("name and status are required"))
+			return
+		}
+		s.Hooks.SetResponse(req.Name, hooks.Response{Status: req.Status, Body: req.Body})
+		writeJSON(w, http.StatusOK, s.Hooks.Response(req.Name))
+
+	// --- hubspot
+	case path == "/api/hubspot/objects":
+		objects := s.HubSpot.Objects(query.Get("type"))
+		if objects == nil {
+			objects = []hubspot.Object{}
+		}
+		writeJSON(w, http.StatusOK, objects)
+
+	case strings.HasPrefix(path, "/api/hubspot/objects/"):
+		typ, id, _ := strings.Cut(strings.TrimPrefix(path, "/api/hubspot/objects/"), "/")
+		if r.Method == http.MethodPut {
+			var props map[string]any
+			if err := decode(r, &props); err != nil {
+				writeErr(w, http.StatusBadRequest, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, s.HubSpot.Put(typ, id, props))
+			return
+		}
+		obj, assocs, ok := s.HubSpot.Get(typ, id)
+		if !ok {
+			writeErr(w, http.StatusNotFound, errNotFound)
+			return
+		}
+		if assocs == nil {
+			assocs = []hubspot.Association{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"object": obj, "associations": assocs})
+
+	// --- stripe
+	case path == "/api/stripe/intents":
+		writeJSON(w, http.StatusOK, s.Stripe.List())
+
+	// --- replay
+	case path == "/api/replay/mode" && r.Method == http.MethodPost:
+		var req struct {
+			Var  string `json:"var"`
+			Mode string `json:"mode"`
+		}
+		_ = decode(r, &req)
+		if err := s.Replay.SetMode(req.Var, req.Mode); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Replay.Services())
+
+	case path == "/api/replay/clear" && r.Method == http.MethodPost:
+		var req struct {
+			Var string `json:"var"`
+		}
+		_ = decode(r, &req)
+		if err := s.Replay.Clear(req.Var); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Replay.Services())
+
+	// --- persistence
+	case path == "/api/reset" && r.Method == http.MethodPost:
+		var req struct {
+			Component string `json:"component"`
+		}
+		_ = decode(r, &req)
+		if req.Component == "" {
+			req.Component = "all"
+		}
+		if err := s.State.Reset(req.Component); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		names := s.State.Names()
+		sort.Strings(names)
+		writeJSON(w, http.StatusOK, map[string]any{"reset": req.Component, "components": names})
+
+	default:
+		writeErr(w, http.StatusNotFound, errNotFound)
+	}
+}

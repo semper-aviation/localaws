@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>localaws</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd;
+    --accent: #2f5fd0; --ok: #1f7a3d; --err: #b42318; --warn: #9a6700; --code: #f1f0ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #1f1f1d; --text: #ecebe6; --muted: #9c9b94; --line: #33332f;
+      --accent: #7aa2ff; --ok: #5cc184; --err: #ff7a6b; --warn: #e3b341; --code: #262624;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  header .meta { color: var(--muted); font-size: 12px; }
+  nav { display: flex; gap: 2px; padding: 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  nav button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 12px; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap; }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+  main { padding: 16px 20px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: var(--code); }
+  .ok { color: var(--ok); } .error { color: var(--err); } .running, .queued { color: var(--warn); }
+  .muted { color: var(--muted); }
+  code, pre { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { background: var(--code); padding: 10px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-word; margin: 6px 0 14px; }
+  .detail { background: var(--panel); border: 1px solid var(--line); padding: 12px 14px; margin-top: 14px; }
+  .detail h3 { margin: 0 0 6px; font-size: 14px; }
+  .toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
+  button.act { background: var(--panel); color: var(--text); border: 1px solid var(--line); padding: 4px 9px; border-radius: 4px; font: inherit; font-size: 12px; cursor: pointer; }
+  button.act:hover { border-color: var(--accent); }
+  select, textarea, input { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: inherit; padding: 4px 6px; }
+  textarea { width: 100%; min-height: 90px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  iframe { width: 100%; height: 520px; border: 1px solid var(--line); background: #fff; }
+  .wrap { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>localaws</h1>
+  <span class="meta" id="meta"></span>
+</header>
+<nav id="tabs"></nav>
+<main id="view"></main>
+<script>
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'HubSpot', 'Stripe', 'Replay', 'S3']
+let kind = ''
+let hsType = ''
+let tab = location.hash.slice(1) || 'Invocations'
+let selected = null
+let fnFilter = ''
+let status = null
+let paused = false
+let lastHTML = ''
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+const api = async (path, opts) => {
+  const res = await fetch(path, opts)
+  const text = await res.text()
+  try { return JSON.parse(text) } catch { return text }
+}
+const time = iso => iso ? new Date(iso).toLocaleTimeString() : ''
+const pretty = text => { try { return JSON.stringify(JSON.parse(text), null, 2) } catch { return text } }
+
+function renderTabs() {
+  document.getElementById('tabs').innerHTML = TABS.map(t =>
+    `<button class="${t === tab ? 'active' : ''}" data-tab="${t}">${t}</button>`).join('')
+}
+document.getElementById('tabs').addEventListener('click', e => {
+  const t = e.target.dataset.tab
+  if (!t) return
+  tab = t; selected = null; location.hash = t; refresh()
+})
+
+async function refresh() {
+  if (paused) return
+  status = await api('/_localaws/api/status')
+  document.getElementById('meta').textContent =
+    `${status.baseUrl} · ${status.functions.length} functions · ${status.queues.length} queues · state in ${status.dataDir}` +
+    (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
+  renderTabs()
+  const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Replay: replayTab, S3: s3 }[tab]
+  const html = render ? await render() : ''
+  // Rewriting unchanged markup would reload iframes and drop scroll and selection.
+  if (html !== lastHTML) {
+    document.getElementById('view').innerHTML = html
+    lastHTML = html
+  }
+}
+
+async function invocations() {
+  const q = fnFilter ? `&function=${encodeURIComponent(fnFilter)}` : ''
+  const rows = await api(`/_localaws/api/invocations?limit=150${q}`)
+  const options = ['<option value="">all functions</option>'].concat(status.functions.map(f =>
+    `<option ${f.name === fnFilter ? 'selected' : ''}>${esc(f.name)}</option>`))
+  let html = `<div class="toolbar"><select id="fnFilter">${options.join('')}</select></div>
+    <div class="wrap"><table><tr><th>Time</th><th>Function</th><th>Source</th><th>Status</th><th>Duration</th></tr>`
+  for (const r of rows) {
+    html += `<tr class="clickable" data-inv="${r.id}"><td>${time(r.enqueued)}</td><td>${esc(r.function)}</td>
+      <td class="muted">${esc(r.source)}</td><td class="${r.status}">${r.status}${r.errorType ? ' · ' + esc(r.errorType) : ''}</td>
+      <td>${r.status === 'queued' ? '' : r.durationMs + ' ms'}</td></tr>`
+  }
+  html += '</table></div>'
+  if (rows.length === 0) html += '<p class="muted">No invocations yet.</p>'
+  if (selected) {
+    const r = await api(`/_localaws/api/invocations/${selected}`)
+    if (r.id) {
+      html += `<div class="detail"><h3>${esc(r.function)} <span class="muted">${r.id}</span></h3>
+        <div class="muted">${esc(r.source)} · <span class="${r.status}">${r.status}</span> · ${r.durationMs} ms</div>
+        ${r.errorMessage ? `<pre class="error">${esc(r.errorType)}: ${esc(r.errorMessage)}</pre>` : ''}
+        <h3>Logs</h3><pre>${esc((r.logs || []).join('\n')) || '<span class="muted">(none)</span>'}</pre>
+        <h3>Event</h3><pre>${esc(pretty(r.request))}</pre>
+        <h3>Response</h3><pre>${esc(pretty(r.response))}</pre></div>`
+    }
+  }
+  return html
+}
+
+function functions() {
+  let html = `<div class="wrap"><table><tr><th>Function</th><th>Triggers</th><th>Timeout</th><th></th></tr>`
+  for (const f of status.functions) {
+    html += `<tr><td>${esc(f.name)}<div class="muted"><code>${esc(f.handler)}</code></div>
+      ${f.functionUrl ? `<div><code>${esc(f.functionUrl)}</code></div>` : ''}</td>
+      <td class="muted">${(f.triggers || []).map(esc).join('<br>') || '—'}</td>
+      <td>${f.timeoutSeconds}s</td>
+      <td><button class="act" data-invoke="${esc(f.name)}">Invoke…</button></td></tr>`
+  }
+  return html + '</table></div><div id="invokeBox"></div>'
+}
+
+function queues() {
+  let html = `<div class="wrap"><table><tr><th>Queue</th><th>Visible</th><th>In flight</th><th>Delayed</th><th>Dead-letter queue</th><th></th></tr>`
+  for (const q of status.queues) {
+    const isDlq = status.queues.some(o => o.deadLetterQueue === q.name)
+    html += `<tr><td>${esc(q.name)}${q.fifo ? ' <span class="muted">FIFO</span>' : ''}</td><td>${q.visible}</td><td>${q.inFlight}</td><td>${q.delayed}</td>
+      <td class="muted">${q.deadLetterQueue ? esc(q.deadLetterQueue) + ' after ' + q.maxReceiveCount : ''}</td>
+      <td><button class="act" data-send="${esc(q.name)}">Send…</button> <button class="act" data-peek="${esc(q.name)}">Peek</button>
+      <button class="act" data-purge="${esc(q.name)}">Purge</button>${isDlq ? ` <button class="act" data-redrive="${esc(q.name)}">Redrive</button>` : ''}</td></tr>`
+  }
+  return html + '</table></div><div id="queueBox"></div>'
+}
+
+function schedules() {
+  let html = `<div class="wrap"><table><tr><th>Rule</th><th>Schedule / pattern</th><th>Targets</th><th>Next run</th><th></th></tr>`
+  for (const r of status.rules) {
+    const fn = (r.targets || []).find(t => t.startsWith('function '))
+    html += `<tr><td>${esc(r.name)}</td><td>${r.schedule ? `<code>${esc(r.schedule)}</code>${r.enabled ? '' : ' <span class="muted">(off)</span>'}` : '<span class="muted">event pattern</span>'}</td>
+      <td class="muted">${(r.targets || []).map(esc).join('<br>')}</td>
+      <td>${r.enabled && r.nextRun && !r.nextRun.startsWith('0001') ? new Date(r.nextRun).toLocaleString() : ''}</td>
+      <td>${r.schedule && fn ? `<button class="act" data-run="${esc(fn.slice(9))}">Run now</button>` : ''}</td></tr>`
+  }
+  return html + '</table></div>'
+}
+
+async function outboxTab() {
+  const rows = await api(`/_localaws/api/outbox?limit=200${kind ? '&kind=' + kind : ''}`)
+  const kinds = ['', 'mail', 'slack', 'sms', 'push', 'webhook']
+  let html = `<div class="toolbar"><select id="kindFilter">${kinds.map(k => `<option value="${k}" ${k === kind ? 'selected' : ''}>${k || 'everything'} ${k ? '(' + (status.outbox[k] || 0) + ')' : ''}</option>`).join('')}</select>
+    <button class="act" data-clearoutbox>Clear</button><span class="muted">What the code sent — caught here, never delivered.</span></div>
+    <div class="wrap"><table><tr><th>Time</th><th>Kind</th><th>From</th><th>To</th><th>Subject</th></tr>`
+  for (const m of rows) {
+    html += `<tr class="clickable" data-item="${m.id}"><td>${time(m.at)}</td><td>${m.kind}</td><td>${esc(m.from)}</td><td>${esc((m.to || []).join(', '))}</td><td>${esc(m.subject)}</td></tr>`
+  }
+  html += '</table></div>'
+  if (rows.length === 0) html += '<p class="muted">Nothing captured yet.</p>'
+  if (selected) {
+    const m = await api(`/_localaws/api/outbox/${selected}`)
+    if (m.id) {
+      const p = m.payload || {}
+      const meta = Object.entries(m.meta || {}).filter(([, v]) => v).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ')
+      html += `<div class="detail"><h3>${esc(m.subject || '(no subject)')}</h3><div class="muted">${m.kind} · ${esc(m.from)} → ${esc((m.to || []).join(', '))}${meta ? ' · ' + meta : ''}</div>`
+      if (m.kind === 'mail') {
+        const data = (p.personalizations || []).map(x => x.dynamic_template_data).filter(Boolean)
+        const text = (p.content || []).find(c => c.type === 'text/plain')
+        if (p.template_id) html += `<div class="muted">Dynamic template <code>${esc(p.template_id)}</code> — SendGrid renders it, so only its data is shown.</div>`
+        if (data.length) html += `<h3>Template data</h3><pre>${esc(JSON.stringify(data.length === 1 ? data[0] : data, null, 2))}</pre>`
+        if ((p.content || []).some(c => c.type === 'text/html')) html += `<h3>HTML</h3><iframe src="/_localaws/outbox/${m.id}/html"></iframe>`
+        if (text) html += `<h3>Text</h3><pre>${esc(text.value)}</pre>`
+        html += `<div class="toolbar"><button class="act" data-sgevent="${m.id}">Send SendGrid "delivered" event</button></div>`
+      }
+      if (m.kind === 'slack') {
+        const sections = (p.blocks || []).map(b => b.text && b.text.text).filter(Boolean)
+        html += `<h3>Message</h3><pre>${esc([p.text, ...sections].filter(Boolean).join('\n\n'))}</pre>`
+      }
+      if (m.kind === 'sms') {
+        html += `<div class="toolbar"><button class="act" data-smsstatus="${esc(m.meta.sid)}">Send "delivered" callback</button><button class="act" data-smsfail="${esc(m.meta.sid)}">Send "failed" callback</button></div>`
+      }
+      html += `<h3>Request</h3><pre>${esc(JSON.stringify(p, null, 2))}</pre></div>`
+    }
+  }
+  return html
+}
+
+async function hubspotTab() {
+  const types = Object.keys(status.hubspotTypes || {}).sort()
+  if (!hsType && types.length) hsType = types.includes('deals') ? 'deals' : types[0]
+  if (!types.length) return '<p class="muted">The local HubSpot is empty. Objects appear as the code creates them, or seed one with <code>localaws hubspot put deals 123 dealname="…"</code>.</p>'
+  const rows = await api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(hsType)}`)
+  let html = `<div class="toolbar"><select id="hsType">${types.map(t => `<option ${t === hsType ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
+    <div class="wrap"><table><tr><th>ID</th><th>Updated</th><th>Properties</th></tr>`
+  for (const o of rows) {
+    const props = Object.entries(o.properties).slice(0, 4).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' ')
+    html += `<tr class="clickable" data-hs="${esc(o.id)}"><td>${esc(o.id)}</td><td>${time(o.updatedAt)}</td><td class="muted">${props}</td></tr>`
+  }
+  html += '</table></div>'
+  if (selected) {
+    const d = await api(`/_localaws/api/hubspot/objects/${encodeURIComponent(hsType)}/${encodeURIComponent(selected)}`)
+    if (d.object) html += `<div class="detail"><h3>${esc(hsType)} ${esc(d.object.id)}</h3><h3>Properties</h3><pre>${esc(JSON.stringify(d.object.properties, null, 2))}</pre><h3>Associations</h3><pre>${esc(JSON.stringify(d.associations, null, 2))}</pre></div>`
+  }
+  return html
+}
+
+async function stripeTab() {
+  const rows = await api('/_localaws/api/stripe/intents')
+  let html = `<div class="wrap"><table><tr><th>Created</th><th>ID</th><th>Amount</th><th>Status</th><th>Capture</th><th>Metadata</th><th></th></tr>`
+  for (const p of rows) {
+    html += `<tr><td>${new Date(p.created * 1000).toLocaleTimeString()}</td><td>${esc(p.id)}</td><td>${(p.amount / 100).toFixed(2)} ${esc(String(p.currency).toUpperCase())}</td>
+      <td>${esc(p.status)}</td><td>${esc(p.capture_method)}</td><td class="muted">${esc(JSON.stringify(p.metadata))}</td>
+      <td><button class="act" data-stripeevent="${esc(p.id)}">Send event…</button></td></tr>`
+  }
+  html += '</table></div>'
+  if (rows.length === 0) html += '<p class="muted">No PaymentIntents yet. Decline with a confirmation token containing "decline"; require 3-D Secure with one containing "3ds".</p>'
+  return html
+}
+
+function replayTab() {
+  const rows = status.replay || []
+  if (!rows.length) return '<p class="muted">No partner API is recorded: none of the replay variables in localaws.json has a URL in the env files.</p>'
+  const modes = ['auto', 'replay', 'record', 'passthrough']
+  return `<div class="wrap"><table><tr><th>Variable</th><th>Mode</th><th>Recordings</th><th>Upstream</th><th></th></tr>${rows.map(r => `<tr><td>${esc(r.var)}</td>
+    <td><select data-mode="${esc(r.var)}">${modes.map(m => `<option ${m === r.mode ? 'selected' : ''}>${m}</option>`).join('')}</select></td>
+    <td>${r.recordings}</td><td class="muted">${esc(r.upstream)}</td><td><button class="act" data-clearreplay="${esc(r.var)}">Clear</button></td></tr>`).join('')}</table></div>`
+}
+
+async function s3() {
+  let html = `<p class="muted">Objects are plain files under <code>${esc(status.s3Root)}</code>.</p>`
+  for (const b of status.buckets) {
+    const xml = await (await fetch(`/${encodeURIComponent(b)}?list-type=2&max-keys=200`)).text()
+    const doc = new DOMParser().parseFromString(xml, 'application/xml')
+    const keys = [...doc.getElementsByTagName('Contents')].map(c => ({
+      key: c.getElementsByTagName('Key')[0].textContent, size: c.getElementsByTagName('Size')[0].textContent,
+    }))
+    html += `<h3>${esc(b)} <span class="muted">${keys.length}${keys.length === 200 ? '+' : ''} objects</span></h3>`
+    if (keys.length) {
+      html += `<div class="wrap"><table>${keys.map(k => `<tr><td><a href="/${encodeURIComponent(b)}/${k.key.split('/').map(encodeURIComponent).join('/')}" target="_blank">${esc(k.key)}</a></td><td>${k.size} B</td></tr>`).join('')}</table></div>`
+    }
+  }
+  return html
+}
+
+document.getElementById('view').addEventListener('change', e => {
+  if (e.target.id === 'fnFilter') { fnFilter = e.target.value; selected = null; refresh() }
+  if (e.target.id === 'kindFilter') { kind = e.target.value; selected = null; refresh() }
+  if (e.target.id === 'hsType') { hsType = e.target.value; selected = null; refresh() }
+  if (e.target.dataset.mode) { api('/_localaws/api/replay/mode', { method: 'POST', body: JSON.stringify({ var: e.target.dataset.mode, mode: e.target.value }) }).then(refresh) }
+})
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-inv],[data-item],[data-hs],[data-invoke],[data-send],[data-peek],[data-purge],[data-redrive],[data-run],[data-clearoutbox],[data-doinvoke],[data-dosend],[data-sgevent],[data-smsstatus],[data-smsfail],[data-stripeevent],[data-clearreplay]')
+  if (!t) return
+  lastHTML = '' // the handlers below edit the view directly
+  const d = t.dataset
+  if (d.inv) { selected = d.inv; refresh() }
+  if (d.item) { selected = d.item; refresh() }
+  if (d.hs) { selected = d.hs; refresh() }
+  if (d.invoke) {
+    paused = true
+    document.getElementById('invokeBox').innerHTML = `<div class="detail"><h3>Invoke ${esc(d.invoke)}</h3>
+      <textarea id="payload">{}</textarea><div class="toolbar"><button class="act" data-doinvoke="${esc(d.invoke)}">Invoke</button>
+      <span class="muted">Runs synchronously; the result opens in Invocations.</span></div></div>`
+  }
+  if (d.doinvoke) {
+    t.disabled = true
+    await fetch(`/2015-03-31/functions/${encodeURIComponent(d.doinvoke)}/invocations`, { method: 'POST', body: document.getElementById('payload').value })
+    const [latest] = await api(`/_localaws/api/invocations?limit=1&function=${encodeURIComponent(d.doinvoke)}`)
+    paused = false; tab = 'Invocations'; location.hash = tab; selected = latest && latest.id; refresh()
+  }
+  if (d.send) {
+    paused = true
+    const fifo = d.send.endsWith('.fifo')
+    document.getElementById('queueBox').innerHTML = `<div class="detail"><h3>Send to ${esc(d.send)}</h3>
+      <textarea id="body">{}</textarea>${fifo ? '<div class="toolbar">Group <input id="group" value="localaws"> Dedup id <input id="dedup" placeholder="random"></div>' : ''}
+      <div class="toolbar"><button class="act" data-dosend="${esc(d.send)}">Send</button></div></div>`
+  }
+  if (d.dosend) {
+    const body = { QueueUrl: status.queues.find(q => q.name === d.dosend).url, MessageBody: document.getElementById('body').value }
+    if (d.dosend.endsWith('.fifo')) {
+      body.MessageGroupId = document.getElementById('group').value || 'localaws'
+      body.MessageDeduplicationId = document.getElementById('dedup').value || crypto.randomUUID()
+    }
+    const res = await api('/', { method: 'POST', headers: { 'X-Amz-Target': 'AmazonSQS.SendMessage', 'Content-Type': 'application/x-amz-json-1.0' }, body: JSON.stringify(body) })
+    paused = false
+    document.getElementById('queueBox').innerHTML = `<pre>${esc(JSON.stringify(res, null, 2))}</pre>`
+    setTimeout(refresh, 300)
+  }
+  if (d.peek) {
+    const msgs = await api(`/_localaws/api/sqs/peek?queue=${encodeURIComponent(d.peek)}`)
+    paused = true
+    document.getElementById('queueBox').innerHTML = `<div class="detail"><h3>${esc(d.peek)}</h3>
+      ${msgs.length ? msgs.map(m => `<div class="muted">${esc(m.id)} · received ${m.receiveCount}× · ${m.visible ? 'visible' : 'in flight / delayed'}${m.groupId ? ' · group ' + esc(m.groupId) : ''}</div><pre>${esc(pretty(m.body))}</pre>`).join('') : '<p class="muted">Empty.</p>'}
+      <button class="act" onclick="paused=false;refresh()">Close</button></div>`
+  }
+  if (d.purge && confirm(`Purge every message in ${d.purge}?`)) {
+    await api('/_localaws/api/sqs/purge', { method: 'POST', body: JSON.stringify({ queue: d.purge }) }); refresh()
+  }
+  if (d.redrive) {
+    const res = await api('/_localaws/api/sqs/redrive', { method: 'POST', body: JSON.stringify({ queue: d.redrive }) })
+    alert(res.error || `Moved ${res.moved} message(s) to ${res.to}`); refresh()
+  }
+  if (d.run) {
+    t.disabled = true
+    const res = await api('/_localaws/api/schedules/run', { method: 'POST', body: JSON.stringify({ function: d.run }) })
+    if (res.error) { alert(res.error); t.disabled = false; return }
+    tab = 'Invocations'; location.hash = tab; selected = res.requestIds[0]; refresh()
+  }
+  if (d.clearoutbox !== undefined && confirm(`Clear ${kind || 'everything'} from the outbox?`)) { await api(`/_localaws/api/outbox?kind=${kind}`, { method: 'DELETE' }); selected = null; refresh() }
+  const webhook = async req => {
+    t.disabled = true
+    const res = await api('/_localaws/api/webhooks/send', { method: 'POST', body: JSON.stringify(req) })
+    alert(res.error || `${res.function} answered ${res.status}`)
+    t.disabled = false
+  }
+  if (d.sgevent) await webhook({ provider: 'sendgrid', event: 'delivered', ref: d.sgevent })
+  if (d.smsstatus) await webhook({ provider: 'twilio', event: 'delivered', ref: d.smsstatus })
+  if (d.smsfail) await webhook({ provider: 'twilio', event: 'failed', ref: d.smsfail })
+  if (d.stripeevent) {
+    const event = prompt('Stripe event type', 'payment_intent.succeeded')
+    if (event) await webhook({ provider: 'stripe', event, ref: d.stripeevent })
+  }
+  if (d.clearreplay && confirm(`Delete the recordings for ${d.clearreplay}?`)) { await api('/_localaws/api/replay/clear', { method: 'POST', body: JSON.stringify({ var: d.clearreplay }) }); refresh() }
+})
+
+refresh()
+setInterval(refresh, 2000)
+</script>
+</body>
+</html>

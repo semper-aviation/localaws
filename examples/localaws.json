@@ -1,0 +1,32 @@
+// A minimal localaws.json, next to the project's package.json. See the
+// README's Configuration section for every key.
+{
+  "manifest": "manifest.json",
+  "repoRoot": ".",
+  "dataDir": ".localaws",
+  "envFiles": [".env.local"],
+  "buildCommand": "npm run build",
+  "manifestCommand": "npm run localaws:manifest",
+
+  // The code reads these to reach each fake instead of the real service.
+  "serviceUrlEnv": {
+    "STRIPE_API_BASE_URL": "stripe",
+    "SENDGRID_API_BASE_URL": "sendgrid"
+  },
+  "hookUrlEnv": { "ZAPIER_HOOKS_BASE_URL": "zapier" },
+  "envDefaults": { "STRIPE_API_KEY": "sk_test_localaws", "SENDGRID_API_KEY": "SG.localaws" },
+
+  "functionOverrides": {
+    "stripe-webhook-sandbox": { "env": { "STRIPE_WEBHOOK_SECRET": "whsec_localaws" } }
+  },
+  "webhooks": {
+    "stripe": { "function": "stripe-webhook", "secretEnv": "STRIPE_WEBHOOK_SECRET" }
+  },
+  "stripe": { "autoWebhooks": true },
+
+  "watch": ["dist"],
+  "doctor": {
+    "builds": [{ "name": "build", "sources": "src", "output": "dist", "fix": "npm run build" }],
+    "manifestSources": ["infra"]
+  }
+}

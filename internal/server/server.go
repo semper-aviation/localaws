@@ -1,0 +1,515 @@
+// Package server wires the emulators to one HTTP listener.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/esm"
+	"github.com/semper-aviation/localaws/internal/events"
+	"github.com/semper-aviation/localaws/internal/guard"
+	"github.com/semper-aviation/localaws/internal/hooks"
+	"github.com/semper-aviation/localaws/internal/hubspot"
+	"github.com/semper-aviation/localaws/internal/kms"
+	"github.com/semper-aviation/localaws/internal/lambda"
+	"github.com/semper-aviation/localaws/internal/logx"
+	"github.com/semper-aviation/localaws/internal/outbox"
+	"github.com/semper-aviation/localaws/internal/pgbridge"
+	"github.com/semper-aviation/localaws/internal/push"
+	"github.com/semper-aviation/localaws/internal/replay"
+	"github.com/semper-aviation/localaws/internal/s3"
+	"github.com/semper-aviation/localaws/internal/schedule"
+	"github.com/semper-aviation/localaws/internal/secrets"
+	"github.com/semper-aviation/localaws/internal/sendgrid"
+	"github.com/semper-aviation/localaws/internal/slack"
+	"github.com/semper-aviation/localaws/internal/sqs"
+	"github.com/semper-aviation/localaws/internal/state"
+	"github.com/semper-aviation/localaws/internal/stripe"
+	"github.com/semper-aviation/localaws/internal/twilio"
+	"github.com/semper-aviation/localaws/internal/webhooks"
+)
+
+// Options are command-line overrides.
+type Options struct {
+	Schedules  *bool
+	NoPostgres bool
+}
+
+// Server is a running localaws.
+type Server struct {
+	Local    *config.Local
+	Manifest *config.Manifest
+	FileEnv  map[string]string
+
+	State    *state.Manager
+	SQS      *sqs.Engine
+	Lambda   *lambda.Manager
+	Bus      *events.Bus
+	S3       *s3.Store
+	Outbox   *outbox.Store
+	HubSpot  *hubspot.API
+	Stripe   *stripe.API
+	Hooks    *hooks.API
+	Replay   *replay.Proxy
+	Webhooks *webhooks.Sender
+	Postgres string // redacted URL, empty when the bridge is off
+
+	replayServices     []replay.Service
+	poller             *esm.Poller
+	mappings           []esm.Mapping
+	bridge             *pgbridge.Bridge
+	lambdaAPI          *lambda.API
+	sqsAPI             *sqs.API
+	s3API              *s3.API
+	secretsAPI         *secrets.API
+	kmsAPI             *kms.API
+	mail               *sendgrid.Catcher
+	slackAPI           *slack.API
+	twilioAPI          *twilio.API
+	pushAPI            *push.API
+	eventBridgeBuckets map[string]bool
+}
+
+// New builds every emulator from the config and manifest.
+func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server, error) {
+	s := &Server{Local: local, Manifest: manifest, FileEnv: LoadEnvFiles(local, true)}
+	var err error
+	if s.State, err = state.New(filepath.Join(local.DataDir, "state")); err != nil {
+		return nil, err
+	}
+
+	s.SQS = sqs.NewEngine(local.AccountID, local.Region, local.QueueURL)
+	for _, q := range manifest.Queues {
+		s.SQS.Create(sqs.QueueConfig{
+			Name:                      q.Name,
+			Fifo:                      q.Fifo,
+			VisibilityTimeout:         time.Duration(q.VisibilityTimeoutSeconds) * time.Second,
+			ContentBasedDeduplication: q.ContentBasedDeduplication,
+			DeadLetterQueue:           q.DeadLetterQueue,
+			MaxReceiveCount:           q.MaxReceiveCount,
+		})
+	}
+	for _, name := range local.QueueURLEnv {
+		s.SQS.Create(sqs.QueueConfig{Name: name})
+	}
+
+	s.Outbox = outbox.New(500)
+	s.HubSpot = hubspot.New(local.HubSpot.Strict, hubspotProperties(local))
+	s.Stripe = stripe.New()
+	hookResponses := map[string]hooks.Response{}
+	for name, h := range local.Hooks {
+		hookResponses[name] = hooks.Response{Status: h.Status, Body: h.Body}
+	}
+	s.Hooks = hooks.New(s.Outbox, hookResponses)
+	if s.Replay, err = replay.New(filepath.Join(local.DataDir, "replay")); err != nil {
+		return nil, err
+	}
+	s.replayServices = ReplayServices(local, s.FileEnv, replay.LoadUpstreams(UpstreamsFile(local)))
+	for _, svc := range s.replayServices {
+		s.Replay.Add(svc)
+	}
+
+	delays := make([]time.Duration, 0, len(local.AsyncRetryDelaysSeconds))
+	for _, d := range local.AsyncRetryDelaysSeconds {
+		delays = append(delays, time.Duration(d)*time.Second)
+	}
+	manager, err := lambda.NewManager(lambda.Options{
+		Node:             local.Node,
+		NodeArgs:         local.NodeArgs,
+		DataDir:          local.DataDir,
+		Region:           local.Region,
+		Account:          local.AccountID,
+		Environment:      manifest.Environment,
+		AsyncRetryDelays: delays,
+		BuildCommand:     local.BuildCommand,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.Lambda = manager
+	if s.Webhooks, err = webhooks.New(local.DataDir, local.BaseURL(), manager, s.Outbox, s.Stripe, local.Webhooks); err != nil {
+		return nil, err
+	}
+
+	var violations []string
+	seen := map[string]bool{}
+	for _, fn := range manifest.Functions {
+		concurrency := local.FunctionConcurrency
+		if fn.ReservedConcurrency != nil && *fn.ReservedConcurrency < concurrency {
+			concurrency = *fn.ReservedConcurrency
+		}
+		env := s.functionEnv(fn.Name, fn.Environment)
+		for _, v := range guard.Check(guard.EnvMap(env), local.Postgres.AllowedHosts, local.Guard.Allow) {
+			if !seen[v.String()] {
+				seen[v.String()] = true
+				violations = append(violations, v.String())
+			}
+		}
+		manager.Register(lambda.Spec{
+			Name:        fn.Name,
+			Stack:       fn.Stack,
+			Handler:     fn.Handler,
+			TaskRoot:    local.RepoRoot,
+			Timeout:     time.Duration(fn.TimeoutSeconds) * time.Second,
+			MemoryMB:    fn.MemoryMB,
+			Concurrency: max(concurrency, 1),
+			Env:         env,
+			FunctionURL: fn.FunctionURL,
+			Disabled:    local.FunctionOverrides[fn.Name].Disabled || (fn.ReservedConcurrency != nil && *fn.ReservedConcurrency == 0),
+		})
+	}
+	if len(violations) > 0 {
+		return nil, fmt.Errorf("refusing to run functions against production:\n  %s\nFix the env files, or waive a rule by id in localaws.json guard.allow if you mean it", strings.Join(violations, "\n  "))
+	}
+
+	s.Bus = &events.Bus{Engine: s.SQS, Lambda: manager, Region: local.Region, Account: local.AccountID}
+	schedulesOn := local.Schedules.Enabled
+	if opts.Schedules != nil {
+		schedulesOn = *opts.Schedules
+	}
+	for _, rule := range manifest.Rules {
+		r := &events.Rule{Name: rule.Name}
+		for _, t := range rule.Targets {
+			r.Targets = append(r.Targets, events.Target{Function: t.Function, Queue: t.Queue, Input: t.Input})
+		}
+		if rule.Schedule != "" {
+			expr, err := schedule.Parse(rule.Schedule)
+			if err != nil {
+				return nil, fmt.Errorf("rule %s: %w", rule.Name, err)
+			}
+			r.Schedule = expr
+			r.Enabled = schedulesOn && (len(local.Schedules.Only) == 0 || targetsAny(r, local.Schedules.Only, manager))
+		}
+		if len(rule.EventPattern) > 0 && string(rule.EventPattern) != "null" {
+			if err := json.Unmarshal(rule.EventPattern, &r.Pattern); err != nil {
+				return nil, fmt.Errorf("rule %s pattern: %w", rule.Name, err)
+			}
+			r.Enabled = true
+		}
+		s.Bus.Add(r)
+	}
+
+	if s.S3, err = s3.NewStore(filepath.Join(local.DataDir, "s3")); err != nil {
+		return nil, err
+	}
+	s.eventBridgeBuckets = map[string]bool{}
+	for _, b := range manifest.Buckets {
+		if err := s.S3.CreateBucket(b.Name); err != nil {
+			return nil, err
+		}
+		if b.EventBridge {
+			s.eventBridgeBuckets[b.Name] = true
+		}
+	}
+	if s.kmsAPI, err = kms.New(filepath.Join(local.DataDir, "kms"), local.Region, local.AccountID); err != nil {
+		return nil, err
+	}
+
+	// State restored before anything can change it.
+	s.State.Register("sqs", s.SQS)
+	s.State.Register("outbox", s.Outbox)
+	s.State.Register("invocations", s.Lambda.History)
+	s.State.Register("hubspot", s.HubSpot)
+	s.State.Register("stripe", s.Stripe)
+	s.State.Register("hooks", s.Hooks)
+	s.State.Register("replay", s.Replay)
+	s.SQS.OnChange = s.State.Notifier("sqs")
+	s.Outbox.OnChange = s.State.Notifier("outbox")
+	s.Lambda.History.OnChange = s.State.Notifier("invocations")
+	s.HubSpot.OnChange = s.State.Notifier("hubspot")
+	s.Stripe.OnChange = s.State.Notifier("stripe")
+	s.Hooks.OnChange = s.State.Notifier("hooks")
+	s.Replay.OnChange = s.State.Notifier("replay")
+
+	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
+	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
+	for _, c := range local.Slack.Channels {
+		channels = append(channels, slack.Channel{ID: c.ID, Name: c.Name})
+	}
+	s.slackAPI = slack.New(s.Outbox, channels)
+	s.twilioAPI = &twilio.API{Outbox: s.Outbox}
+	if local.Twilio.AutoStatusCallbacks {
+		s.twilioAPI.AfterSend = s.reportSMSDelivery
+	}
+	s.pushAPI = &push.API{Outbox: s.Outbox}
+	if local.Stripe.AutoWebhooks {
+		s.Stripe.OnEvent = func(eventType string, object stripe.Intent) {
+			res, err := s.Webhooks.StripeEvent(context.Background(), eventType, object)
+			if err != nil {
+				logx.Warnf("stripe", "sending %s: %v", eventType, err)
+				return
+			}
+			logx.Printf("stripe", "sent %s to %s → %d", eventType, res.Function, res.Status)
+		}
+	}
+	s.lambdaAPI = &lambda.API{Manager: manager}
+	s.sqsAPI = &sqs.API{Engine: s.SQS}
+	s.secretsAPI = &secrets.API{Region: local.Region, Account: local.AccountID, Values: secretValues(local)}
+	s.s3API = &s3.API{Store: s.S3, Region: local.Region, Account: local.AccountID, EventBridge: s.eventBridgeBuckets, Notify: s.Bus.Put}
+
+	var failureVisibility *time.Duration
+	if local.SQSFailureVisibilitySeconds != nil {
+		d := time.Duration(*local.SQSFailureVisibilitySeconds) * time.Second
+		failureVisibility = &d
+	}
+	s.poller = &esm.Poller{Engine: s.SQS, Lambda: manager, Region: local.Region, Account: local.AccountID}
+	for _, m := range manifest.EventSourceMappings {
+		spec, ok := manager.Spec(m.Function)
+		if !ok || spec.Disabled {
+			continue
+		}
+		s.mappings = append(s.mappings, esm.Mapping{
+			Queue:                   m.Queue,
+			Function:                m.Function,
+			BatchSize:               m.BatchSize,
+			BatchingWindow:          time.Duration(m.MaxBatchingWindowSeconds) * time.Second,
+			ReportBatchItemFailures: m.ReportBatchItemFailures,
+			Pollers:                 spec.Concurrency,
+			FailureVisibility:       failureVisibility,
+		})
+	}
+
+	if local.Postgres.Enabled && !opts.NoPostgres {
+		url := local.Postgres.URL
+		if url == "" {
+			url, err = pgbridge.URLFromEnv(s.FileEnv)
+			if err != nil {
+				logx.Warnf("postgres", "bridge off: %v (set postgres.url in localaws.json, or pass --no-postgres)", err)
+			}
+		}
+		if url != "" {
+			if err := pgbridge.CheckLocal(url, local.Postgres.AllowedHosts); err != nil {
+				return nil, err
+			}
+			s.bridge = &pgbridge.Bridge{
+				URL:           url,
+				AllowedHosts:  local.Postgres.AllowedHosts,
+				PendingMaxAge: time.Duration(local.Postgres.PendingMaxAgeMinutes) * time.Minute,
+				Lambda:        manager,
+			}
+			s.Postgres = pgbridge.Redacted(url)
+		}
+	}
+	return s, nil
+}
+
+// reportSMSDelivery sends the status callbacks a Messaging Service would.
+func (s *Server) reportSMSDelivery(item outbox.Item) {
+	for _, status := range []string{"sent", "delivered"} {
+		time.Sleep(time.Second)
+		res, err := s.Webhooks.Send(context.Background(), webhooks.Request{Provider: "twilio", Event: status, Ref: item.Meta["sid"]})
+		if err != nil {
+			logx.Warnf("twilio", "status callback %s: %v", status, err)
+			return
+		}
+		logx.Printf("twilio", "status callback %s for %s → %d", status, item.Meta["sid"], res.Status)
+	}
+}
+
+func hubspotProperties(local *config.Local) map[string]hubspot.Property {
+	out := map[string]hubspot.Property{}
+	for key, p := range local.HubSpot.Properties {
+		options := make([]hubspot.Option, 0, len(p.Options))
+		for _, o := range p.Options {
+			options = append(options, hubspot.Option{Value: o.Value, Label: o.Label})
+		}
+		out[key] = hubspot.Property{Label: p.Label, Type: p.Type, FieldType: p.FieldType, Options: options}
+	}
+	return out
+}
+
+func targetsAny(r *events.Rule, only []string, m *lambda.Manager) bool {
+	for _, t := range r.Targets {
+		for _, name := range only {
+			if resolved, ok := m.Resolve(name); ok && resolved == t.Function {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// secretValues are the secrets GetSecretValue answers (localaws.json
+// secrets; a value may be a string or any JSON).
+func secretValues(local *config.Local) map[string]string {
+	values := map[string]string{}
+	for name, raw := range local.Secrets {
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			values[name] = str
+		} else {
+			values[name] = string(raw)
+		}
+	}
+	return values
+}
+
+// Run serves until ctx is done.
+func (s *Server) Run(ctx context.Context) error {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.Local.Port))
+	if err != nil {
+		return fmt.Errorf("listening on %d (is localaws already running?): %w", s.Local.Port, err)
+	}
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	s.poller.Start(ctx, s.mappings)
+	s.Bus.RunSchedules(ctx)
+	if s.bridge != nil {
+		go s.bridge.Run(ctx)
+	}
+	go s.watchCode(ctx)
+	s.banner()
+
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		logx.Printf("localaws", "shutting down")
+	case err = <-errc:
+	}
+	s.Lambda.Shutdown()
+	shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdown)
+	s.State.Close()
+	return err
+}
+
+func (s *Server) banner() {
+	base := s.Local.BaseURL()
+	scheduled, onSchedule := 0, 0
+	for _, r := range s.Bus.Rules() {
+		if r.Schedule != nil {
+			scheduled++
+			if r.Enabled {
+				onSchedule++
+			}
+		}
+	}
+	logx.Printf("localaws", "listening on %s  (dashboard %s/_localaws/, or `localaws tui`)", base, base)
+	logx.Printf("localaws", "%d functions, %d queues, %d SQS→Lambda mappings, %d recorded partner APIs", len(s.Manifest.Functions), len(s.SQS.Names()), len(s.mappings), len(s.replayServices))
+	if onSchedule == 0 {
+		logx.Printf("localaws", "%d schedules are off (run one with `localaws schedule run <function>`, or serve --schedules)", scheduled)
+	} else {
+		logx.Printf("localaws", "%d of %d schedules are running", onSchedule, scheduled)
+	}
+	if s.bridge == nil {
+		logx.Printf("localaws", "postgres bridge is off")
+	}
+	logx.Printf("localaws", "state is kept in %s", s.Local.DataDir)
+}
+
+// watchCode restarts warm functions after a rebuild (the watch paths change),
+// once the output has stopped changing so a long build restarts them once.
+func (s *Server) watchCode(ctx context.Context) {
+	var settled, last string
+	for {
+		fingerprint := s.codeFingerprint()
+		switch {
+		case settled == "":
+			settled = fingerprint
+		case fingerprint != settled && fingerprint == last:
+			logx.Printf("localaws", "build output changed; warm functions cold-start on their next event")
+			s.Lambda.CodeChanged()
+			settled = fingerprint
+		}
+		last = fingerprint
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (s *Server) codeFingerprint() string {
+	var newest time.Time
+	files := 0
+	for _, p := range s.Local.Watch {
+		_ = filepath.WalkDir(s.Local.RepoPath(p), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if d.Name() == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			files++
+			if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
+				newest = info.ModTime()
+			}
+			return nil
+		})
+	}
+	return fmt.Sprintf("%d/%d", files, newest.UnixNano())
+}
+
+// ServeHTTP routes a request to the right emulator by its shape.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	target := r.Header.Get("X-Amz-Target")
+	switch {
+	case strings.HasPrefix(path, "/_localaws"):
+		s.internal(w, r)
+	case strings.HasPrefix(path, "/2015-03-31/functions/"):
+		s.lambdaAPI.ServeInvoke(w, r)
+	case strings.HasPrefix(path, "/lambda-url/"):
+		s.lambdaAPI.ServeFunctionURL(w, r)
+	case strings.HasPrefix(target, "AmazonSQS."):
+		s.sqsAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(target, "secretsmanager."):
+		s.secretsAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(target, "TrentService."):
+		s.kmsAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_slack/"):
+		s.slackAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_twilio/"):
+		s.twilioAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_hubspot/"):
+		s.HubSpot.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_push/"):
+		s.pushAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_hooks/"):
+		s.Hooks.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_replay/"):
+		s.Replay.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/v1/"):
+		s.Stripe.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/v3/"):
+		s.mail.ServeHTTP(w, r)
+	default:
+		s.s3API.ServeHTTP(w, r)
+	}
+}
+
+// FunctionURL is the local URL of a function's function URL.
+func (s *Server) FunctionURL(name string) string {
+	if resolved, ok := s.Lambda.Resolve(name); ok {
+		name = resolved
+	}
+	return s.Local.BaseURL() + "/lambda-url/" + name + "/"
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]string{"error": err.Error()})
+}
+
+var errNotFound = errors.New("not found")
