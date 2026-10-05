@@ -14,8 +14,11 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/semper-aviation/localaws/internal/cdk"
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/pgbridge"
 	"github.com/semper-aviation/localaws/internal/replay"
 	"github.com/semper-aviation/localaws/internal/server"
@@ -31,7 +34,10 @@ Run it
   localaws tui                                    interactive terminal UI
   localaws doctor                                 check builds, env files and the server
   localaws env                                    lines for your app's env file
+  localaws run [--] <command…>                    run your app with those variables and the intercept
+                                                  preload: its outbound HTTP reaches localaws, no code changes
   localaws status                                 one-screen summary
+  localaws manifest [--refresh]                   build the manifest from the CDK synth (manifest.synth)
 
 Functions
   localaws functions                              every function and what triggers it
@@ -47,6 +53,7 @@ Queues
   localaws sqs send <queue> [json|@file] [--group id] [--dedup id]
 
 What the code sent (nothing leaves your machine)
+  localaws egress                                 every host the code contacted: routed here, allowed, or blocked
   localaws outbox [mail|slack|sms|push|webhook] [-n 20]
   localaws mail | slack | sms | push              shortcuts for outbox <kind>
   localaws show <id>                              one captured message in full
@@ -106,6 +113,10 @@ func main() {
 		return
 	}
 	if err := run(configPath, args[0], args[1:]); err != nil {
+		var code exitCode
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, "localaws:", err)
 		os.Exit(1)
 	}
@@ -143,9 +154,31 @@ func run(configPath, command string, args []string) error {
 		}
 		configPath = found
 	}
-	local, manifest, err := config.Load(configPath)
+	local, err := config.LoadLocal(configPath)
 	if err != nil {
 		return err
+	}
+	switch command {
+	case "manifest":
+		return manifestCommand(local, args)
+	case "serve":
+		if err := refreshManifest(local); err != nil {
+			return err
+		}
+	}
+	// Only these read the manifest; the rest talk to the server, so `env`
+	// works before a synth manifest is first built.
+	var manifest *config.Manifest
+	switch command {
+	case "serve", "doctor", "url", "db":
+		manifest, err = config.LoadManifest(local)
+		if errors.Is(err, config.ErrManifestNotBuilt) && command == "doctor" {
+			// Doctor only reads; it reports the missing build itself.
+			manifest, err = &config.Manifest{SchemaVersion: config.ManifestSchemaVersion}, nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	c := &client{base: local.BaseURL(), dataDir: local.DataDir}
 
@@ -158,6 +191,10 @@ func run(configPath, command string, args []string) error {
 		return doctor(local, manifest, c)
 	case "env":
 		return printEnv(local)
+	case "run":
+		return runCommand(local, c, args)
+	case "egress":
+		return c.egressHosts(args)
 	case "status":
 		return c.summary()
 	case "functions", "fns":
@@ -221,7 +258,119 @@ func serve(local *config.Local, manifest *config.Manifest, args []string) error 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if local.Manifest.Synth != nil {
+		go cdk.Watch(ctx, local, 3*time.Second, func() {
+			logx.Warnf("localaws", "the infrastructure code changed: restart serve to rebuild the manifest (or run `localaws manifest`)")
+		})
+	}
 	return srv.Run(ctx)
+}
+
+// refreshManifest rebuilds a synth manifest before serving when it is
+// missing or stale. A failed build with a manifest to fall back on serves
+// that one rather than nothing.
+func refreshManifest(local *config.Local) error {
+	if local.Manifest.Synth == nil {
+		return nil
+	}
+	status, err := cdk.Check(local)
+	if err != nil {
+		return err
+	}
+	if !status.Stale {
+		return nil
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	logx.Printf("localaws", "building the manifest (%s): %s", status.Reason, synthDescription(local))
+	start := time.Now()
+	m, err := cdk.Build(ctx, local)
+	if err != nil {
+		if status.Built && ctx.Err() == nil {
+			logx.Warnf("localaws", "%v", err)
+			logx.Warnf("localaws", "serving the manifest built %s instead", builtAt(status))
+			return nil
+		}
+		return err
+	}
+	for _, w := range m.Warnings {
+		logx.Warnf("localaws", "%s", w)
+	}
+	logx.Printf("localaws", "built the manifest in %s", time.Since(start).Round(100*time.Millisecond))
+	return nil
+}
+
+// manifestCommand builds a synth manifest that is missing or stale (or,
+// with --refresh, regardless) and summarises it.
+func manifestCommand(local *config.Local, args []string) error {
+	fs := flag.NewFlagSet("manifest", flag.ContinueOnError)
+	refresh := fs.Bool("refresh", false, "rebuild even if the sources have not changed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	summary := func(m *config.Manifest) string {
+		return fmt.Sprintf("%d functions, %d queues, %d event source mappings, %d rules, %d buckets",
+			len(m.Functions), len(m.Queues)-len(local.ExtraQueues), len(m.EventSourceMappings), len(m.Rules), len(m.Buckets)-len(local.ExtraBuckets))
+	}
+	if local.Manifest.Synth == nil {
+		m, err := config.LoadManifest(local)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s: %s\n(a file, so there is nothing to build; manifest.synth builds one from the CDK synth)\n", local.Manifest.Path, summary(m))
+		return nil
+	}
+	status, err := cdk.Check(local)
+	if err != nil {
+		return err
+	}
+	if !*refresh && !status.Stale {
+		m, err := config.LoadManifest(local)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s is up to date (built %s): %s\n", local.Manifest.Path, builtAt(status), summary(m))
+		return nil
+	}
+	reason := status.Reason
+	if *refresh {
+		reason = "--refresh"
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintf(os.Stderr, "building the manifest (%s): %s\n", reason, synthDescription(local))
+	start := time.Now()
+	built, err := cdk.Build(ctx, local)
+	if err != nil {
+		if status.Built {
+			return fmt.Errorf("%w\n(the manifest built %s is still in place)", err, builtAt(status))
+		}
+		return err
+	}
+	for _, w := range built.Warnings {
+		fmt.Println("  !", w)
+	}
+	m, err := config.LoadManifest(local)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s in %s: %s\n", local.Manifest.Path, time.Since(start).Round(100*time.Millisecond), summary(m))
+	fmt.Println("a running `localaws serve` uses it once restarted")
+	return nil
+}
+
+func synthDescription(local *config.Local) string {
+	if s := local.Manifest.Synth; s.Command != "" {
+		return s.Command
+	}
+	return "templates in " + local.Manifest.Synth.Dir
+}
+
+func builtAt(status cdk.Status) string {
+	if status.BuiltAt.IsZero() {
+		return "earlier"
+	}
+	return status.BuiltAt.Local().Format("Jan 2 15:04")
 }
 
 func printEnv(local *config.Local) error {

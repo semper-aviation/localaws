@@ -1,6 +1,7 @@
 package stacksync
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -36,6 +37,9 @@ type table struct {
 	order   []string // columns in table order
 	// problem is why the table is not synced; empty when it is.
 	problem string
+	// source is "config" or "discovered"; reason is why discovery chose
+	// its direction.
+	source, reason string
 }
 
 func (t *table) qualified() string { return t.schema + "." + t.name }
@@ -72,6 +76,8 @@ type schemaInfo struct {
 	log    *changeLog // nil when there is none to read
 	// logProblem is why log is nil.
 	logProblem string
+	// skipped are the tables discovery left out, and why.
+	skipped []TableStatus
 }
 
 func (sc *schemaInfo) table(qualified string) *table {
@@ -88,9 +94,38 @@ func (sc *schemaInfo) table(qualified string) *table {
 // query is an error.
 func resolve(ctx context.Context, conn *pgx.Conn, cfg Config) (*schemaInfo, error) {
 	sc := &schemaInfo{}
+	if err := findChangeLog(ctx, conn, cfg.ChangeLog, sc); err != nil {
+		return nil, err
+	}
+	source := map[string]string{}
+	reason := map[string]string{}
+	if cfg.Discover != nil {
+		explicit := map[string]bool{}
+		for _, o := range cfg.Objects {
+			explicit[qualify(o.Table)] = true
+		}
+		for _, a := range cfg.Associations {
+			explicit[qualify(a.Table)] = true
+		}
+		found, skipped, err := discover(ctx, conn, cfg.Discover, sc.log, sc.logProblem, explicit)
+		if err != nil {
+			return nil, err
+		}
+		sc.skipped = skipped
+		cfg.Objects, cfg.Associations = slices.Clone(cfg.Objects), slices.Clone(cfg.Associations)
+		for _, f := range found {
+			source[f.qualified], reason[f.qualified] = "discovered", f.reason
+			if f.object != nil {
+				cfg.Objects = append(cfg.Objects, *f.object)
+			} else {
+				cfg.Associations = append(cfg.Associations, *f.assoc)
+			}
+		}
+	}
 	for _, o := range cfg.Objects {
 		t := &table{direction: o.Direction, objectType: hubspot.NormalizeType(o.Type), propToCol: map[string]string{}, colToProp: map[string]string{}, skip: map[string]bool{}}
 		t.schema, t.name = splitName(o.Table)
+		t.source, t.reason = cmp.Or(source[t.qualified()], "config"), reason[t.qualified()]
 		if err := readColumns(ctx, conn, t); err != nil {
 			return nil, err
 		}
@@ -104,6 +139,7 @@ func resolve(ctx context.Context, conn *pgx.Conn, cfg Config) (*schemaInfo, erro
 		a.From, a.To = hubspot.NormalizeType(a.From), hubspot.NormalizeType(a.To)
 		t := &table{direction: a.Direction, assoc: &a}
 		t.schema, t.name = splitName(a.Table)
+		t.source, t.reason = cmp.Or(source[t.qualified()], "config"), reason[t.qualified()]
 		if err := readColumns(ctx, conn, t); err != nil {
 			return nil, err
 		}
@@ -117,7 +153,7 @@ func resolve(ctx context.Context, conn *pgx.Conn, cfg Config) (*schemaInfo, erro
 		}
 		sc.tables = append(sc.tables, t)
 	}
-	return sc, findChangeLog(ctx, conn, cfg.ChangeLog, sc)
+	return sc, nil
 }
 
 func readColumns(ctx context.Context, conn *pgx.Conn, t *table) error {

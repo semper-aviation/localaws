@@ -805,3 +805,94 @@ func TestObjectsCannotRunScriptOnTheSharedOrigin(t *testing.T) {
 		t.Fatalf("headers %v", rec.Header())
 	}
 }
+
+func TestMissingKeysFallBackToThePublicBucket(t *testing.T) {
+	var mu sync.Mutex
+	var fetched []string
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fetched = append(fetched, r.Method+" "+r.URL.EscapedPath()+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		if r.URL.Path == "/gone.png" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("ETag", `"abc"`)
+		_, _ = io.WriteString(w, "PNG")
+	}))
+	t.Cleanup(public.Close)
+	a := newTestAPI(t)
+	var noted []string
+	a.Fallback = map[string]string{"bkt": public.URL + "/", "sandbox-images": public.URL}
+	a.OnFallback = func(_ *http.Request, bucket, key, url string, fetchedIt bool) {
+		noted = append(noted, fmt.Sprint(bucket, " ", key, " ", fetchedIt))
+	}
+	if rec := a.do(http.MethodPut, "/bkt/here.png", "LOCAL", nil); rec.Code != http.StatusOK {
+		t.Fatal(rec.Code)
+	}
+	serverSide := func(method, target string) *httptest.ResponseRecorder {
+		req := MarkServerSide(httptest.NewRequest(method, target, nil))
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// A browser is sent to the public URL; nothing is fetched.
+	rec := a.do(http.MethodGet, "/bkt/logos/a%20b.png", "", nil)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != public.URL+"/logos/a%20b.png" {
+		t.Errorf("browser GET: %d Location %q", rec.Code, rec.Header().Get("Location"))
+	}
+	// A bucket localaws never created falls back too.
+	if rec := a.do(http.MethodHead, "/sandbox-images/x.png", "", nil); rec.Code != http.StatusFound {
+		t.Errorf("HEAD in an uncreated bucket: %d", rec.Code)
+	}
+	// Server code gets the object itself: it would not follow a redirect.
+	rec = serverSide(http.MethodGet, "/bkt/logos/a.png")
+	if rec.Code != http.StatusOK || rec.Body.String() != "PNG" || rec.Header().Get("Content-Type") != "image/png" || rec.Header().Get("ETag") != `"abc"` {
+		t.Errorf("server-side GET: %d %q %v", rec.Code, rec.Body, rec.Header())
+	}
+	signed := a.do(http.MethodGet, "/bkt/signed.png", "", map[string]string{"Authorization": "AWS4-HMAC-SHA256 Credential=localaws/x"})
+	if signed.Code != http.StatusOK {
+		t.Errorf("an SDK's signed GET: %d", signed.Code)
+	}
+	// What the public bucket lacks too is a missing key.
+	if rec := serverSide(http.MethodGet, "/bkt/gone.png"); rec.Code != http.StatusNotFound || errorCode(rec) != "NoSuchKey" {
+		t.Errorf("missing everywhere: %d %s", rec.Code, errorCode(rec))
+	}
+	// A local object, and every write, stay local.
+	if rec := a.do(http.MethodGet, "/bkt/here.png", "", nil); rec.Code != http.StatusOK || rec.Body.String() != "LOCAL" {
+		t.Errorf("local object: %d %q", rec.Code, rec.Body)
+	}
+	if rec := a.do(http.MethodDelete, "/bkt/elsewhere.png", "", nil); rec.Code != http.StatusNoContent {
+		t.Errorf("DELETE: %d", rec.Code)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"GET /logos/a.png ", "GET /signed.png ", "GET /gone.png "}
+	if !reflect.DeepEqual(fetched, want) {
+		t.Errorf("fetched %q, want %q (no credentials passed on)", fetched, want)
+	}
+	if len(noted) != 4 {
+		t.Errorf("noted %q", noted)
+	}
+}
+
+func TestLocalWebAppsReadObjectsWithCORS(t *testing.T) {
+	a := newTestAPI(t)
+	a.do(http.MethodPut, "/bkt/k.png", "IMG", map[string]string{"Content-Type": "image/png"})
+	pre := a.do(http.MethodOptions, "/bkt/k.png", "", map[string]string{
+		"Origin": "http://localhost:3000", "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "content-type",
+	})
+	if pre.Code != http.StatusOK || pre.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" ||
+		!strings.Contains(pre.Header().Get("Access-Control-Allow-Methods"), "PUT") || pre.Header().Get("Access-Control-Allow-Headers") != "content-type" {
+		t.Errorf("preflight: %d %v", pre.Code, pre.Header())
+	}
+	get := a.do(http.MethodGet, "/bkt/k.png", "", map[string]string{"Origin": "http://localhost:3000"})
+	if get.Code != http.StatusOK || get.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" || !strings.Contains(get.Header().Get("Access-Control-Expose-Headers"), "ETag") {
+		t.Errorf("GET: %d %v", get.Code, get.Header())
+	}
+	if plain := a.do(http.MethodGet, "/bkt/k.png", "", nil); plain.Header().Get("Access-Control-Allow-Origin") != "" || plain.Header().Get("Content-Type") != "image/png" {
+		t.Errorf("an <img> GET: %v", plain.Header())
+	}
+}

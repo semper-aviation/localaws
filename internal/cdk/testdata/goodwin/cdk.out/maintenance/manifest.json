@@ -1,0 +1,19 @@
+{
+ "version": "54.0.0",
+ "artifacts": {
+  "networking-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "networking-stack-sandbox.template.json"
+   }
+  },
+  "bulk-aircraft-update-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "bulk-aircraft-update-stack-sandbox.template.json"
+   }
+  }
+ }
+}

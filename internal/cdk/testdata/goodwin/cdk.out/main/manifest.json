@@ -1,0 +1,201 @@
+{
+ "version": "54.0.0",
+ "artifacts": {
+  "networking-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "networking-stack-sandbox.template.json"
+   }
+  },
+  "alerting-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "alerting-stack-sandbox.template.json"
+   }
+  },
+  "observability-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "observability-stack-sandbox.template.json"
+   }
+  },
+  "flight-availability-notifications-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "flight-availability-notifications-stack-sandbox.template.json"
+   }
+  },
+  "payment-update-notifications-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "payment-update-notifications-stack-sandbox.template.json"
+   }
+  },
+  "twilio-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "twilio-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "sendgrid-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "sendgrid-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "flight-availability-cleanup-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "flight-availability-cleanup-stack-sandbox.template.json"
+   }
+  },
+  "hubspot-book-trip-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "hubspot-book-trip-stack-sandbox.template.json"
+   }
+  },
+  "account-provisioning-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "account-provisioning-stack-sandbox.template.json"
+   }
+  },
+  "quote-response-notification-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "quote-response-notification-stack-sandbox.template.json"
+   }
+  },
+  "stripe-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "stripe-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "cko-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "cko-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "operator-scheduler-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "operator-scheduler-stack-sandbox.template.json"
+   }
+  },
+  "persona-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "persona-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "zapier-integration-delivery-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "zapier-integration-delivery-stack-sandbox.template.json"
+   }
+  },
+  "zapier-integration-publisher-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "zapier-integration-publisher-stack-sandbox.template.json"
+   }
+  },
+  "zapier-integration-maintenance-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "zapier-integration-maintenance-stack-sandbox.template.json"
+   }
+  },
+  "quote-request-operator-email-archiver-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "quote-request-operator-email-archiver-stack-sandbox.template.json"
+   }
+  },
+  "aa-rewards-posting-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "aa-rewards-posting-stack-sandbox.template.json"
+   }
+  },
+  "increase-transactions-report-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "increase-transactions-report-stack-sandbox.template.json"
+   }
+  },
+  "nylas-webhook-callback-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "nylas-webhook-callback-stack-sandbox.template.json"
+   }
+  },
+  "operator-tools-email-classifier-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "operator-tools-email-classifier-stack-sandbox.template.json"
+   }
+  },
+  "nylas-webhook-processor-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "nylas-webhook-processor-stack-sandbox.template.json"
+   }
+  },
+  "pass-update-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "pass-update-stack-sandbox.template.json"
+   }
+  },
+  "report-generation-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "report-generation-stack-sandbox.template.json"
+   }
+  },
+  "invoice-change-slack-notifications-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "invoice-change-slack-notifications-stack-sandbox.template.json"
+   }
+  },
+  "invoice-snapshot-stack-sandbox": {
+   "type": "aws:cloudformation:stack",
+   "environment": "aws://776188173690/us-east-2",
+   "properties": {
+    "templateFile": "invoice-snapshot-stack-sandbox.template.json"
+   }
+  }
+ }
+}

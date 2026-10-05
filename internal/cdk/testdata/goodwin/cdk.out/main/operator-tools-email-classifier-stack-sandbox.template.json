@@ -1,0 +1,249 @@
+{
+ "Resources": {
+  "LambdaExecutionRoleDefaultPolicy6D69732F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:project-lambda-sandbox-??????"
+      },
+      {
+       "Action": "rds-db:connect",
+       "Effect": "Allow",
+       "Resource": "arn:aws:rds-db:us-east-2:776188173690:dbuser:db-QB7ZKRPICIGG6AQZPZ3PMAO6CU/goodwinsandbox"
+      },
+      {
+       "Action": [
+        "sqs:ChangeMessageVisibility",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
+        "sqs:ReceiveMessage"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "GoodwinOperatorToolsEmailClassifierSandbox77456083",
+         "Arn"
+        ]
+       }
+      },
+      {
+       "Action": [
+        "s3:Abort*",
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:GetObject*",
+        "s3:List*",
+        "s3:PutObject",
+        "s3:PutObjectLegalHold",
+        "s3:PutObjectRetention",
+        "s3:PutObjectTagging",
+        "s3:PutObjectVersionTagging"
+       ],
+       "Effect": "Allow",
+       "Resource": [
+        "arn:aws:s3:::goodwin-nylas-sandbox",
+        "arn:aws:s3:::goodwin-nylas-sandbox/*"
+       ]
+      },
+      {
+       "Action": [
+        "bedrock:Converse",
+        "bedrock:ConverseStream",
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream"
+       ],
+       "Effect": "Allow",
+       "Resource": [
+        "arn:aws:bedrock:*:776188173690:inference-profile/*",
+        "arn:aws:bedrock:*::foundation-model/*"
+       ]
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "LambdaExecutionRoleDefaultPolicy6D69732F",
+    "Roles": [
+     {
+      "Ref": "LambdaExecutionRoleD5C26073"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/LambdaExecutionRole/DefaultPolicy/Resource"
+   }
+  },
+  "operatortoolsemailclassifier842C39F1": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "x86_64"
+    ],
+    "Code": {
+     "ImageUri": {
+      "Fn::Sub": "776188173690.dkr.ecr.us-east-2.${AWS::URLSuffix}/cdk-hnb659fds-container-assets-776188173690-us-east-2:a55eed9c8c23ebc1ed175e7bdab49a70c28b4f51311f5dae313024f224a5976c"
+     }
+    },
+    "Description": "Classifies operator emails written by nylasWebhookProcessor; extracts RFQs via Bedrock.",
+    "Environment": {
+     "Variables": {
+      "ENVIRONMENT": "sandbox",
+      "REGION": "us-east-2",
+      "SENTRY_DSN": "https://public@sentry.example/1",
+      "DD_SITE": "us5.datadoghq.com",
+      "DD_LOGS_ENABLED": "true",
+      "DD_ENV": "sandbox",
+      "DD_API_KEY": "",
+      "DD_LAMBDA_HANDLER": "apps/project-lambda/dist/stacks/operatorToolsEmailClassifier/handler/index.handler",
+      "OP_TOOLS_CALCULATOR_MAX_IN_FLIGHT": "6"
+     }
+    },
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "FunctionName": "operator-tools-email-classifier-sandbox",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "LogGroupF5B46931"
+     }
+    },
+    "MemorySize": 1024,
+    "PackageType": "Image",
+    "Role": {
+     "Fn::GetAtt": [
+      "LambdaExecutionRoleD5C26073",
+      "Arn"
+     ]
+    },
+    "Timeout": 420,
+    "VpcConfig": {
+     "SecurityGroupIds": [
+      {
+       "Fn::ImportValue": "defaultSecurityGroupId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "rdsSecurityGroupId-sandbox"
+      }
+     ],
+     "SubnetIds": [
+      {
+       "Fn::ImportValue": "privateSubnet1East2aId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "privateSubnet2East2bId-sandbox"
+      }
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/operator-tools-email-classifier/Resource",
+    "aws:asset:path": "/g",
+    "aws:asset:dockerfile-path": "project-lambda.Dockerfile",
+    "aws:asset:property": "Code.ImageUri"
+   }
+  },
+  "operatortoolsemailclassifierSqsEventSourceoperatortoolsemailclassifierstacksandboxGoodwinOperatorToolsEmailClassifierSandboxF579F7D3ADC0D875": {
+   "Type": "AWS::Lambda::EventSourceMapping",
+   "Properties": {
+    "BatchSize": 1,
+    "EventSourceArn": {
+     "Fn::GetAtt": [
+      "GoodwinOperatorToolsEmailClassifierSandbox77456083",
+      "Arn"
+     ]
+    },
+    "FunctionName": {
+     "Ref": "operatortoolsemailclassifier842C39F1"
+    },
+    "ScalingConfig": {
+     "MaximumConcurrency": 5
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/operator-tools-email-classifier/SqsEventSource:operatortoolsemailclassifierstacksandboxGoodwinOperatorToolsEmailClassifierSandboxF579F7D3/Resource"
+   }
+  },
+  "GoodwinOperatorToolsEmailClassifierDlqSandboxF4561B78": {
+   "Type": "AWS::SQS::Queue",
+   "Properties": {
+    "MessageRetentionPeriod": 1209600,
+    "QueueName": "goodwin-operator-tools-email-classifier-dlq-sandbox",
+    "SqsManagedSseEnabled": false
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/GoodwinOperatorToolsEmailClassifierDlqSandbox/Resource"
+   }
+  },
+  "GoodwinOperatorToolsEmailClassifierSandbox77456083": {
+   "Type": "AWS::SQS::Queue",
+   "Properties": {
+    "MessageRetentionPeriod": 1209600,
+    "QueueName": "goodwin-operator-tools-email-classifier-sandbox",
+    "RedrivePolicy": {
+     "deadLetterTargetArn": {
+      "Fn::GetAtt": [
+       "GoodwinOperatorToolsEmailClassifierDlqSandboxF4561B78",
+       "Arn"
+      ]
+     },
+     "maxReceiveCount": 4
+    },
+    "SqsManagedSseEnabled": false,
+    "VisibilityTimeout": 2520
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/GoodwinOperatorToolsEmailClassifierSandbox/Resource"
+   }
+  },
+  "NylasS3PutRule2FBE459C": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "Description": "Routes enriched Nylas message PUTs to the operator-tools email classifier",
+    "EventPattern": {
+     "source": [
+      "aws.s3"
+     ],
+     "detail-type": [
+      "Object Created"
+     ],
+     "detail": {
+      "bucket": {
+       "name": [
+        "goodwin-nylas-sandbox"
+       ]
+      },
+      "object": {
+       "key": [
+        {
+         "prefix": "nylas/"
+        }
+       ]
+      }
+     }
+    },
+    "State": "ENABLED",
+    "Targets": [
+     {
+      "Arn": {
+       "Fn::GetAtt": [
+        "GoodwinOperatorToolsEmailClassifierSandbox77456083",
+        "Arn"
+       ]
+      },
+      "Id": "Target0"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "operator-tools-email-classifier-stack-sandbox/NylasS3PutRule/Resource"
+   }
+  }
+ }
+}

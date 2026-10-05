@@ -1,0 +1,132 @@
+{
+ "Resources": {
+  "BackupBucket26B8E51C": {
+   "Type": "AWS::S3::Bucket",
+   "Properties": {
+    "BucketEncryption": {
+     "ServerSideEncryptionConfiguration": [
+      {
+       "ServerSideEncryptionByDefault": {
+        "SSEAlgorithm": "AES256"
+       }
+      }
+     ]
+    },
+    "LifecycleConfiguration": {
+     "Rules": [
+      {
+       "ExpirationInDays": 14,
+       "Status": "Enabled"
+      }
+     ]
+    },
+    "MetricsConfigurations": [
+     {
+      "Id": "EntireBucket"
+     }
+    ],
+    "PublicAccessBlockConfiguration": {
+     "BlockPublicAcls": true,
+     "BlockPublicPolicy": true,
+     "IgnorePublicAcls": true,
+     "RestrictPublicBuckets": true
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "observability-stack-sandbox/BackupBucket/Resource"
+   }
+  },
+  "DeliveryRoleDefaultPolicyEB7AF3C1": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:better-stack-sandbox-source-token-6ZeI25"
+      },
+      {
+       "Action": [
+        "s3:AbortMultipartUpload",
+        "s3:GetBucketLocation",
+        "s3:GetObject",
+        "s3:ListBucket",
+        "s3:ListBucketMultipartUploads",
+        "s3:PutObject"
+       ],
+       "Effect": "Allow",
+       "Resource": [
+        {
+         "Fn::GetAtt": [
+          "BackupBucket26B8E51C",
+          "Arn"
+         ]
+        },
+        {
+         "Fn::Join": [
+          "",
+          [
+           {
+            "Fn::GetAtt": [
+             "BackupBucket26B8E51C",
+             "Arn"
+            ]
+           },
+           "/*"
+          ]
+         ]
+        }
+       ]
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "DeliveryRoleDefaultPolicyEB7AF3C1",
+    "Roles": [
+     {
+      "Ref": "DeliveryRole2A8B8F29"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "observability-stack-sandbox/DeliveryRole/DefaultPolicy/Resource"
+   }
+  },
+  "SubscriptionRoleDefaultPolicy8E0AA39D": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "firehose:PutRecord",
+        "firehose:PutRecordBatch"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "BetterStackStream",
+         "Arn"
+        ]
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "SubscriptionRoleDefaultPolicy8E0AA39D",
+    "Roles": [
+     {
+      "Ref": "SubscriptionRole1A163509"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "observability-stack-sandbox/SubscriptionRole/DefaultPolicy/Resource"
+   }
+  }
+ }
+}

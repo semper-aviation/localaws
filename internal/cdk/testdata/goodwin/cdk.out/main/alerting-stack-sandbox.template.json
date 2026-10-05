@@ -1,0 +1,52 @@
+{
+ "Resources": {
+  "DeployFailureRule77806466": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "Description": "Publishes to the engineering alert topic when a CodePipeline execution fails.",
+    "EventPattern": {
+     "source": [
+      "aws.codepipeline"
+     ],
+     "detail-type": [
+      "CodePipeline Pipeline Execution State Change"
+     ],
+     "detail": {
+      "state": [
+       "FAILED"
+      ],
+      "pipeline": [
+       "project-lambda-sandbox-deploy",
+       "baas-lambda-sandbox-deploy",
+       "goodwin-api-pipeline-dev",
+       "goodwin-api-flight-aware-pipeline-dev",
+       "goodwin-api-nlp-pipeline-dev"
+      ]
+     }
+    },
+    "Name": "goodwin-deploy-failures-sandbox",
+    "State": "ENABLED",
+    "Targets": [
+     {
+      "Arn": {
+       "Ref": "EngAlertsTopic93FE17CF"
+      },
+      "Id": "Target0",
+      "InputTransformer": {
+       "InputPathsMap": {
+        "detail-pipeline": "$.detail.pipeline",
+        "detail-state": "$.detail.state",
+        "region": "$.region",
+        "detail-execution-id": "$.detail.execution-id"
+       },
+       "InputTemplate": "\"Deploy pipeline <detail-pipeline> is <detail-state> in <region> (execution <detail-execution-id>).\""
+      }
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "alerting-stack-sandbox/DeployFailureRule/Resource"
+   }
+  }
+ }
+}

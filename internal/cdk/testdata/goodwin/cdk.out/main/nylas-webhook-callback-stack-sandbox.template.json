@@ -1,0 +1,141 @@
+{
+ "Resources": {
+  "LambdaExecutionRoleDefaultPolicy6D69732F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:project-lambda-sandbox-??????"
+      },
+      {
+       "Action": "rds-db:connect",
+       "Effect": "Allow",
+       "Resource": "arn:aws:rds-db:us-east-2:776188173690:dbuser:db-QB7ZKRPICIGG6AQZPZ3PMAO6CU/goodwinsandbox"
+      },
+      {
+       "Action": [
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
+        "sqs:SendMessage"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:sqs:us-east-2:776188173690:goodwin-nylas-webhook-processor-sandbox"
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "LambdaExecutionRoleDefaultPolicy6D69732F",
+    "Roles": [
+     {
+      "Ref": "LambdaExecutionRoleD5C26073"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "nylas-webhook-callback-stack-sandbox/LambdaExecutionRole/DefaultPolicy/Resource"
+   }
+  },
+  "nylaswebhookcallback1731336D": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "x86_64"
+    ],
+    "Code": {
+     "ImageUri": {
+      "Fn::Sub": "776188173690.dkr.ecr.us-east-2.${AWS::URLSuffix}/cdk-hnb659fds-container-assets-776188173690-us-east-2:a55eed9c8c23ebc1ed175e7bdab49a70c28b4f51311f5dae313024f224a5976c"
+     }
+    },
+    "Description": "Receives Nylas webhook notifications, validates HMAC, publishes to SQS",
+    "Environment": {
+     "Variables": {
+      "ENVIRONMENT": "sandbox",
+      "REGION": "us-east-2",
+      "SENTRY_DSN": "https://public@sentry.example/1",
+      "DD_SITE": "us5.datadoghq.com",
+      "DD_LOGS_ENABLED": "true",
+      "DD_ENV": "sandbox",
+      "DD_API_KEY": "",
+      "DD_LAMBDA_HANDLER": "apps/project-lambda/dist/stacks/nylasWebhookCallback/handler/index.handler"
+     }
+    },
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "FunctionName": "nylas-webhook-callback-sandbox",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "LogGroupF5B46931"
+     }
+    },
+    "MemorySize": 512,
+    "PackageType": "Image",
+    "Role": {
+     "Fn::GetAtt": [
+      "LambdaExecutionRoleD5C26073",
+      "Arn"
+     ]
+    },
+    "Timeout": 300,
+    "VpcConfig": {
+     "SecurityGroupIds": [
+      {
+       "Fn::ImportValue": "defaultSecurityGroupId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "rdsSecurityGroupId-sandbox"
+      }
+     ],
+     "SubnetIds": [
+      {
+       "Fn::ImportValue": "privateSubnet1East2aId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "privateSubnet2East2bId-sandbox"
+      }
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "nylas-webhook-callback-stack-sandbox/nylas-webhook-callback/Resource",
+    "aws:asset:path": "/g",
+    "aws:asset:dockerfile-path": "project-lambda.Dockerfile",
+    "aws:asset:property": "Code.ImageUri"
+   }
+  },
+  "nylaswebhookcallbackFunctionUrl44AB3425": {
+   "Type": "AWS::Lambda::Url",
+   "Properties": {
+    "AuthType": "NONE",
+    "Cors": {
+     "AllowHeaders": [
+      "*"
+     ],
+     "AllowMethods": [
+      "GET",
+      "POST"
+     ],
+     "AllowOrigins": [
+      "*"
+     ]
+    },
+    "InvokeMode": "BUFFERED",
+    "TargetFunctionArn": {
+     "Fn::GetAtt": [
+      "nylaswebhookcallback1731336D",
+      "Arn"
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "nylas-webhook-callback-stack-sandbox/nylas-webhook-callback/FunctionUrl/Resource"
+   }
+  }
+ }
+}

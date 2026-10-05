@@ -1,6 +1,9 @@
 // Package push captures Firebase Cloud Messaging sends. Firebase has no
-// messaging emulator, so the code posts its MulticastMessage here when
-// FCM_API_BASE_URL is set, and gets back what sendEachForMulticast returns.
+// messaging emulator, so localaws answers FCM's HTTP v1 API
+// (/_push/v1/projects/{project}/messages:send, which firebase-admin reaches
+// through the intercept preload), and /_push/send-multicast, where code can
+// post its MulticastMessage itself and get back what sendEachForMulticast
+// returns.
 package push
 
 import (
@@ -14,7 +17,8 @@ import (
 	"github.com/semper-aviation/localaws/internal/outbox"
 )
 
-// API serves /_push/send-multicast.
+// API serves /_push/v1/projects/{project}/messages:send and
+// /_push/send-multicast.
 type API struct {
 	Outbox *outbox.Store
 }
@@ -29,8 +33,12 @@ type multicast struct {
 }
 
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if project, ok := v1Project(r.URL.Path); ok && r.Method == http.MethodPost {
+		a.sendV1(w, r, project)
+		return
+	}
 	if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/send-multicast") {
-		http.Error(w, `{"error":"localaws push only accepts POST /_push/send-multicast"}`, http.StatusNotFound)
+		http.Error(w, `{"error":"localaws push only accepts POST /_push/v1/projects/{project}/messages:send and POST /_push/send-multicast"}`, http.StatusNotFound)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
@@ -60,13 +68,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if msg.Notification != nil {
 		title, body = msg.Notification.Title, msg.Notification.Body
 	}
-	subject := strings.TrimSpace(title + " — " + body)
-	if title == "" || body == "" {
-		subject = strings.TrimSpace(title + body)
-	}
-	if subject == "" {
-		subject = "(data message)"
-	}
+	subject := subjectOf(title, body)
 
 	responses := make([]map[string]any, 0, len(msg.Tokens))
 	success, failure := 0, 0
@@ -114,6 +116,18 @@ func reservedDataKey(data map[string]any) string {
 	return ""
 }
 
+// subjectOf is how the outbox names a push.
+func subjectOf(title, body string) string {
+	subject := strings.TrimSpace(title + " — " + body)
+	if title == "" || body == "" {
+		subject = strings.TrimSpace(title + body)
+	}
+	if subject == "" {
+		subject = "(data message)"
+	}
+	return subject
+}
+
 func refuse(w http.ResponseWriter, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadRequest)
@@ -121,23 +135,37 @@ func refuse(w http.ResponseWriter, message string) {
 }
 
 // tokenFailures are the per-token errors FCM returns, chosen by a token
-// prefix so each error path in the code can be exercised.
-var tokenFailures = []struct {
-	prefix, code, message string
-}{
-	{"invalid-argument", "messaging/invalid-argument", "The registration token is not a valid FCM registration token"},
-	{"mismatched", "messaging/mismatched-credential", "SenderId mismatch"},
-	{"internal-error", "messaging/internal-error", "Internal error encountered."},
-	{"unavailable", "messaging/server-unavailable", "The service is currently unavailable."},
+// prefix so each error path in the code can be exercised: the Admin SDK's
+// code, and the FCM v1 error with the HTTP and canonical status that carry it
+// (https://firebase.google.com/docs/reference/fcm/rest/v1/ErrorCode).
+var tokenFailures = []failureRule{
+	{"invalid-argument", "messaging/invalid-argument", "The registration token is not a valid FCM registration token", "INVALID_ARGUMENT", "INVALID_ARGUMENT", http.StatusBadRequest},
+	{"mismatched", "messaging/mismatched-credential", "SenderId mismatch", "SENDER_ID_MISMATCH", "PERMISSION_DENIED", http.StatusForbidden},
+	{"internal-error", "messaging/internal-error", "Internal error encountered.", "INTERNAL", "INTERNAL", http.StatusInternalServerError},
+	{"unavailable", "messaging/server-unavailable", "The service is currently unavailable.", "UNAVAILABLE", "UNAVAILABLE", http.StatusServiceUnavailable},
+	{"quota-exceeded", "messaging/message-rate-exceeded", "Sending limit exceeded for the message target.", "QUOTA_EXCEEDED", "RESOURCE_EXHAUSTED", http.StatusTooManyRequests},
 	// An expired or uninstalled app's token.
-	{"invalid", "messaging/registration-token-not-registered", "Requested entity was not found."},
+	{"invalid", "messaging/registration-token-not-registered", "Requested entity was not found.", "UNREGISTERED", "NOT_FOUND", http.StatusNotFound},
+}
+
+type failureRule struct {
+	prefix, code, message string
+	fcmError, status      string
+	httpStatus            int
 }
 
 func tokenFailure(token string) (map[string]string, bool) {
-	for _, f := range tokenFailures {
-		if strings.HasPrefix(token, f.prefix) {
-			return map[string]string{"code": f.code, "message": f.message}, true
-		}
+	if i := failureIndex(token); i >= 0 {
+		return map[string]string{"code": tokenFailures[i].code, "message": tokenFailures[i].message}, true
 	}
 	return nil, false
+}
+
+func failureIndex(token string) int {
+	for i, f := range tokenFailures {
+		if strings.HasPrefix(token, f.prefix) {
+			return i
+		}
+	}
+	return -1
 }

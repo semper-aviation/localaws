@@ -192,6 +192,16 @@ func (ps Params) Find(name string) (Param, bool) {
 	return Param{}, false
 }
 
+// Parse reads one scenario called name, as a scenario file holds it.
+func Parse(name string, raw []byte) (Scenario, error) {
+	var s Scenario
+	if err := decodeStrict(raw, &s); err != nil {
+		return Scenario{}, err
+	}
+	s.Name = name
+	return s, nil
+}
+
 func (set *Set) UnmarshalJSON(raw []byte) error {
 	*set = nil
 	return decodeOrdered(raw, func(name string, value json.RawMessage) error {
@@ -347,6 +357,9 @@ func (set Set) Validate() error {
 	}
 	return nil
 }
+
+// Validate checks one scenario, as Set.Validate does.
+func (s Scenario) Validate() error { return s.validate() }
 
 func (s Scenario) validate() error {
 	if !scenarioName.MatchString(s.Name) || reservedNames[s.Name] {

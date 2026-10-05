@@ -240,7 +240,8 @@ const statusJSON = `{
   "hooks": [{"name": "zapier", "status": 200}],
   "replay": [{"var": "FLIGHTAWARE_API_URL", "upstream": "https://aeroapi.flightaware.com", "mode": "auto", "matchBody": true, "recordings": 4}],
   "components": ["invocations", "outbox", "sqs"],
-  "webhooks": {"stripe": "stripe-webhook-callback-sandbox"}
+  "webhooks": {"stripe": "stripe-webhook-callback-sandbox"},
+  "egress": [{"host": "api.example.com", "decision": "block", "target": "unknown", "count": 2, "last": "2026-10-05T10:00:00Z", "method": "GET", "path": "/v1/things", "processes": ["yarn start"]}]
 }`
 
 const invocationsJSON = `[

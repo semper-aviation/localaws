@@ -86,15 +86,18 @@ func (s *Syncer) Import(ctx context.Context) (Imported, error) {
 // be written to the tables, and returns how many were queued. Rows HubSpot
 // has nothing for are left alone.
 func (s *Syncer) Export() int {
+	s.mu.Lock()
+	objectTypes, pairTypes := s.objectTypes, s.pairTypes
+	s.mu.Unlock()
 	n := 0
-	for typ := range s.objectTypes {
+	for typ := range objectTypes {
 		for _, obj := range s.api.AllObjects(typ) {
 			s.state.enqueue(item{Key: objectKey(typ, obj.ID), Type: typ, ID: obj.ID, Full: true})
 			n++
 		}
 	}
 	for _, assoc := range s.api.Associations() {
-		if s.pairTypes[[2]string{assoc.FromType, assoc.ToType}] {
+		if pairTypes[[2]string{assoc.FromType, assoc.ToType}] {
 			s.state.enqueue(pairItem(assoc.FromType, assoc.FromID, assoc.ToType, assoc.ToID))
 			n++
 		}

@@ -64,6 +64,7 @@ func tabs() []*tabState {
 		scenariosTab{},
 		replayTab{},
 		hooksTab{},
+		egressTab{},
 	}
 	out := make([]*tabState, len(views))
 	for i, v := range views {

@@ -55,6 +55,9 @@ type Config struct {
 	// stacksync_logging.change_history_* table.
 	ChangeLog    string
 	PollInterval time.Duration
+	// Discover adds the tables found by convention; Objects and
+	// Associations still apply, and win for a table both name.
+	Discover     *Discovery
 	Objects      []ObjectTable
 	Associations []AssociationTable
 }
@@ -88,18 +91,18 @@ type Syncer struct {
 	state *State
 	wake  chan struct{}
 
-	// toDatabase are the object types and pairs whose changes are written
-	// to the database, from the config (a table found missing is skipped
-	// when the change is processed).
+	mu sync.Mutex
+	// objectTypes and pairTypes are the object types and pairs whose
+	// changes are written to the database, from the config (a table found
+	// missing is skipped when the change is processed), or with discovery
+	// from the tables found; nil until then, which takes every change.
 	objectTypes map[string]bool
 	pairTypes   map[[2]string]bool
-
-	mu        sync.Mutex
-	schema    *schemaInfo
-	connected bool
-	lastError string
-	ops       []Op
-	failures  map[string]*Failure
+	schema      *schemaInfo
+	connected   bool
+	lastError   string
+	ops         []Op
+	failures    map[string]*Failure
 }
 
 // Op is one thing the sync did, or failed to do.
@@ -131,15 +134,21 @@ type TableStatus struct {
 	Direction  string `json:"direction"`
 	UUIDColumn string `json:"uuidColumn,omitempty"`
 	Problem    string `json:"problem,omitempty"`
+	// Source is "config" or "discovered"; Reason is why discovery chose
+	// the direction, or skipped the table (direction "skipped").
+	Source string `json:"source,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // Status is the sync's view for the CLI and dashboard.
 type Status struct {
-	Enabled        bool          `json:"enabled"`
-	Reason         string        `json:"reason,omitempty"`
-	Connected      bool          `json:"connected"`
-	ChangeLog      string        `json:"changeLog,omitempty"`
-	ChangeLogIssue string        `json:"changeLogProblem,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Reason         string `json:"reason,omitempty"`
+	Connected      bool   `json:"connected"`
+	ChangeLog      string `json:"changeLog,omitempty"`
+	ChangeLogIssue string `json:"changeLogProblem,omitempty"`
+	// Discover is the prefix tables are discovered by, if any.
+	Discover       string        `json:"discover,omitempty"`
 	PollIntervalMs int64         `json:"pollIntervalMs,omitempty"`
 	LastError      string        `json:"lastError,omitempty"`
 	Tables         []TableStatus `json:"tables"`
@@ -164,21 +173,62 @@ func New(cfg Config, api *hubspot.API, state *State) *Syncer {
 	}
 	s := &Syncer{
 		cfg: cfg, api: api, hs: api.As(Origin), state: state, wake: make(chan struct{}, 1),
-		objectTypes: map[string]bool{}, pairTypes: map[[2]string]bool{}, failures: map[string]*Failure{},
+		failures: map[string]*Failure{},
 	}
-	for _, o := range cfg.Objects {
-		if o.Direction.toDatabase() {
-			s.objectTypes[hubspot.NormalizeType(o.Type)] = true
-		}
-	}
-	for _, a := range cfg.Associations {
-		if a.Direction.toDatabase() {
-			from, to := hubspot.NormalizeType(a.From), hubspot.NormalizeType(a.To)
-			s.pairTypes[[2]string{from, to}], s.pairTypes[[2]string{to, from}] = true, true
-		}
+	if cfg.Discover == nil {
+		s.setTypes(cfg.Objects, cfg.Associations)
 	}
 	api.Observe(s.observe)
 	return s
+}
+
+// setTypes sets the types whose changes go to the database.
+func (s *Syncer) setTypes(objects []ObjectTable, assocs []AssociationTable) {
+	objectTypes, pairTypes := map[string]bool{}, map[[2]string]bool{}
+	for _, o := range objects {
+		if o.Direction.toDatabase() {
+			objectTypes[hubspot.NormalizeType(o.Type)] = true
+		}
+	}
+	for _, a := range assocs {
+		if a.Direction.toDatabase() {
+			from, to := hubspot.NormalizeType(a.From), hubspot.NormalizeType(a.To)
+			pairTypes[[2]string{from, to}], pairTypes[[2]string{to, from}] = true, true
+		}
+	}
+	s.mu.Lock()
+	s.objectTypes, s.pairTypes = objectTypes, pairTypes
+	s.mu.Unlock()
+}
+
+// setTypesFrom sets the types from the tables discovery found.
+func (s *Syncer) setTypesFrom(sc *schemaInfo) {
+	var objects []ObjectTable
+	var assocs []AssociationTable
+	for _, t := range sc.tables {
+		switch {
+		case t.problem != "":
+		case t.isAssociation():
+			assocs = append(assocs, AssociationTable{From: t.assoc.From, To: t.assoc.To, Direction: t.direction})
+		default:
+			objects = append(objects, ObjectTable{Type: t.objectType, Direction: t.direction})
+		}
+	}
+	s.setTypes(objects, assocs)
+}
+
+// takesObject and takesPair report whether a change to the type, or pair,
+// goes to the database.
+func (s *Syncer) takesObject(typ string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.objectTypes == nil || s.objectTypes[typ]
+}
+
+func (s *Syncer) takesPair(from, to string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pairTypes == nil || s.pairTypes[[2]string{from, to}]
 }
 
 // observe queues a change to the fake for the database. The sync's own
@@ -189,15 +239,15 @@ func (s *Syncer) observe(c hubspot.Change) {
 	}
 	switch c.Kind {
 	case hubspot.ObjectCreated, hubspot.ObjectArchived:
-		if s.objectTypes[c.ObjectType] {
+		if s.takesObject(c.ObjectType) {
 			s.state.enqueue(item{Key: objectKey(c.ObjectType, c.ObjectID), Type: c.ObjectType, ID: c.ObjectID, Full: true})
 		}
 	case hubspot.ObjectUpdated:
-		if s.objectTypes[c.ObjectType] {
+		if s.takesObject(c.ObjectType) {
 			s.state.enqueue(item{Key: objectKey(c.ObjectType, c.ObjectID), Type: c.ObjectType, ID: c.ObjectID, Props: c.Properties})
 		}
 	case hubspot.AssociationCreated, hubspot.AssociationRemoved:
-		if s.pairTypes[[2]string{c.ObjectType, c.ToType}] {
+		if s.takesPair(c.ObjectType, c.ToType) {
 			s.state.enqueue(pairItem(c.ObjectType, c.ObjectID, c.ToType, c.ToID))
 		}
 	default:
@@ -254,6 +304,9 @@ func (s *Syncer) session(ctx context.Context) error {
 	}
 	if sc.log == nil {
 		logx.Warnf("hubspot-sync", "database changes are not sent to HubSpot: %s", sc.logProblem)
+	}
+	if s.cfg.Discover != nil {
+		s.setTypesFrom(sc)
 	}
 	if err := s.loadIDs(ctx, conn, sc); err != nil {
 		return fmt.Errorf("reading the synced rows' HubSpot ids: %w", err)
@@ -444,18 +497,22 @@ func (s *Syncer) Status(limit int) Status {
 		PollIntervalMs: s.cfg.PollInterval.Milliseconds(), Tables: []TableStatus{}, Failing: []Failure{}, Recent: []Op{},
 		Queued: s.state.queued(),
 	}
+	if s.cfg.Discover != nil {
+		st.Discover = s.cfg.Discover.Prefix
+	}
 	if s.schema != nil {
 		if s.schema.log != nil {
 			st.ChangeLog = s.schema.log.qualified()
 		}
 		st.ChangeLogIssue = s.schema.logProblem
 		for _, t := range s.schema.tables {
-			ts := TableStatus{Table: t.qualified(), Kind: "object", ObjectType: t.objectType, Direction: string(cmp.Or(t.direction, Both)), UUIDColumn: t.uuidCol, Problem: t.problem}
+			ts := TableStatus{Table: t.qualified(), Kind: "object", ObjectType: t.objectType, Direction: string(cmp.Or(t.direction, Both)), UUIDColumn: t.uuidCol, Problem: t.problem, Source: t.source, Reason: t.reason}
 			if t.isAssociation() {
 				ts.Kind, ts.ObjectType = "association", t.assoc.From+"/"+t.assoc.To
 			}
 			st.Tables = append(st.Tables, ts)
 		}
+		st.Tables = append(st.Tables, s.schema.skipped...)
 	} else {
 		for _, o := range s.cfg.Objects {
 			st.Tables = append(st.Tables, TableStatus{Table: o.Table, Kind: "object", ObjectType: hubspot.NormalizeType(o.Type), Direction: string(cmp.Or(o.Direction, Both))})

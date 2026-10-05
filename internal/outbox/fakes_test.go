@@ -692,6 +692,134 @@ func TestPush(t *testing.T) {
 	})
 }
 
+// TestPushFCMv1 covers FCM's HTTP v1 send, which firebase-admin uses.
+func TestPushFCMv1(t *testing.T) {
+	logx.SetQuiet(true)
+	store := outbox.New(50)
+	api := &push.API{Outbox: store}
+	const path = "/_push/v1/projects/goodwin-sandbox/messages:send"
+	send := func(body string) (*httptest.ResponseRecorder, map[string]any) {
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer ya29.localaws-x")
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec, out
+	}
+	// fcmCode is the errorCode of the FcmError detail, as the SDK reads it.
+	fcmCode := func(out map[string]any) string {
+		e, _ := out["error"].(map[string]any)
+		details, _ := e["details"].([]any)
+		for _, d := range details {
+			if d := d.(map[string]any); d["@type"] == "type.googleapis.com/google.firebase.fcm.v1.FcmError" {
+				return d["errorCode"].(string)
+			}
+		}
+		return ""
+	}
+
+	t.Run("sends to a token and catches it", func(t *testing.T) {
+		rec, out := send(`{"message":{"token":"device-1","notification":{"title":"Empty leg","body":"KTEB → KPBI"},"data":{"quoteId":"q-1"},"android":{"priority":"high"},"apns":{"payload":{"aps":{"sound":"default"}}},"fcm_options":{"analytics_label":"legs"}}}`)
+		name, _ := out["name"].(string)
+		if rec.Code != 200 || !strings.HasPrefix(name, "projects/goodwin-sandbox/messages/") {
+			t.Fatalf("%d %v", rec.Code, out)
+		}
+		item, _ := store.Find(outbox.Push, "latest", "")
+		if item.To[0] != "device-1" || item.Subject != "Empty leg — KTEB → KPBI" || item.Meta["messageId"] != name || item.Meta["delivered"] != "1" || item.Meta["project"] != "goodwin-sandbox" {
+			t.Fatalf("%+v", item)
+		}
+	})
+	t.Run("sends to a topic", func(t *testing.T) {
+		if rec, out := send(`{"message":{"topic":"empty-legs","data":{"leg":"KTEB-KPBI"}}}`); rec.Code != 200 {
+			t.Fatalf("%d %v", rec.Code, out)
+		}
+		if item, _ := store.Find(outbox.Push, "latest", ""); item.To[0] != "/topics/empty-legs" || item.Subject != "(data message)" {
+			t.Fatalf("%+v", item)
+		}
+	})
+
+	t.Run("answers a token's failure as FCM v1 does, and catches the attempt", func(t *testing.T) {
+		cases := []struct {
+			token, status, errorCode string
+			code                     int
+		}{
+			{"invalid-1", "NOT_FOUND", "UNREGISTERED", 404},
+			{"invalid-argument-2", "INVALID_ARGUMENT", "INVALID_ARGUMENT", 400},
+			{"mismatched-3", "PERMISSION_DENIED", "SENDER_ID_MISMATCH", 403},
+			{"internal-error-4", "INTERNAL", "INTERNAL", 500},
+			{"unavailable-5", "UNAVAILABLE", "UNAVAILABLE", 503},
+			{"quota-exceeded-6", "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", 429},
+		}
+		for _, c := range cases {
+			t.Run(c.token, func(t *testing.T) {
+				rec, out := send(`{"message":{"token":"` + c.token + `"}}`)
+				e, _ := out["error"].(map[string]any)
+				if rec.Code != c.code || e["code"] != float64(c.code) || e["status"] != c.status || fcmCode(out) != c.errorCode {
+					t.Fatalf("%d %v", rec.Code, out)
+				}
+				item, _ := store.Find(outbox.Push, "latest", "")
+				if item.To[0] != c.token || item.Meta["error"] != c.errorCode || item.Meta["failed"] != "1" {
+					t.Fatalf("%+v", item)
+				}
+			})
+		}
+	})
+
+	t.Run("refuses what FCM refuses, catching nothing", func(t *testing.T) {
+		cases := []struct {
+			name, body, message, errorCode string
+		}{
+			{"no message target", `{"message":{"notification":{"title":"t"}}}`, "Recipient of the message is not set.", "INVALID_ARGUMENT"},
+			{"two targets", `{"message":{"token":"device-1","topic":"legs"}}`, "Invalid JSON payload received. Oneof field 'target' is already set. Cannot set 'topic'", ""},
+			{"an unknown request field", `{"message":{"token":"device-1"},"dry_run":true}`, `Invalid JSON payload received. Unknown name "dry_run": Cannot find field.`, ""},
+			{"an unknown message field", `{"message":{"token":"device-1","priority":"high"}}`, `Invalid JSON payload received. Unknown name "priority" at 'message': Cannot find field.`, ""},
+			{"an unknown notification field", `{"message":{"token":"device-1","notification":{"title":"t","sound":"default"}}}`, `Invalid JSON payload received. Unknown name "sound" at 'message.notification': Cannot find field.`, ""},
+			{"a data value that is not a string", `{"message":{"token":"device-1","data":{"leg":"KTEB","quoteId":42}}}`, "Invalid value at 'message.data[1].value' (TYPE_STRING), 42", ""},
+			{"a reserved data key", `{"message":{"token":"device-1","data":{"google.c.a.e":"1"}}}`, "Request contains an invalid argument.", "INVALID_ARGUMENT"},
+			{"a body that is not JSON", `message=hi`, "Invalid JSON payload received. Expected an object.", ""},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				before := len(store.List(outbox.Push, 0))
+				rec, out := send(c.body)
+				e, _ := out["error"].(map[string]any)
+				if rec.Code != 400 || e["status"] != "INVALID_ARGUMENT" || e["message"] != c.message || fcmCode(out) != c.errorCode {
+					t.Fatalf("%d %v", rec.Code, out)
+				}
+				if len(store.List(outbox.Push, 0)) != before {
+					t.Fatal("captured a refused send")
+				}
+			})
+		}
+	})
+
+	t.Run("a dry run is checked but not caught", func(t *testing.T) {
+		before := len(store.List(outbox.Push, 0))
+		if _, out := send(`{"message":{"token":"device-1"},"validate_only":true}`); out["name"] != "projects/goodwin-sandbox/messages/fake_message_id" {
+			t.Fatalf("%v", out)
+		}
+		if rec, out := send(`{"message":{"token":"invalid-1"},"validate_only":true}`); rec.Code != 404 || fcmCode(out) != "UNREGISTERED" {
+			t.Fatalf("%d %v", rec.Code, out)
+		}
+		if len(store.List(outbox.Push, 0)) != before {
+			t.Fatal("caught a dry run")
+		}
+	})
+
+	t.Run("wants an OAuth access token", func(t *testing.T) {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"message":{"token":"device-1"}}`))
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		var out map[string]map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if rec.Code != 401 || out["error"]["status"] != "UNAUTHENTICATED" {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+	})
+}
+
 func TestHooks(t *testing.T) {
 	logx.SetQuiet(true)
 	store := outbox.New(10)

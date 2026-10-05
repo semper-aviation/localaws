@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/semper-aviation/localaws/internal/hooks"
+	"github.com/semper-aviation/localaws/internal/intercept"
 	"github.com/semper-aviation/localaws/internal/replay"
 	"github.com/semper-aviation/localaws/internal/scenarios"
 )
@@ -84,11 +86,83 @@ type Bucket struct {
 	External    bool   `json:"external"`
 }
 
+// ManifestSource is where the manifest comes from: a file the project
+// generates, or a CDK synth localaws runs and reads itself.
+type ManifestSource struct {
+	// Path is the file: the configured one, resolved against localaws.json's
+	// directory, or for a synth the copy built in the data directory.
+	Path  string
+	Synth *Synth
+}
+
+// Synth builds the manifest from a CDK app's CloudFormation templates.
+type Synth struct {
+	// Command runs in repoRoot and writes a cloud assembly; {out} in it is
+	// replaced with a directory under dataDir.
+	Command string `json:"command"`
+	// Dir is where the templates are, relative to repoRoot; {out} (the
+	// default) is the directory the command was given.
+	Dir string `json:"dir"`
+	// HandlerEnv names a variable holding a function's handler, for
+	// functions whose Handler is a wrapper's.
+	HandlerEnv string `json:"handlerEnv"`
+	// DropEnv is a regular expression for variables only deployed functions
+	// need, left out of the manifest.
+	DropEnv string `json:"dropEnv"`
+	// Environment is the manifest's environment.
+	Environment string `json:"environment"`
+	// Stacks is a glob on stack names; empty reads every stack.
+	Stacks string `json:"stacks"`
+}
+
+// SynthOut is the placeholder for the synth's output directory.
+const SynthOut = "{out}"
+
+func (m *ManifestSource) UnmarshalJSON(raw []byte) error {
+	if err := json.Unmarshal(raw, &m.Path); err == nil {
+		return nil
+	}
+	var source struct {
+		Synth *Synth `json:"synth"`
+	}
+	if err := decodeStrict(raw, &source); err != nil {
+		return fmt.Errorf(`manifest must be a path or { "synth": { "command": ... } }: %w`, err)
+	}
+	if source.Synth == nil {
+		return errors.New(`manifest must be a path or { "synth": { "command": ... } }`)
+	}
+	m.Synth = source.Synth
+	return nil
+}
+
+// check validates the synth settings and fills the default dir.
+func (s *Synth) check(manifestCommand string) error {
+	if manifestCommand != "" {
+		return errors.New("manifestCommand is for a manifest file; manifest.synth builds the manifest itself")
+	}
+	if s.Dir == "" {
+		s.Dir = SynthOut
+	}
+	switch {
+	case s.Command == "" && strings.Contains(s.Dir, SynthOut):
+		return errors.New("manifest.synth needs a command (or a dir of templates that already exist)")
+	case s.Command != "" && strings.Contains(s.Dir, SynthOut) && !strings.Contains(s.Command, SynthOut):
+		return errors.New("manifest.synth.command must write its output to {out} (e.g. `cdk synth -o {out}`), or set dir to where it writes")
+	}
+	if _, err := regexp.Compile(s.DropEnv); err != nil {
+		return fmt.Errorf("manifest.synth.dropEnv: %w", err)
+	}
+	if _, err := path.Match(s.Stacks, ""); err != nil {
+		return fmt.Errorf("manifest.synth.stacks %q: %w", s.Stacks, err)
+	}
+	return nil
+}
+
 // Local is localaws.json. Relative paths resolve against the file's directory
 // (manifest, repoRoot, dataDir) or the repository root (envFiles, watch).
 type Local struct {
 	Port                        int                         `json:"port"`
-	Manifest                    string                      `json:"manifest"`
+	Manifest                    ManifestSource              `json:"manifest"`
 	RepoRoot                    string                      `json:"repoRoot"`
 	DataDir                     string                      `json:"dataDir"`
 	AccountID                   string                      `json:"accountId"`
@@ -126,8 +200,86 @@ type Local struct {
 	Stripe                      Stripe                      `json:"stripe"`
 	Nylas                       Nylas                       `json:"nylas"`
 	Replay                      map[string]ReplayService    `json:"replay"`
-	Scenarios                   scenarios.Set               `json:"scenarios"`
-	Path                        string                      `json:"-"`
+	// ScenarioSource is the scenarios section as written; Load fills
+	// Scenarios from it.
+	ScenarioSource ScenarioSource `json:"scenarios"`
+	Scenarios      scenarios.Set  `json:"-"`
+	Intercept      *Intercept     `json:"intercept"`
+	S3             S3             `json:"s3"`
+	Path           string         `json:"-"`
+}
+
+// ScenarioSource is the scenarios section: an object of scenarios by name,
+// or a directory or glob (relative to localaws.json) of JSON files holding
+// one scenario each, named by the file.
+type ScenarioSource struct {
+	Inline scenarios.Set
+	Files  string
+}
+
+func (src *ScenarioSource) UnmarshalJSON(raw []byte) error {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '"' {
+		return src.Inline.UnmarshalJSON(raw)
+	}
+	if err := json.Unmarshal(raw, &src.Files); err != nil {
+		return err
+	}
+	if src.Files == "" {
+		return errors.New("scenarios: an empty string names no files")
+	}
+	return nil
+}
+
+// load reads the scenarios, from the files the section names if it does.
+func (src ScenarioSource) load(dir string) (scenarios.Set, error) {
+	if src.Files == "" {
+		if err := src.Inline.Validate(); err != nil {
+			return nil, err
+		}
+		return src.Inline, nil
+	}
+	pattern := resolveFrom(dir, src.Files)
+	info, statErr := os.Stat(pattern)
+	isDir := statErr == nil && info.IsDir()
+	if isDir {
+		pattern = filepath.Join(pattern, "*.json")
+	}
+	files, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("scenarios %q: %w", src.Files, err)
+	}
+	if len(files) == 0 && !isDir {
+		return nil, fmt.Errorf("scenarios %q matches no files", src.Files)
+	}
+	var set scenarios.Set
+	from := map[string]string{}
+	for _, file := range files {
+		if info, err := os.Stat(file); err != nil || info.IsDir() {
+			continue
+		}
+		shown := file
+		if rel, err := filepath.Rel(dir, file); err == nil {
+			shown = rel
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimSuffix(filepath.Base(file), ".json")
+		s, err := scenarios.Parse(name, stripLineComments(raw))
+		if err != nil {
+			return nil, fmt.Errorf("scenario file %s: %w", shown, err)
+		}
+		if other, dup := from[name]; dup {
+			return nil, fmt.Errorf("scenario files %s and %s are both called %s", other, shown, name)
+		}
+		from[name] = shown
+		if err := s.Validate(); err != nil {
+			return nil, fmt.Errorf("scenario file %s: %w", shown, err)
+		}
+		set = append(set, s)
+	}
+	return set, nil
 }
 
 // WebhookTarget is the function that receives a provider's webhooks and
@@ -159,18 +311,45 @@ type BuildCheck struct {
 	Fix     string `json:"fix"`
 }
 
-// ServiceFakes maps a fake's name to its path on the server, for
-// serviceUrlEnv.
-var ServiceFakes = map[string]string{
-	"sendgrid": "",
-	"stripe":   "",
-	"slack":    "/_slack/api/",
-	"twilio":   "/_twilio",
-	"hubspot":  "/_hubspot",
-	"push":     "/_push",
-	"nylas":    "/_nylas",
-	"persona":  "/_persona",
-	"plaid":    "/_plaid",
+// ServiceFake is where the server serves a fake.
+type ServiceFake struct {
+	// Mount is the path the fake is served under; an intercepted request
+	// keeps its own path after it.
+	Mount string
+	// API follows Mount in the base URL serviceUrlEnv sets, for an SDK
+	// whose base URL includes the API's path (Slack's ends in /api/).
+	API string
+}
+
+// URLPath is the path of the fake's base URL, for serviceUrlEnv.
+func (f ServiceFake) URLPath() string { return f.Mount + f.API }
+
+// ServiceFakes are the fakes by name: what serviceUrlEnv and
+// intercept.hosts may name. The one list, so a fake added here is routed by
+// both.
+var ServiceFakes = map[string]ServiceFake{
+	"sendgrid": {},
+	"stripe":   {},
+	"slack":    {Mount: "/_slack", API: "/api/"},
+	"twilio":   {Mount: "/_twilio"},
+	"hubspot":  {Mount: "/_hubspot"},
+	"push":     {Mount: "/_push"},
+	"nylas":    {Mount: "/_nylas"},
+	"persona":  {Mount: "/_persona"},
+	"plaid":    {Mount: "/_plaid"},
+	// Google's OAuth token endpoint; FCM's v1 API is under push.
+	"google-oauth": {Mount: "/_google-oauth"},
+	// The server's default route; the preload makes requests path-style.
+	"s3": {},
+}
+
+// FakeMounts maps each fake to its Mount, for intercept.Targets.
+func FakeMounts() map[string]string {
+	out := make(map[string]string, len(ServiceFakes))
+	for name, f := range ServiceFakes {
+		out[name] = f.Mount
+	}
+	return out
 }
 
 // Guard waives production-guard rules by id.
@@ -222,17 +401,28 @@ type HubSpotAssociationLabel struct {
 }
 
 // HubSpotSync keeps the CRM fake and Postgres tables in step both ways, as
-// StackSync does: object tables keyed by table name ("table" in public, or
-// "schema.table"), and association tables.
+// StackSync does: the tables whose names start with Tables, found when the
+// sync connects, and object and association tables listed by name ("table"
+// in public, or "schema.table"), which override what is found.
 type HubSpotSync struct {
 	// Enabled defaults to true once the section is there.
 	Enabled *bool `json:"enabled"`
 	// ChangeLog is StackSync's change-log table ("schema.table"); empty
 	// finds the one stacksync_logging.change_history_* table.
-	ChangeLog      string                            `json:"changeLog"`
-	PollIntervalMs int                               `json:"pollIntervalMs"`
-	Objects        map[string]HubSpotSyncObject      `json:"objects"`
-	Associations   map[string]HubSpotSyncAssociation `json:"associations"`
+	ChangeLog      string `json:"changeLog"`
+	PollIntervalMs int    `json:"pollIntervalMs"`
+	// Tables is the prefix ("hs_", or "schema.hs_") of the tables to find.
+	Tables string `json:"tables"`
+	// Types maps a found table's name after the prefix, or an association
+	// column's object ("flight_legs" for flight_legs_id), to its object type;
+	// standard objects need none.
+	Types map[string]string `json:"types"`
+	// Properties renames found tables' columns: table → column → property.
+	Properties map[string]map[string]string `json:"properties"`
+	// Skip are found tables left out.
+	Skip         []string                          `json:"skip"`
+	Objects      map[string]HubSpotSyncObject      `json:"objects"`
+	Associations map[string]HubSpotSyncAssociation `json:"associations"`
 }
 
 // HubSpotSyncObject maps a table to an object type. Columns are properties
@@ -287,6 +477,28 @@ func (s *HubSpotSync) check() error {
 	}
 	if s.ChangeLog != "" && strings.Count(s.ChangeLog, ".") != 1 {
 		return fmt.Errorf("changeLog %q must be \"schema.table\"", s.ChangeLog)
+	}
+	if s.Tables == "" && (len(s.Types) > 0 || len(s.Properties) > 0 || len(s.Skip) > 0) {
+		return errors.New("tables: types, properties and skip apply to the tables found by prefix; set tables (e.g. \"hs_\")")
+	}
+	if s.Tables != "" {
+		schema, prefix, qualified := strings.Cut(s.Tables, ".")
+		if !qualified {
+			schema, prefix = "public", s.Tables
+		}
+		if schema == "" || prefix == "" || strings.Contains(prefix, ".") {
+			return fmt.Errorf("tables %q must be a table-name prefix, \"hs_\" or \"schema.hs_\"", s.Tables)
+		}
+	}
+	for name, typ := range s.Types {
+		if name == "" || typ == "" {
+			return fmt.Errorf("types.%s needs an object type", name)
+		}
+	}
+	for table := range s.Properties {
+		if _, ok := s.Objects[table]; ok {
+			return fmt.Errorf("properties.%s: objects.%s is listed, so give it its properties there", table, table)
+		}
 	}
 	checkDirection := func(where, d string) error {
 		if d != "" && !slices.Contains(SyncDirections, d) {
@@ -356,13 +568,45 @@ type NylasGrant struct {
 	Provider string `json:"provider"`
 }
 
-// ReplayService configures one recorded partner API (keyed by env var).
+// ReplayService configures one recorded partner API, keyed by the env var
+// that holds its base URL, or by a name of its own when Hosts route to it.
 type ReplayService struct {
 	Upstream  string `json:"upstream"`
 	Mode      string `json:"mode"`
 	MatchBody *bool  `json:"matchBody"`
 	// SigV4 names the AWS service to sign for (e.g. "bedrock").
 	SigV4 string `json:"sigv4"`
+	// Hosts are the host patterns intercept routes to this service; a
+	// service with hosts is not an env var.
+	Hosts []string `json:"hosts"`
+}
+
+// Intercept routes the outbound HTTP of functions and of commands started
+// with `localaws run` by host name (see the README's "Running your app under
+// localaws").
+type Intercept struct {
+	// Hosts maps a host pattern (exact, or with "*" labels), optionally with
+	// a path prefix, to a fake, hook:<name>, replay:<service>, allow or block.
+	Hosts map[string]string `json:"hosts"`
+	// Unknown is what happens to any other host: allow, warn (the default)
+	// or block.
+	Unknown string `json:"unknown"`
+	// AWS routes AWS service hosts to localaws's emulators (default true).
+	AWS *bool `json:"aws"`
+	// RewriteResponses rewrites URL prefixes in the bodies the process
+	// serves; values may name env vars as ${VAR}.
+	RewriteResponses []intercept.Rewrite `json:"rewriteResponses"`
+}
+
+// RoutesAWS reports whether AWS hosts go to localaws.
+func (i *Intercept) RoutesAWS() bool { return i != nil && (i.AWS == nil || *i.AWS) }
+
+// S3 configures local S3.
+type S3 struct {
+	// Fallback maps a bucket to its public URL: a read of a key the bucket
+	// lacks locally is redirected (a browser) or fetched (server code) from
+	// there. Both may name env vars as ${VAR}.
+	Fallback map[string]string `json:"fallback"`
 }
 
 type FunctionOverride struct {
@@ -393,6 +637,17 @@ type Postgres struct {
 
 // Load reads localaws.json at path and the manifest it points to.
 func Load(path string) (*Local, *Manifest, error) {
+	return load(path, true)
+}
+
+// LoadLocal reads and checks localaws.json alone, for commands that do not
+// need the manifest (or, for a synth, build it first).
+func LoadLocal(path string) (*Local, error) {
+	local, _, err := load(path, false)
+	return local, err
+}
+
+func load(path string, withManifest bool) (*Local, *Manifest, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, nil, err
@@ -408,9 +663,15 @@ func Load(path string) (*Local, *Manifest, error) {
 	local.Path = abs
 	local.applyDefaults()
 	dir := filepath.Dir(abs)
-	local.Manifest = resolveFrom(dir, local.Manifest)
+	local.Manifest.Path = resolveFrom(dir, local.Manifest.Path)
 	local.RepoRoot = resolveFrom(dir, local.RepoRoot)
 	local.DataDir = resolveFrom(dir, local.DataDir)
+	if s := local.Manifest.Synth; s != nil {
+		if err := s.check(local.ManifestCommand); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", abs, err)
+		}
+		local.Manifest.Path = filepath.Join(local.DataDir, "manifest.json")
+	}
 
 	for name, o := range local.FunctionOverrides {
 		if o.AWSCredentials != "" && o.AWSCredentials != "dummy" && o.AWSCredentials != "inherit" {
@@ -468,27 +729,50 @@ func Load(path string) (*Local, *Manifest, error) {
 			return nil, nil, fmt.Errorf("%s: hooks.%s.%w", abs, name, err)
 		}
 	}
-	if err := local.Scenarios.Validate(); err != nil {
+	if err := local.checkIntercept(); err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", abs, err)
 	}
-	manifestRaw, err := os.ReadFile(local.Manifest)
+	if local.Scenarios, err = local.ScenarioSource.load(dir); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", abs, err)
+	}
+	if !withManifest {
+		return local, nil, nil
+	}
+	manifest, err := LoadManifest(local)
 	if err != nil {
+		return nil, nil, err
+	}
+	return local, manifest, nil
+}
+
+// ErrManifestNotBuilt is LoadManifest's error when a synth manifest has not
+// been built yet.
+var ErrManifestNotBuilt = errors.New("the manifest is built from the CDK synth (manifest.synth) and has not been built yet: run `localaws manifest` (or `localaws serve`, which builds it)")
+
+// LoadManifest reads the manifest localaws.json points to (for a synth, the
+// last one built) and adds the extra queues and buckets.
+func LoadManifest(local *Local) (*Manifest, error) {
+	manifestRaw, err := os.ReadFile(local.Manifest.Path)
+	if err != nil {
+		if local.Manifest.Synth != nil && errors.Is(err, os.ErrNotExist) {
+			return nil, ErrManifestNotBuilt
+		}
 		hint := ""
 		if local.ManifestCommand != "" {
 			hint = " (generate it with `" + local.ManifestCommand + "`)"
 		}
-		return nil, nil, fmt.Errorf("reading manifest%s: %w", hint, err)
+		return nil, fmt.Errorf("reading manifest%s: %w", hint, err)
 	}
 	manifest := &Manifest{}
 	if err := json.Unmarshal(manifestRaw, manifest); err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", local.Manifest, err)
+		return nil, fmt.Errorf("%s: %w", local.Manifest.Path, err)
 	}
 	if manifest.SchemaVersion != ManifestSchemaVersion {
-		return nil, nil, fmt.Errorf("%s has manifest schema %d; this localaws reads schema %d — update localaws or regenerate the manifest", local.Manifest, manifest.SchemaVersion, ManifestSchemaVersion)
+		return nil, fmt.Errorf("%s has manifest schema %d; this localaws reads schema %d — update localaws or regenerate the manifest", local.Manifest.Path, manifest.SchemaVersion, ManifestSchemaVersion)
 	}
 	manifest.Queues = append(manifest.Queues, local.ExtraQueues...)
 	manifest.Buckets = append(manifest.Buckets, local.ExtraBuckets...)
-	return local, manifest, nil
+	return manifest, nil
 }
 
 // Find walks up from the working directory to localaws.json (or
@@ -545,6 +829,76 @@ func searchBoundary(dir string) string {
 	return dir
 }
 
+// checkIntercept validates intercept, the replay services' hosts and the S3
+// fallbacks: every target must exist.
+func (l *Local) checkIntercept() error {
+	known := intercept.Targets{
+		Fakes: FakeMounts(),
+		Hook: func(name string) bool {
+			if _, ok := l.Hooks[name]; ok {
+				return true
+			}
+			for _, hook := range l.HookURLEnv {
+				if hook == name {
+					return true
+				}
+			}
+			return false
+		},
+		Replay: func(name string) bool { _, ok := l.Replay[name]; return ok },
+	}
+	claimed := map[string]string{}
+	if i := l.Intercept; i != nil {
+		if err := intercept.CheckUnknown(i.Unknown); err != nil {
+			return fmt.Errorf("intercept.%w", err)
+		}
+		if i.Unknown == "" {
+			i.Unknown = intercept.Warn
+		}
+		for key, target := range i.Hosts {
+			if _, err := intercept.ParseTarget(key, target, known); err != nil {
+				return fmt.Errorf("intercept.hosts.%s: %w", key, err)
+			}
+			claimed[key] = "intercept.hosts"
+		}
+		for n, r := range i.RewriteResponses {
+			if err := intercept.CheckRewrite(r); err != nil {
+				return fmt.Errorf("intercept.rewriteResponses[%d]: %w", n, err)
+			}
+		}
+	}
+	for name, r := range l.Replay {
+		if len(r.Hosts) == 0 {
+			continue
+		}
+		if l.Intercept == nil {
+			return fmt.Errorf("replay.%s.hosts needs an intercept section (\"intercept\": {} turns it on)", name)
+		}
+		if r.Upstream == "" {
+			return fmt.Errorf("replay.%s has hosts, so it needs an upstream (the real base URL)", name)
+		}
+		for _, key := range r.Hosts {
+			if _, _, err := intercept.SplitPattern(key); err != nil {
+				return fmt.Errorf("replay.%s.hosts: %w", name, err)
+			}
+			if other, dup := claimed[key]; dup {
+				return fmt.Errorf("replay.%s.hosts and %s both route %s; keep one", name, other, key)
+			}
+			claimed[key] = "replay." + name + ".hosts"
+		}
+	}
+	for bucket, public := range l.S3.Fallback {
+		if bucket == "" {
+			return errors.New("s3.fallback has an empty bucket name")
+		}
+		sample, _ := intercept.Expand(public, func(string) string { return "sample" })
+		if !strings.HasPrefix(sample, "https://") && !strings.HasPrefix(sample, "http://") {
+			return fmt.Errorf("s3.fallback.%s must be the bucket's public URL (https://…)", bucket)
+		}
+	}
+	return nil
+}
+
 func (l *Local) applyDefaults() {
 	if l.Port == 0 {
 		l.Port = 4566
@@ -583,6 +937,21 @@ func (l *Local) applyDefaults() {
 	if l.Postgres.PendingMaxAgeMinutes == 0 {
 		l.Postgres.PendingMaxAgeMinutes = 15
 	}
+}
+
+// SecretValues are the secrets GetSecretValue answers (the secrets section;
+// a value may be a string or any JSON).
+func (l *Local) SecretValues() map[string]string {
+	values := map[string]string{}
+	for name, raw := range l.Secrets {
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			values[name] = str
+		} else {
+			values[name] = string(raw)
+		}
+	}
+	return values
 }
 
 // BaseURL is what SDK clients and the CLI use to reach the server.

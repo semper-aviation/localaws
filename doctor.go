@@ -16,7 +16,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/semper-aviation/localaws/internal/cdk"
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/intercept"
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/pgbridge"
 	"github.com/semper-aviation/localaws/internal/replay"
@@ -98,14 +100,17 @@ func runDoctor(out io.Writer, local *config.Local, manifest *config.Manifest, cl
 	for _, b := range local.Doctor.Builds {
 		checkFresh(c, b.Name, newest(local.RepoPath(b.Sources)), newest(local.RepoPath(b.Output)), b.Fix)
 	}
-	if len(local.Doctor.ManifestSources) > 0 {
+	switch {
+	case local.Manifest.Synth != nil:
+		checkSynthManifest(c, local)
+	case len(local.Doctor.ManifestSources) > 0:
 		var sources time.Time
 		for _, src := range local.Doctor.ManifestSources {
 			if t := newest(local.RepoPath(src)); t.After(sources) {
 				sources = t
 			}
 		}
-		manifestInfo, _ := os.Stat(local.Manifest)
+		manifestInfo, _ := os.Stat(local.Manifest.Path)
 		if manifestInfo != nil && sources.After(manifestInfo.ModTime()) {
 			c.warn("the infrastructure changed after the manifest was generated — run `%s`", local.ManifestCommand)
 		} else {
@@ -126,10 +131,20 @@ func runDoctor(out io.Writer, local *config.Local, manifest *config.Manifest, cl
 		c.warn("none of the env files exist (%s); functions get no secrets", strings.Join(local.EnvFiles, ", "))
 	}
 	services := server.ReplayServices(local, fileEnv, upstreams)
-	checkAppEnv(c, local, services, files)
+	if local.Intercept != nil {
+		// `localaws run` sets the variables and routes by host, so the env
+		// file may keep the real URLs (real queue URLs map by queue name).
+		c.ok("start the app with `localaws run -- <command>`; its env file need not point at localaws")
+	} else {
+		checkAppEnv(c, local, services, files)
+	}
 	checkForgottenUpstreams(c, local, fileEnv, services)
-	// SDK v3 sends to a QueueUrl's own host, so a real one reaches AWS.
+	// SDK v3 sends to a QueueUrl's own host, so a real one reaches AWS
+	// unless intercept routes it here.
 	for _, f := range local.EnvFiles {
+		if local.Intercept.RoutesAWS() {
+			break
+		}
 		var realQueues []string
 		for key, value := range files[f] {
 			if _, mapped := local.QueueURLEnv[key]; !mapped && realSQSURL.MatchString(value) {
@@ -177,6 +192,8 @@ func runDoctor(out io.Writer, local *config.Local, manifest *config.Manifest, cl
 		}
 	}
 
+	checkOutbound(c, local, status, statusErr == nil && (status.DataDir == "" || samePath(status.DataDir, local.DataDir)))
+
 	c.section("Database")
 	url := local.Postgres.URL
 	var urlErr error
@@ -213,6 +230,49 @@ func runDoctor(out io.Writer, local *config.Local, manifest *config.Manifest, cl
 		fmt.Fprintf(out, "\n%d thing(s) to look at.\n", c.problems)
 	}
 	return nil
+}
+
+// checkOutbound reports how outbound HTTP is routed and, with the server
+// running, the hosts the code reached on the real network or was refused.
+func checkOutbound(c *checker, local *config.Local, status server.Status, running bool) {
+	c.section("Outbound")
+	i := local.Intercept
+	if i == nil {
+		c.ok("no intercept section: only clients given localaws's URLs (serviceUrlEnv, AWS_ENDPOINT_URL_*) reach it; add \"intercept\" to route the rest by host")
+	} else {
+		aws := "AWS hosts go to localaws"
+		if !i.RoutesAWS() {
+			aws = "AWS hosts are not routed (intercept.aws is false)"
+		}
+		c.ok("%d host rule(s) route requests to localaws; %s; other hosts: %s", len(server.InterceptConfig(local).Rules), aws, i.Unknown)
+	}
+	if !running {
+		return
+	}
+	var real, allowed, blocked []string
+	for _, h := range status.Egress {
+		entry := fmt.Sprintf("%s (%d×, %s)", h.Host, h.Count, strings.Join(h.Processes, ", "))
+		switch {
+		case h.Decision == intercept.Warn:
+			real = append(real, entry)
+		case h.Decision == intercept.Allow && h.Target == "unknown":
+			allowed = append(allowed, entry)
+		case h.Decision == intercept.Block:
+			blocked = append(blocked, entry)
+		}
+	}
+	if len(real) > 0 {
+		c.warn("reached the real network, not mapped in intercept.hosts: %s — map each to a fake, or to \"allow\" if that is intended", strings.Join(real, "; "))
+	}
+	if len(allowed) > 0 {
+		c.ok("reached the real network, as intercept.unknown allows: %s", strings.Join(allowed, "; "))
+	}
+	if len(blocked) > 0 {
+		c.warn("blocked (the code got a connection error): %s", strings.Join(blocked, "; "))
+	}
+	if len(real) == 0 && len(blocked) == 0 && len(status.Egress) > 0 {
+		c.ok("every outbound request so far went to localaws or to an allowed host")
+	}
 }
 
 // scratchUpstreams loads the remembered replay upstreams from a copy, so
@@ -341,6 +401,25 @@ func major(version string) string {
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	m, _, _ := strings.Cut(v, ".")
 	return m
+}
+
+// checkSynthManifest compares a manifest built from the CDK synth with its
+// sources; it does not rebuild it.
+func checkSynthManifest(c *checker, local *config.Local) {
+	status, err := cdk.Check(local)
+	switch {
+	case err != nil:
+		c.warn("cannot tell whether the manifest is current: %v", err)
+	case !status.Built:
+		c.warn("the manifest has not been built from the CDK synth yet — run `localaws manifest` (serve builds it too)")
+	case status.Stale:
+		c.warn("%s since the manifest was built (%s) — run `localaws manifest`, or restart serve, which rebuilds it", status.Reason, status.BuiltAt.Local().Format("Jan 2 15:04"))
+	default:
+		c.ok("manifest built from the CDK synth %s; its sources have not changed", status.BuiltAt.Local().Format("Jan 2 15:04"))
+	}
+	if len(local.Doctor.ManifestSources) == 0 {
+		c.warn("doctor.manifestSources is empty, so localaws cannot tell when the infrastructure changes — list the CDK code there (or run `localaws manifest --refresh` after each change)")
+	}
 }
 
 func checkFresh(c *checker, what string, source, built time.Time, fix string) {

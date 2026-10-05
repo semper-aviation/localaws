@@ -36,6 +36,7 @@ type syncTable struct {
 	Direction  string `json:"direction"`
 	UUIDColumn string `json:"uuidColumn"`
 	Problem    string `json:"problem"`
+	Reason     string `json:"reason"`
 }
 
 type syncFailure struct {
@@ -174,8 +175,13 @@ func renderSync(st syncStatus) string {
 		line := fmt.Sprintf("%-40s %-11s %-24s %s", t.Table, t.Kind, t.ObjectType, t.Direction)
 		if t.Problem != "" {
 			line = styleErr.Render("✗ ") + line + "\n    " + styleErr.Render(t.Problem)
+		} else if t.Direction == "skipped" {
+			line = "  " + line + "\n    " + styleMuted.Render(t.Reason)
 		} else {
 			line = styleOK.Render("✓ ") + line
+			if t.Reason != "" {
+				line += "\n    " + styleMuted.Render(t.Reason)
+			}
 		}
 		tables = append(tables, line)
 	}

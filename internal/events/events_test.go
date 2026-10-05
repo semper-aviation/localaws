@@ -3,6 +3,9 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,5 +140,46 @@ func TestNextSlot(t *testing.T) {
 	}
 	if got := nextSlot(everyMinute, early, time.Time{}); !got.Equal(slot) {
 		t.Fatalf("before any fire: next %s, want %s", got, slot)
+	}
+}
+
+func TestPutEvents(t *testing.T) {
+	logx.SetQuiet(true)
+	engine := sqs.NewEngine("000000000000", "us-east-2", func(n string) string { return n })
+	engine.Create(sqs.QueueConfig{Name: "things"})
+	bus := &Bus{Engine: engine}
+	bus.Add(&Rule{Name: "things", Pattern: map[string]any{"source": []any{"app.test"}, "detail": map[string]any{"n": []any{1.0}}}, Enabled: true, Targets: []Target{{Queue: "things"}}})
+	api := &API{Bus: bus, Region: "us-east-2", Account: "000000000000"}
+	put := func(body string) (int, map[string]any) {
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("X-Amz-Target", "AWSEvents.PutEvents")
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	status, out := put(`{"Entries":[
+		{"Source":"app.test","DetailType":"Thing","Detail":"{\"n\":1}","Time":1700000000},
+		{"Source":"app.test","DetailType":"Thing","Detail":"{\"n\":2}"},
+		{"Source":"app.test","DetailType":"Thing","Detail":"not json"},
+		{"Source":"app.test","Detail":"{}"}]}`)
+	if status != http.StatusOK || out["FailedEntryCount"] != 2.0 {
+		t.Fatalf("%d %v", status, out)
+	}
+	entries := out["Entries"].([]any)
+	if entries[2].(map[string]any)["ErrorCode"] != "MalformedDetail" || entries[3].(map[string]any)["ErrorCode"] != "InvalidArgument" || entries[0].(map[string]any)["EventId"] == "" {
+		t.Fatalf("entries %v", entries)
+	}
+	msgs, err := engine.Peek("things", 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("%v %v", err, msgs)
+	}
+	got := decode(t, msgs[0].Body)
+	if got["detail-type"] != "Thing" || got["time"] != "2023-11-14T22:13:20Z" || got["account"] != "000000000000" || got["region"] != "us-east-2" {
+		t.Fatalf("event %v", got)
+	}
+	if status, _ := put(`{"Entries":[]}`); status != http.StatusBadRequest {
+		t.Errorf("no entries: %d", status)
 	}
 }

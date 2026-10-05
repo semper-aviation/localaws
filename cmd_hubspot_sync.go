@@ -79,10 +79,17 @@ func printSyncStatus(st stacksync.Status) {
 	if st.ChangeLogIssue != "" {
 		fmt.Printf("database changes are not sent to HubSpot: %s\n", st.ChangeLogIssue)
 	}
+	if st.Discover != "" {
+		fmt.Printf("tables found by the prefix %s (WHY says what was decided)\n", st.Discover)
+	}
 	fmt.Println()
-	_ = table("TABLE\tKIND\tHUBSPOT\tDIRECTION\tPROBLEM", func(w *tabwriter.Writer) {
+	_ = table("TABLE\tKIND\tHUBSPOT\tDIRECTION\tWHY", func(w *tabwriter.Writer) {
 		for _, t := range st.Tables {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.Table, t.Kind, t.ObjectType, t.Direction, t.Problem)
+			why := t.Reason
+			if t.Problem != "" {
+				why = "problem: " + t.Problem
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.Table, t.Kind, t.ObjectType, t.Direction, why)
 		}
 	})
 	if len(st.Failing) > 0 {

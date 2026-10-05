@@ -1,10 +1,10 @@
 # The manifest (schema 1)
 
 The manifest tells localaws what to run: the functions and the queues,
-event source mappings, EventBridge rules and buckets around them. A project
-generates it from its infrastructure code; for CDK, synthesize the app and
-read each stack's CloudFormation template. Commit it, and add a test that
-fails when it no longer matches the stacks.
+event source mappings, EventBridge rules and buckets around them. A CDK
+project can let localaws build it from the synth ([below](#from-a-cdk-synth)).
+Otherwise the project generates it from its infrastructure code; commit it,
+and add a test that fails when it no longer matches the stacks.
 
 localaws refuses a manifest whose `schemaVersion` it does not read. A
 change that would break existing manifests gets a new schema version.
@@ -92,3 +92,42 @@ EventBridge rules: a schedule, an event pattern, or both.
 | `name` | A valid S3 bucket name (3-63 characters of lowercase letters, digits, `.` and `-`); localaws refuses to start otherwise |
 | `eventBridge` | Send "Object Created" events to the rules |
 | `external` | The stack imports the bucket. Informational: localaws creates every bucket |
+
+## From a CDK synth
+
+With `"manifest": { "synth": {...} }` in `localaws.json` (see the README),
+localaws runs the synth and reads its cloud assembly: the stacks its
+`manifest.json` lists (including a stage's nested assembly), or, in a
+directory without one, every `*.template.json` there and the assembly in
+each subdirectory (one per app). A stack several apps share is read once. A stack's account and region
+come from its environment, or `accountId` and `region` for an
+environment-agnostic one.
+
+- **Functions**: each `AWS::Lambda::Function` with a `FunctionName` (CDK's
+  helper functions have generated names and are left out). `stack` is the
+  stack's name. The handler comes from `handlerEnv`, else `Handler` (or an
+  image's `ImageConfig.Command`) inside the code asset's directory, found
+  from the asset metadata or the stack's `*.assets.json`. `timeoutSeconds`,
+  `memoryMB` and `reservedConcurrency` default as Lambda does (3, 128,
+  none). `functionUrl` is set by an `AWS::Lambda::Url`.
+- **Environment**: every variable must resolve (an `Fn::ImportValue`, say,
+  is an error naming it), except those `dropEnv` matches. A real queue URL
+  (`https://sqs.<region>.amazonaws.com/<account>/<name>`) and a queue's
+  `Ref`/`QueueUrl` become `localaws:sqs-url:<name>`.
+- **Queues**: each `AWS::SQS::Queue` with a `QueueName`, with its FIFO,
+  visibility timeout, content-based deduplication and redrive policy.
+- **Event source mappings**: those reading an SQS queue. Others (DynamoDB,
+  Kinesis) are reported and left out.
+- **Rules**: each `AWS::Events::Rule` with a Lambda or SQS target (others,
+  such as SNS, stay in AWS), with its schedule, event pattern and each
+  target's `Input`. The name is `Name`, else the construct id.
+- **Buckets**: each `AWS::S3::Bucket` with a `BucketName`; `eventBridge`
+  when its `NotificationConfiguration` (or CDK's
+  `Custom::S3BucketNotifications`) turns on EventBridge.
+- **External queues and buckets**: those an `AWS::IAM::Policy` grants
+  access to by ARN that no stack creates. Wildcard ARNs name none.
+
+Values are resolved through `Ref`, `Fn::GetAtt`, `Fn::Join` and
+`Fn::Sub` over queues, functions, buckets and the pseudo parameters.
+Names are sorted as `Intl.Collator('en')` sorts them, so a TypeScript
+generator that did the same writes an identical file.

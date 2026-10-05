@@ -1,6 +1,7 @@
 package stacksync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -294,6 +295,7 @@ func syncConfig(url string) Config {
 
 type harness struct {
 	t     *testing.T
+	cfg   *Config // nil: syncConfig
 	url   string
 	db    *pgx.Conn
 	api   *hubspot.API
@@ -375,7 +377,16 @@ func (h *harness) connect() {
 
 // start runs a syncer over h's CRM and state until stop.
 func (h *harness) start() {
-	h.sync = New(syncConfig(h.url), h.api, h.state)
+	cfg := syncConfig(h.url)
+	if h.cfg != nil {
+		cfg = *h.cfg
+	}
+	h.sync = New(cfg, h.api, h.state)
+	h.run()
+}
+
+// run runs h.sync until stop.
+func (h *harness) run() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -990,5 +1001,173 @@ func TestConfigProblemsAreReported(t *testing.T) {
 	}
 	if sc.log != nil || sc.logProblem != "the change log stacksync_logging.change_history_missing does not exist" {
 		t.Errorf("change log %v, problem %q", sc.log, sc.logProblem)
+	}
+}
+
+// discoverySQL adds tables discovery must tell apart to the miniature
+// schema: a HubSpot-only object and association (no trigger), a table whose
+// trigger is disabled, an association table with its type columns first,
+// metadata, a custom object with no type, a table that is not StackSync's
+// and one the config lists itself.
+var discoverySQL = `
+CREATE TABLE public.hs_emails (id bigint, hs_email_subject varchar, stacksync_record_id_2qaiv8 uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_associations_emails_company (emails_id bigint, company_id bigint, association_type_id bigint, association_label varchar, stacksync_record_id_trvtyp uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_associations_contact_guests (contact_id bigint, guests_id bigint, association_type_id bigint, association_label varchar, stacksync_record_id_ray4l3 uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_aircraft (id bigint, tail_number varchar, stacksync_record_id_7df3ac uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_associations_deal_payment_records (association_label varchar, association_type_id bigint, deal_id bigint, payment_records_id bigint, stacksync_record_id_3vrss7 uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_owners (id bigint, email varchar, stacksync_record_id_nhri2v uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_pipelines (object_type varchar, id varchar, label varchar, stacksync_record_id_doqvtx uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_impact_events (id bigint, airport_icao varchar, stacksync_record_id_o4xjv7 uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_guests (id bigint, first_name varchar, stacksync_record_id_6db9bf uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.hs_sync_cursor (id bigint, cursor text);
+CREATE TABLE public.hs_contacts (id bigint, email varchar, stacksync_record_id_4102e3 uuid DEFAULT gen_random_uuid() NOT NULL);
+CREATE TABLE public.not_hs_deals (id bigint, stacksync_record_id_x uuid);
+` + triggerSQL("hs_associations_emails_company", "stacksync_record_id_trvtyp") +
+	triggerSQL("hs_associations_contact_guests", "stacksync_record_id_ray4l3") +
+	triggerSQL("hs_aircraft", "stacksync_record_id_7df3ac") +
+	triggerSQL("hs_associations_deal_payment_records", "stacksync_record_id_3vrss7") +
+	triggerSQL("hs_pipelines", "stacksync_record_id_doqvtx") +
+	triggerSQL("hs_contacts", "stacksync_record_id_4102e3") + `
+ALTER TABLE public.hs_aircraft DISABLE TRIGGER USER;
+`
+
+func discoveryConfig(url string) Config {
+	return Config{
+		URL:          url,
+		PollInterval: 20 * time.Millisecond,
+		Discover: &Discovery{
+			Prefix: "hs_",
+			Types:  map[string]string{"flight_legs": legs, "aircraft": "p1_fleet", "guests": "p1_guests", "payment_records": "p1_payments"},
+			Properties: map[string]map[string]string{
+				"hs_flight_legs": {"operator_trip_id": "operator_trip_number"},
+				"hs_flight_leg":  {"pax": "passengers"}, // a typo
+			},
+			Skip: []string{"hs_guests", "public.hs_nothing"},
+		},
+		// Listed, so discovery leaves it alone though its trigger says both.
+		Objects: []ObjectTable{{Table: "hs_contacts", Type: "contacts", Direction: ToDatabase}},
+	}
+}
+
+func TestDiscovery(t *testing.T) {
+	logx.SetQuiet(true)
+	url := newDatabase(t)
+	exec(t, url, discoverySQL)
+	conn, err := pgx.Connect(context.Background(), url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	sc, err := resolve(context.Background(), conn, discoveryConfig(url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct{ kind, objectType, direction, source, why string }
+	got := map[string]row{}
+	for _, tb := range sc.tables {
+		r := row{"object", tb.objectType, string(tb.direction), tb.source, cmp.Or(tb.problem, tb.reason)}
+		if tb.isAssociation() {
+			r.kind, r.objectType = "association", tb.assoc.From+"/"+tb.assoc.To+" "+tb.assoc.FromColumn+","+tb.assoc.ToColumn
+		}
+		got[tb.qualified()] = r
+	}
+	for _, s := range sc.skipped {
+		got[s.Table] = row{s.Kind, s.ObjectType, s.Direction, s.Source, cmp.Or(s.Problem, s.Reason)}
+	}
+	const (
+		both      = "both: a trigger writes the change log"
+		noTrigger = "toDatabase: no change-log trigger"
+	)
+	want := map[string]row{
+		"public.hs_companies":                        {"object", "companies", "both", "discovered", both},
+		"public.hs_deals":                            {"object", "deals", "both", "discovered", both},
+		"public.hs_flight_legs":                      {"object", legs, "both", "discovered", both},
+		"public.hs_emails":                           {"object", "emails", "toDatabase", "discovered", noTrigger},
+		"public.hs_aircraft":                         {"object", "p1_fleet", "toDatabase", "discovered", noTrigger},
+		"public.hs_contacts":                         {"object", "contacts", "toDatabase", "config", ""},
+		"public.hs_associations_deal_flight_legs":    {"association", "deals/" + legs + " deal_id,flight_legs_id", "both", "discovered", both},
+		"public.hs_associations_company_flight_legs": {"association", "companies/" + legs + " company_id,flight_legs_id", "both", "discovered", both},
+		"public.hs_associations_emails_company":      {"association", "emails/companies emails_id,company_id", "both", "discovered", both},
+		"public.hs_associations_contact_guests":      {"association", "contacts/p1_guests contact_id,guests_id", "both", "discovered", both},
+		// The type and label columns come first; the sides are still the <x>_id columns.
+		"public.hs_associations_deal_payment_records": {"association", "deals/p1_payments deal_id,payment_records_id", "both", "discovered", both},
+		"public.hs_owners":                            {"metadata", "", "skipped", "discovered", "HubSpot owners are not CRM objects: seed the table (add it to hubspot.sync.types to sync it anyway)"},
+		"public.hs_pipelines":                         {"metadata", "", "skipped", "discovered", "HubSpot pipelines are not CRM objects: seed the table (add it to hubspot.sync.types to sync it anyway)"},
+		"public.hs_impact_events":                     {"object", "", "skipped", "discovered", `no object type for "impact_events": add it to hubspot.sync.types`},
+		"public.hs_guests":                            {"object", "", "skipped", "discovered", "listed in hubspot.sync.skip"},
+		"public.hs_sync_cursor":                       {"object", "", "skipped", "discovered", "no stacksync_record_id_* column, so not a StackSync table"},
+		"public.hs_flight_leg":                        {"", "", "skipped", "config", "hubspot.sync.properties names it, but it is not a discovered object table"},
+		"public.hs_nothing":                           {"", "", "skipped", "config", "hubspot.sync.skip names it, but there is no such table starting hs_"},
+	}
+	for table, w := range want {
+		if g, ok := got[table]; !ok {
+			t.Errorf("%s: not reported, want %+v", table, w)
+		} else if g != w {
+			t.Errorf("%s:\n got %+v\nwant %+v", table, g, w)
+		}
+	}
+	for table := range got {
+		if _, ok := want[table]; !ok {
+			t.Errorf("%s: reported, but it should not be (only tables with the prefix)", table)
+		}
+	}
+	if legsTable := sc.table("public.hs_flight_legs"); legsTable.colToProp["operator_trip_id"] != "operator_trip_number" {
+		t.Errorf("hs_flight_legs properties = %v, want operator_trip_id renamed", legsTable.colToProp)
+	}
+
+	t.Run("with no change log every table is toDatabase, saying why", func(t *testing.T) {
+		exec(t, url, `ALTER TABLE stacksync_logging.change_history_7888b8ce RENAME TO history`)
+		defer exec(t, url, `ALTER TABLE stacksync_logging.history RENAME TO change_history_7888b8ce`)
+		sc, err := resolve(context.Background(), conn, discoveryConfig(url))
+		if err != nil {
+			t.Fatal(err)
+		}
+		deals := sc.table("public.hs_deals")
+		if deals.direction != ToDatabase || deals.reason != "toDatabase: no change log (found 0 stacksync_logging.change_history_* tables; set hubspot.sync.changeLog)" {
+			t.Errorf("hs_deals: %s, %q", deals.direction, deals.reason)
+		}
+	})
+}
+
+// Discovered tables sync both ways, including a HubSpot change made before
+// the sync has connected and so before it knows which types it syncs.
+func TestDiscoveredTablesSync(t *testing.T) {
+	logx.SetQuiet(true)
+	h := &harness{t: t, url: newDatabase(t), api: hubspot.New(crmConfig), state: NewState()}
+	cfg := discoveryConfig(h.url)
+	cfg.Objects = nil
+	h.cfg = &cfg
+	h.connect()
+	h.sync = New(cfg, h.api, h.state)
+	if _, err := h.api.As("test").Put("deals", "7001", map[string]any{"dealname": "made before the sync connected"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.api.As("test").Put("tickets", "1", map[string]any{"subject": "no table syncs tickets"}); err != nil {
+		t.Fatal(err)
+	}
+	h.run()
+	h.eventually("the early deal is written", func() bool {
+		return h.value(`SELECT dealname FROM hs_deals WHERE id = 7001`) == "made before the sync connected"
+	})
+
+	if _, err := h.api.As("test").Put(legs, "7002", map[string]any{"operator_trip_number": "OT-1"}); err != nil {
+		t.Fatal(err)
+	}
+	h.eventually("the leg is written with the renamed property", func() bool {
+		return h.value(`SELECT operator_trip_id FROM hs_flight_legs WHERE id = 7002`) == "OT-1"
+	})
+	h.call("PUT", "/crm/v4/objects/deals/7001/associations/default/"+legs+"/7002", "")
+	h.eventually("the association row is written", func() bool {
+		return h.value(`SELECT count(*)::text FROM hs_associations_deal_flight_legs WHERE deal_id = 7001 AND flight_legs_id = 7002`) == "1"
+	})
+
+	h.exec(`INSERT INTO hs_companies (name, domain) VALUES ('Found by convention', 'convention.test')`)
+	h.eventually("the company reaches HubSpot and its id the row", func() bool {
+		return h.value(`SELECT count(*)::text FROM hs_companies WHERE name = 'Found by convention' AND id IS NOT NULL`) == "1"
+	})
+	h.settled()
+	st := h.sync.Status(0)
+	if len(st.Failing) > 0 || st.Discover != "hs_" {
+		t.Errorf("failing %+v, discover %q", st.Failing, st.Discover)
 	}
 }

@@ -9,7 +9,10 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,9 +20,11 @@ import (
 	"github.com/semper-aviation/localaws/internal/config"
 	"github.com/semper-aviation/localaws/internal/esm"
 	"github.com/semper-aviation/localaws/internal/events"
+	"github.com/semper-aviation/localaws/internal/googleauth"
 	"github.com/semper-aviation/localaws/internal/guard"
 	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/hubspot"
+	"github.com/semper-aviation/localaws/internal/intercept"
 	"github.com/semper-aviation/localaws/internal/kms"
 	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/logx"
@@ -66,6 +71,8 @@ type Server struct {
 	Replay   *replay.Proxy
 	Webhooks *webhooks.Sender
 	Nylas    *nylas.Store
+	// Google is the dummy service account the google markers expand to.
+	Google   *googleauth.ServiceAccount
 	Postgres string // redacted URL, empty when the bridge is off
 	// Sync keeps HubSpot and the hs_* tables in step; nil when it is off,
 	// for the reason in syncOff.
@@ -89,7 +96,10 @@ type Server struct {
 	slackAPI           *slack.API
 	twilioAPI          *twilio.API
 	pushAPI            *push.API
+	googleOAuth        *googleauth.TokenAPI
 	eventBridgeBuckets map[string]bool
+	eventsAPI          *events.API
+	egress             egressLog
 }
 
 // New builds every emulator from the config and manifest.
@@ -137,14 +147,28 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	for _, svc := range s.replayServices {
 		s.Replay.Add(svc)
 	}
+	// Before any function's environment is built: the markers need it.
+	if s.Google, err = googleauth.LoadServiceAccount(local.DataDir); err != nil {
+		return nil, err
+	}
+	s.googleOAuth = &googleauth.TokenAPI{Account: s.Google}
 
 	delays := make([]time.Duration, 0, len(local.AsyncRetryDelaysSeconds))
 	for _, d := range local.AsyncRetryDelaysSeconds {
 		delays = append(delays, time.Duration(d)*time.Second)
 	}
+	nodeArgs := local.NodeArgs
+	if local.Intercept != nil {
+		// Next to bootstrap.cjs; every function process requires it first.
+		preload, err := intercept.Write(filepath.Join(local.DataDir, "runtime"))
+		if err != nil {
+			return nil, err
+		}
+		nodeArgs = append(slices.Clone(local.NodeArgs), "--require", preload)
+	}
 	manager, err := lambda.NewManager(lambda.Options{
 		Node:             local.Node,
-		NodeArgs:         local.NodeArgs,
+		NodeArgs:         nodeArgs,
 		DataDir:          local.DataDir,
 		Region:           local.Region,
 		Account:          local.AccountID,
@@ -287,8 +311,10 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.lambdaAPI = &lambda.API{Manager: manager}
 	s.sqsAPI = &sqs.API{Engine: s.SQS}
-	s.secretsAPI = &secrets.API{Region: local.Region, Account: local.AccountID, Values: secretValues(local)}
-	s.s3API = &s3.API{Store: s.S3, Region: local.Region, Account: local.AccountID, EventBridge: s.eventBridgeBuckets, Notify: s.Bus.Put}
+	s.secretsAPI = &secrets.API{Region: local.Region, Account: local.AccountID, Values: local.SecretValues()}
+	s.s3API = &s3.API{Store: s.S3, Region: local.Region, Account: local.AccountID, EventBridge: s.eventBridgeBuckets, Notify: s.Bus.Put,
+		Fallback: s.s3Fallbacks(), OnFallback: s.noteFallback}
+	s.eventsAPI = &events.API{Bus: s.Bus, Region: local.Region, Account: local.AccountID}
 
 	var failureVisibility *time.Duration
 	if local.SQSFailureVisibilitySeconds != nil {
@@ -353,6 +379,9 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 func SyncConfig(local *config.Local, url string) stacksync.Config {
 	sync := local.HubSpot.Sync
 	cfg := stacksync.Config{URL: url, ChangeLog: sync.ChangeLog, PollInterval: time.Duration(sync.PollIntervalMs) * time.Millisecond}
+	if sync.Tables != "" {
+		cfg.Discover = &stacksync.Discovery{Prefix: sync.Tables, Types: sync.Types, Properties: sync.Properties, Skip: sync.Skip}
+	}
 	for _, name := range sortedKeys(sync.Objects) {
 		o := sync.Objects[name]
 		cfg.Objects = append(cfg.Objects, stacksync.ObjectTable{Table: name, Type: o.Type, Properties: o.Properties, Skip: o.Skip, Direction: stacksync.Direction(o.Direction)})
@@ -496,28 +525,13 @@ func targetsAny(r *events.Rule, only []string, m *lambda.Manager) bool {
 	return false
 }
 
-// secretValues are the secrets GetSecretValue answers (localaws.json
-// secrets; a value may be a string or any JSON).
-func secretValues(local *config.Local) map[string]string {
-	values := map[string]string{}
-	for name, raw := range local.Secrets {
-		var str string
-		if json.Unmarshal(raw, &str) == nil {
-			values[name] = str
-		} else {
-			values[name] = string(raw)
-		}
-	}
-	return values
-}
-
 // Run serves until ctx is done.
 func (s *Server) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.Local.Port))
 	if err != nil {
 		return fmt.Errorf("listening on %d (is localaws already running?): %w", s.Local.Port, err)
 	}
-	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	srv := newHTTPServer(s)
 	s.poller.Start(ctx, s.mappings)
 	s.Bus.RunSchedules(ctx)
 	// The bridge stops before the Lambda manager: it marks what is still
@@ -565,6 +579,16 @@ func (s *Server) Run(ctx context.Context) error {
 	_ = srv.Shutdown(shutdown)
 	s.State.Close()
 	return err
+}
+
+// newHTTPServer serves HTTP/1.1 and, on the same port, HTTP/2 without TLS
+// (prior knowledge, as firebase-admin's FCM client speaks it once the
+// intercept preload points it here).
+func newHTTPServer(h http.Handler) *http.Server {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, Protocols: new(http.Protocols)}
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
+	return srv
 }
 
 func (s *Server) banner() {
@@ -648,46 +672,96 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, errors.New(reason))
 		return
 	}
+	route, handler := s.route(r)
+	if s.noteIntercepted(r, route) {
+		r = s3.MarkServerSide(r)
+	}
+	handler(w, r)
+}
+
+// route names the emulator a request is for, and its handler.
+func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 	path := r.URL.Path
 	target := r.Header.Get("X-Amz-Target")
 	switch {
 	case strings.HasPrefix(path, "/_localaws"):
-		s.internal(w, r)
+		return "localaws", s.internal
 	case strings.HasPrefix(path, "/2015-03-31/functions/"):
-		s.lambdaAPI.ServeInvoke(w, r)
+		return "lambda", s.lambdaAPI.ServeInvoke
 	case strings.HasPrefix(path, "/lambda-url/"):
-		s.lambdaAPI.ServeFunctionURL(w, r)
+		return "lambda", s.lambdaAPI.ServeFunctionURL
 	case strings.HasPrefix(target, "AmazonSQS."):
-		s.sqsAPI.ServeHTTP(w, r)
+		return "sqs", s.sqsAPI.ServeHTTP
 	case strings.HasPrefix(target, "secretsmanager."):
-		s.secretsAPI.ServeHTTP(w, r)
+		return "secretsmanager", s.secretsAPI.ServeHTTP
 	case strings.HasPrefix(target, "TrentService."):
-		s.kmsAPI.ServeHTTP(w, r)
+		return "kms", s.kmsAPI.ServeHTTP
+	case strings.HasPrefix(target, "AWSEvents."):
+		return "events", s.eventsAPI.ServeHTTP
 	case strings.HasPrefix(path, "/_slack/"):
-		s.slackAPI.ServeHTTP(w, r)
+		return "slack", s.slackAPI.ServeHTTP
 	case strings.HasPrefix(path, "/_twilio/"):
-		s.twilioAPI.ServeHTTP(w, r)
+		return "twilio", s.twilioAPI.ServeHTTP
 	case strings.HasPrefix(path, "/_hubspot/"):
-		s.HubSpot.ServeHTTP(w, r)
+		return "hubspot", s.HubSpot.ServeHTTP
 	case strings.HasPrefix(path, "/_push/"):
-		s.pushAPI.ServeHTTP(w, r)
+		return "push", s.pushAPI.ServeHTTP
+	case strings.HasPrefix(path, googleauth.Prefix+"/"):
+		return "google-oauth", s.googleOAuth.ServeHTTP
 	case strings.HasPrefix(path, "/_nylas/"):
-		s.Nylas.ServeHTTP(w, r)
+		return "nylas", s.Nylas.ServeHTTP
 	case strings.HasPrefix(path, "/_hooks/"):
-		s.Hooks.ServeHTTP(w, r)
+		return "hooks", s.Hooks.ServeHTTP
 	case strings.HasPrefix(path, "/_replay/"):
-		s.Replay.ServeHTTP(w, r)
+		return "replay", s.Replay.ServeHTTP
 	case strings.HasPrefix(path, "/_persona/"):
-		s.Webhooks.Persona.ServeHTTP(w, r)
+		return "persona", s.Webhooks.Persona.ServeHTTP
 	case strings.HasPrefix(path, "/_plaid/"):
-		s.Webhooks.Plaid.ServeHTTP(w, r)
+		return "plaid", s.Webhooks.Plaid.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
-		s.Stripe.ServeHTTP(w, r)
+		return "stripe", s.Stripe.ServeHTTP
 	case strings.HasPrefix(path, "/v3/"):
-		s.mail.ServeHTTP(w, r)
-	default:
-		s.s3API.ServeHTTP(w, r)
+		return "sendgrid", s.mail.ServeHTTP
 	}
+	return "s3", s.s3API.ServeHTTP
+}
+
+// s3Fallbacks are the buckets whose missing keys are read from their public
+// URL, with variables expanded from the env files and the shell.
+func (s *Server) s3Fallbacks() map[string]string {
+	lookup := func(name string) string {
+		if v := s.FileEnv[name]; v != "" {
+			return v
+		}
+		return os.Getenv(name)
+	}
+	out := map[string]string{}
+	for bucket, public := range s.Local.S3.Fallback {
+		b, okBucket := intercept.Expand(bucket, lookup)
+		u, okURL := intercept.Expand(public, lookup)
+		if !okBucket || !okURL {
+			logx.Warnf("s3", "s3.fallback.%s names a variable the env files don't set; it is off", bucket)
+			continue
+		}
+		out[b] = u
+	}
+	return out
+}
+
+func (s *Server) noteFallback(r *http.Request, bucket, key, url string, fetched bool) {
+	how := "redirected"
+	if fetched {
+		how = "fetched"
+	}
+	logx.Printf("s3", "%s/%s is not here; %s %s", bucket, key, how, url)
+	s.egress.add(EgressRecord{Decision: EgressFallback, Target: "s3 " + how, Host: hostOf(url), Method: r.Method, Path: "/" + key})
+}
+
+func hostOf(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Hostname()
+	}
+	return raw
 }
 
 // FunctionURL is the local URL of a function's function URL.

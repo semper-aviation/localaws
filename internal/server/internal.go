@@ -68,6 +68,10 @@ type Status struct {
 	Replay        []map[string]any  `json:"replay"`
 	Components    []string          `json:"components"`
 	Webhooks      map[string]string `json:"webhooks"`
+	// Egress is every host the intercepted processes contacted, and what
+	// became of it; Intercept is nil without an intercept section.
+	Egress    []EgressHost   `json:"egress"`
+	Intercept *InterceptInfo `json:"intercept,omitempty"`
 }
 
 // HookInfo is a catch-all hook and what it answers.
@@ -143,6 +147,8 @@ func (s *Server) status() Status {
 		Replay:        s.Replay.Services(),
 		Components:    s.components(),
 		Webhooks:      s.webhookFunctions(),
+		Egress:        s.egress.Hosts(),
+		Intercept:     s.interceptInfo(),
 	}
 }
 
@@ -183,6 +189,9 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/api/status":
 		writeJSON(w, http.StatusOK, s.status())
+
+	case path == "/api/egress":
+		s.serveEgress(w, r)
 
 	// --- invocations
 	case path == "/api/invocations":

@@ -1,0 +1,70 @@
+{
+ "Resources": {
+  "subnet1flowlogssandboxIAMRoleDefaultPolicy348FC74F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "logs:CreateLogStream",
+        "logs:DescribeLogStreams",
+        "logs:PutLogEvents"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "subnet1flowlogssandboxLogGroup6889E401",
+         "Arn"
+        ]
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "subnet1flowlogssandboxIAMRoleDefaultPolicy348FC74F",
+    "Roles": [
+     {
+      "Ref": "subnet1flowlogssandboxIAMRoleE16BFE75"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "networking-stack-sandbox/subnet-1-flow-logs-sandbox/IAMRole/DefaultPolicy/Resource"
+   }
+  },
+  "subnet2flowlogssandboxIAMRoleDefaultPolicy4DFA82CC": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "logs:CreateLogStream",
+        "logs:DescribeLogStreams",
+        "logs:PutLogEvents"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "subnet2flowlogssandboxLogGroup3ABCD88F",
+         "Arn"
+        ]
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "subnet2flowlogssandboxIAMRoleDefaultPolicy4DFA82CC",
+    "Roles": [
+     {
+      "Ref": "subnet2flowlogssandboxIAMRole1B95354E"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "networking-stack-sandbox/subnet-2-flow-logs-sandbox/IAMRole/DefaultPolicy/Resource"
+   }
+  }
+ }
+}

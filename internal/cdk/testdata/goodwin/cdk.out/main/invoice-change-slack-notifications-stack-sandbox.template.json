@@ -1,0 +1,168 @@
+{
+ "Resources": {
+  "LambdaExecutionRoleDefaultPolicy6D69732F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:project-lambda-sandbox-??????"
+      },
+      {
+       "Action": "rds-db:connect",
+       "Effect": "Allow",
+       "Resource": "arn:aws:rds-db:us-east-2:776188173690:dbuser:db-QB7ZKRPICIGG6AQZPZ3PMAO6CU/goodwinsandbox"
+      },
+      {
+       "Action": [
+        "sqs:ChangeMessageVisibility",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:GetQueueUrl",
+        "sqs:ReceiveMessage"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "GoodwinInvoiceChangeSlackNotificationsSandbox5F1DB488",
+         "Arn"
+        ]
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "LambdaExecutionRoleDefaultPolicy6D69732F",
+    "Roles": [
+     {
+      "Ref": "LambdaExecutionRoleD5C26073"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "invoice-change-slack-notifications-stack-sandbox/LambdaExecutionRole/DefaultPolicy/Resource"
+   }
+  },
+  "invoicechangeslacknotificationsFBCE10E0": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "x86_64"
+    ],
+    "Code": {
+     "ImageUri": {
+      "Fn::Sub": "776188173690.dkr.ecr.us-east-2.${AWS::URLSuffix}/cdk-hnb659fds-container-assets-776188173690-us-east-2:a55eed9c8c23ebc1ed175e7bdab49a70c28b4f51311f5dae313024f224a5976c"
+     }
+    },
+    "Description": "Consumes invoice change events from the standard queue and posts finance Slack notifications.",
+    "Environment": {
+     "Variables": {
+      "ENVIRONMENT": "sandbox",
+      "REGION": "us-east-2",
+      "SENTRY_DSN": "https://public@sentry.example/1",
+      "DD_SITE": "us5.datadoghq.com",
+      "DD_LOGS_ENABLED": "true",
+      "DD_ENV": "sandbox",
+      "DD_API_KEY": "",
+      "DD_LAMBDA_HANDLER": "apps/project-lambda/dist/stacks/invoiceChangeSlackNotifications/handler/index.handler"
+     }
+    },
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "FunctionName": "invoice-change-slack-notifications-sandbox",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "LogGroupF5B46931"
+     }
+    },
+    "MemorySize": 512,
+    "PackageType": "Image",
+    "Role": {
+     "Fn::GetAtt": [
+      "LambdaExecutionRoleD5C26073",
+      "Arn"
+     ]
+    },
+    "Timeout": 300,
+    "VpcConfig": {
+     "SecurityGroupIds": [
+      {
+       "Fn::ImportValue": "defaultSecurityGroupId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "rdsSecurityGroupId-sandbox"
+      }
+     ],
+     "SubnetIds": [
+      {
+       "Fn::ImportValue": "privateSubnet1East2aId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "privateSubnet2East2bId-sandbox"
+      }
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "invoice-change-slack-notifications-stack-sandbox/invoice-change-slack-notifications/Resource",
+    "aws:asset:path": "/g",
+    "aws:asset:dockerfile-path": "project-lambda.Dockerfile",
+    "aws:asset:property": "Code.ImageUri"
+   }
+  },
+  "invoicechangeslacknotificationsSqsEventSourceinvoicechangeslacknotificationsstacksandboxGoodwinInvoiceChangeSlackNotificationsSandboxB6BCA5E216EA3893": {
+   "Type": "AWS::Lambda::EventSourceMapping",
+   "Properties": {
+    "BatchSize": 10,
+    "EventSourceArn": {
+     "Fn::GetAtt": [
+      "GoodwinInvoiceChangeSlackNotificationsSandbox5F1DB488",
+      "Arn"
+     ]
+    },
+    "FunctionName": {
+     "Ref": "invoicechangeslacknotificationsFBCE10E0"
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "invoice-change-slack-notifications-stack-sandbox/invoice-change-slack-notifications/SqsEventSource:invoicechangeslacknotificationsstacksandboxGoodwinInvoiceChangeSlackNotificationsSandboxB6BCA5E2/Resource"
+   }
+  },
+  "GoodwinInvoiceChangeSlackNotificationsDlqSandbox73304A5C": {
+   "Type": "AWS::SQS::Queue",
+   "Properties": {
+    "MessageRetentionPeriod": 1209600,
+    "QueueName": "goodwin-invoice-change-slack-notifications-dlq-sandbox"
+   },
+   "Metadata": {
+    "aws:cdk:path": "invoice-change-slack-notifications-stack-sandbox/GoodwinInvoiceChangeSlackNotificationsDlqSandbox/Resource"
+   }
+  },
+  "GoodwinInvoiceChangeSlackNotificationsSandbox5F1DB488": {
+   "Type": "AWS::SQS::Queue",
+   "Properties": {
+    "MessageRetentionPeriod": 1209600,
+    "QueueName": "goodwin-invoice-change-slack-notifications-sandbox",
+    "RedrivePolicy": {
+     "deadLetterTargetArn": {
+      "Fn::GetAtt": [
+       "GoodwinInvoiceChangeSlackNotificationsDlqSandbox73304A5C",
+       "Arn"
+      ]
+     },
+     "maxReceiveCount": 4
+    },
+    "VisibilityTimeout": 1800
+   },
+   "Metadata": {
+    "aws:cdk:path": "invoice-change-slack-notifications-stack-sandbox/GoodwinInvoiceChangeSlackNotificationsSandbox/Resource"
+   }
+  }
+ }
+}

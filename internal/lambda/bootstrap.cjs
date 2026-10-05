@@ -47,12 +47,19 @@ const call = (method, suffix, body, headers = {}) =>
     req.end(body)
   })
 
+// The intercept preload, when loaded, reports what the handler sent out;
+// the environment may be frozen right after the answer, so that goes first.
+const flushEgress = () => {
+  const flush = globalThis[Symbol.for('localaws.intercept.flush')]
+  return typeof flush === 'function' ? flush() : Promise.resolve()
+}
+
 const post = (suffix, body, headers = {}) =>
-  call('POST', suffix, body, {
+  flushEgress().then(() => call('POST', suffix, body, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(body),
     ...headers,
-  })
+  }))
 
 const isErrorLike = value =>
   Boolean(value) &&

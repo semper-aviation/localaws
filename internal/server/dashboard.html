@@ -64,7 +64,7 @@
 <nav id="tabs"></nav>
 <main id="view"></main>
 <script>
-const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Replay', 'S3']
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Replay', 'S3', 'Egress']
 let kind = ''
 let hsType = ''
 let tab = location.hash.slice(1) || 'Invocations'
@@ -118,7 +118,7 @@ async function refresh() {
     document.getElementById('meta').textContent =
       `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
       (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
-    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3 }[tab]
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
     const html = render ? await render() : ''
     if (stale()) return
     // Rewriting unchanged markup would reload iframes and drop scroll and selection.
@@ -308,7 +308,7 @@ function hsSyncHTML(st) {
     <div class="toolbar" style="margin-top:8px"><button class="act" data-hssync="import">Import tables → HubSpot…</button>
       <button class="act" data-hssync="export">Export HubSpot → tables…</button></div>
     <h3>Tables</h3><div class="wrap"><table><tr><th>Table</th><th>Kind</th><th>Type</th><th>Direction</th></tr>${list(st.tables).map(t =>
-      `<tr><td>${t.problem ? '<span class="error">✗</span>' : '<span class="ok">✓</span>'} <code>${esc(t.table)}</code>${t.problem ? `<div class="error">${esc(t.problem)}</div>` : ''}</td>
+      `<tr><td>${t.problem ? '<span class="error">✗</span>' : t.direction === 'skipped' ? '<span class="muted">–</span>' : '<span class="ok">✓</span>'} <code>${esc(t.table)}</code>${t.problem ? `<div class="error">${esc(t.problem)}</div>` : t.reason ? `<div class="muted">${esc(t.reason)}</div>` : ''}</td>
        <td>${esc(t.kind)}</td><td>${esc(t.objectType)}</td><td>${esc(t.direction)}</td></tr>`).join('')}</table></div>
     <h3 style="margin-top:12px">Failing</h3>${failing.length ? `<div class="wrap"><table><tr><th>Direction</th><th>Item</th><th>Error</th><th>Attempts</th><th>Next try</th></tr>${failing.map(f =>
       `<tr><td>${esc(hsDirection(f.direction))}</td><td><code>${esc(f.key)}</code></td><td class="error">${esc(f.error)}</td><td>${f.attempts}</td><td>${time(f.nextRetry)}</td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing.</p>'}`
@@ -550,6 +550,22 @@ function replayTab() {
   return `<div class="wrap"><table><tr><th>Variable</th><th>Mode</th><th>Recordings</th><th>Upstream</th><th></th></tr>${rows.map(r => `<tr><td>${esc(r.var)}</td>
     <td><select data-mode="${esc(r.var)}">${modes.map(m => `<option ${m === r.mode ? 'selected' : ''}>${m}</option>`).join('')}</select></td>
     <td>${r.recordings}</td><td class="muted">${esc(r.upstream)}</td><td><button class="act" data-clearreplay="${esc(r.var)}">Clear</button></td></tr>`).join('')}</table></div>`
+}
+
+// Egress: every host the intercepted processes contacted, and what became
+// of the requests.
+function egressTab() {
+  const ic = status.intercept
+  let html = ic
+    ? `<p class="muted">${list(ic.hosts).length} host rule(s); AWS hosts ${ic.aws ? 'go to localaws' : 'are not routed'}; other hosts: <b>${esc(ic.unknown)}</b>. Start the app with <code>localaws run -- &lt;command&gt;</code>.</p>`
+    : '<p class="muted">No intercept section in localaws.json: only clients given localaws\'s URLs reach it.</p>'
+  const rows = list(status.egress)
+  if (!rows.length) return html + '<p class="muted">No outbound requests yet: functions, and commands started with <code>localaws run</code>, report theirs.</p>'
+  const tone = { local: 'ok', block: 'error', warn: 'running', allow: 'running', fallback: 'running' }
+  html += `<div class="wrap"><table><tr><th>When</th><th>Decision</th><th>Target</th><th>Host</th><th>Count</th><th>Last request</th><th>By</th></tr>${rows.map(h => `<tr>
+    <td class="muted">${esc(new Date(h.last).toLocaleTimeString())}</td><td class="${tone[h.decision] || ''}">${esc(h.decision)}</td><td>${esc(h.target || '-')}</td>
+    <td>${esc(h.host)}</td><td>${h.count}</td><td class="muted">${esc(h.method)} ${esc(h.path)}</td><td class="muted">${esc(list(h.processes).join(', '))}</td></tr>`).join('')}</table></div>`
+  return html
 }
 
 async function s3() {

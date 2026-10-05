@@ -1,0 +1,145 @@
+{
+ "Resources": {
+  "LambdaExecutionRoleDefaultPolicy6D69732F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:project-lambda-sandbox-??????"
+      },
+      {
+       "Action": "rds-db:connect",
+       "Effect": "Allow",
+       "Resource": "arn:aws:rds-db:us-east-2:776188173690:dbuser:db-QB7ZKRPICIGG6AQZPZ3PMAO6CU/goodwinsandbox"
+      },
+      {
+       "Action": [
+        "s3:Abort*",
+        "s3:DeleteObject*",
+        "s3:GetBucket*",
+        "s3:GetObject*",
+        "s3:List*",
+        "s3:PutObject",
+        "s3:PutObjectLegalHold",
+        "s3:PutObjectRetention",
+        "s3:PutObjectTagging",
+        "s3:PutObjectVersionTagging"
+       ],
+       "Effect": "Allow",
+       "Resource": [
+        "arn:aws:s3:::goodwin-file-transfer-prod-776188173690",
+        "arn:aws:s3:::goodwin-file-transfer-prod-776188173690/*"
+       ]
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "LambdaExecutionRoleDefaultPolicy6D69732F",
+    "Roles": [
+     {
+      "Ref": "LambdaExecutionRoleD5C26073"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "aa-rewards-posting-stack-sandbox/LambdaExecutionRole/DefaultPolicy/Resource"
+   }
+  },
+  "aarewardsposting9A6EC694": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "x86_64"
+    ],
+    "Code": {
+     "ImageUri": {
+      "Fn::Sub": "776188173690.dkr.ecr.us-east-2.${AWS::URLSuffix}/cdk-hnb659fds-container-assets-776188173690-us-east-2:a55eed9c8c23ebc1ed175e7bdab49a70c28b4f51311f5dae313024f224a5976c"
+     }
+    },
+    "Description": "Daily AA rewards posting file generation",
+    "Environment": {
+     "Variables": {
+      "ENVIRONMENT": "sandbox",
+      "REGION": "us-east-2",
+      "SENTRY_DSN": "https://public@sentry.example/1",
+      "DD_SITE": "us5.datadoghq.com",
+      "DD_LOGS_ENABLED": "true",
+      "DD_ENV": "sandbox",
+      "DD_API_KEY": "",
+      "DD_LAMBDA_HANDLER": "apps/project-lambda/dist/stacks/aaRewardsPosting/handler/index.handler",
+      "AA_REWARDS_FILE_TRANSFER_BUCKET": "goodwin-file-transfer-prod-776188173690"
+     }
+    },
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "FunctionName": "aa-rewards-posting-sandbox",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "LogGroupF5B46931"
+     }
+    },
+    "MemorySize": 512,
+    "PackageType": "Image",
+    "Role": {
+     "Fn::GetAtt": [
+      "LambdaExecutionRoleD5C26073",
+      "Arn"
+     ]
+    },
+    "Timeout": 300,
+    "VpcConfig": {
+     "SecurityGroupIds": [
+      {
+       "Fn::ImportValue": "defaultSecurityGroupId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "rdsSecurityGroupId-sandbox"
+      }
+     ],
+     "SubnetIds": [
+      {
+       "Fn::ImportValue": "privateSubnet1East2aId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "privateSubnet2East2bId-sandbox"
+      }
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "aa-rewards-posting-stack-sandbox/aa-rewards-posting/Resource",
+    "aws:asset:path": "/g",
+    "aws:asset:dockerfile-path": "project-lambda.Dockerfile",
+    "aws:asset:property": "Code.ImageUri"
+   }
+  },
+  "aarewardspostingRulesandboxC98402E3": {
+   "Type": "AWS::Events::Rule",
+   "Properties": {
+    "ScheduleExpression": "cron(0 6 * * ? *)",
+    "State": "ENABLED",
+    "Targets": [
+     {
+      "Arn": {
+       "Fn::GetAtt": [
+        "aarewardsposting9A6EC694",
+        "Arn"
+       ]
+      },
+      "Id": "Target0"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "aa-rewards-posting-stack-sandbox/aa-rewards-posting-Rule-sandbox/Resource"
+   }
+  }
+ }
+}

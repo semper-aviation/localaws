@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bufio"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/xml"
@@ -31,6 +32,32 @@ type API struct {
 	Account     string
 	EventBridge map[string]bool
 	Notify      Notifier
+	// Fallback maps a bucket to its public URL: a GET or HEAD of a key the
+	// bucket lacks here is sent there (redirected for a browser, fetched for
+	// server code). Writes never are.
+	Fallback map[string]string
+	// OnFallback is told about each read sent to a public URL.
+	OnFallback func(r *http.Request, bucket, key, url string, fetched bool)
+	// Client fetches fallbacks for server code (a 30-second client if nil).
+	Client *http.Client
+}
+
+type serverSideKey struct{}
+
+// MarkServerSide flags a request that server code sent (the intercept
+// preload routed it here), so a fallback is fetched rather than redirected.
+func MarkServerSide(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), serverSideKey{}, true))
+}
+
+// serverSide reports a request a browser did not send: one the preload
+// routed here, or one an SDK signed. Neither follows a redirect to another
+// host.
+func serverSide(r *http.Request) bool {
+	if marked, _ := r.Context().Value(serverSideKey{}).(bool); marked {
+		return true
+	}
+	return strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256")
 }
 
 type s3Error struct {
@@ -82,6 +109,9 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// stored HTML or SVG file must not be sniffed or run script there.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
+	if a.cors(w, r) {
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	rawBucket, rawKey, hasKey := strings.Cut(rest, "/")
 	bucket, _ := url.PathUnescape(rawBucket)
@@ -117,6 +147,30 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = xml.NewEncoder(w).Encode(err)
 		}
 	}
+}
+
+// cors lets a local web app (a page on localhost:3000, say) read objects
+// with fetch and upload with presigned URLs; the server refuses any other
+// origin before a request gets here. It answers a preflight itself.
+func (a *API) cors(w http.ResponseWriter, r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Add("Vary", "Origin")
+	h.Set("Access-Control-Expose-Headers", "ETag, Content-Length, Content-Range, Content-Type, Last-Modified, x-amz-request-id, x-amz-version-id")
+	if r.Method != http.MethodOptions || r.Header.Get("Access-Control-Request-Method") == "" {
+		return false
+	}
+	h.Set("Access-Control-Allow-Methods", "GET, HEAD, PUT, POST, DELETE")
+	if requested := r.Header.Get("Access-Control-Request-Headers"); requested != "" {
+		h.Set("Access-Control-Allow-Headers", requested)
+	}
+	h.Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusOK)
+	return true
 }
 
 func (a *API) listBuckets(w http.ResponseWriter, r *http.Request) *s3Error {
@@ -498,6 +552,11 @@ func ifNoneMatchAny(r *http.Request) bool {
 func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key string, query url.Values) *s3Error {
 	meta, file, err := a.Store.Open(bucket, key)
 	if err != nil {
+		if public, ok := a.Fallback[bucket]; ok {
+			if a.fallback(w, r, bucket, key, public) {
+				return nil
+			}
+		}
 		if errors.Is(err, errNoSuchBucket) {
 			return newErr(http.StatusNotFound, "NoSuchBucket", msgNoSuchBucket)
 		}
@@ -574,6 +633,64 @@ func (a *API) getObject(w http.ResponseWriter, r *http.Request, bucket, key stri
 	}
 	_, _ = io.CopyN(w, file, length)
 	return nil
+}
+
+// fallbackHeaders are what a fetched fallback passes on.
+var fallbackHeaders = []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-Encoding", "Content-Disposition", "Cache-Control", "ETag", "Last-Modified", "Expires"}
+
+// fallback sends a read of a missing key to the bucket's public URL: a
+// redirect for a browser, the object itself for server code. It reports
+// false when it could not, and the read fails as a missing key.
+func (a *API) fallback(w http.ResponseWriter, r *http.Request, bucket, key, public string) bool {
+	segments := strings.Split(key, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	target := strings.TrimSuffix(public, "/") + "/" + strings.Join(segments, "/")
+	if !serverSide(r) {
+		if a.OnFallback != nil {
+			a.OnFallback(r, bucket, key, target, false)
+		}
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+		return true
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
+	if err != nil {
+		return false
+	}
+	for _, h := range []string{"Range", "If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since"} {
+		if v := r.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+	client := a.Client
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		logx.Warnf("s3", "fetching %s for %s/%s: %v", target, bucket, key, err)
+		return false
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusForbidden {
+		// A public bucket answers 403 for a key it lacks too.
+		return false
+	}
+	if a.OnFallback != nil {
+		a.OnFallback(r, bucket, key, target, true)
+	}
+	for _, h := range fallbackHeaders {
+		if v := res.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
+	}
+	w.WriteHeader(res.StatusCode)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, res.Body)
+	}
+	return true
 }
 
 // preconditions evaluates the conditional headers in RFC 7232's order,

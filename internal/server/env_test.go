@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -98,6 +99,46 @@ func TestFunctionEnv(t *testing.T) {
 			t.Errorf("stack TZ = %q", tz)
 		}
 	})
+}
+
+func TestGoogleServiceAccountMarkers(t *testing.T) {
+	str := func(s string) *string { return &s }
+	s, err := newTestServer(t, func(local *config.Local) {
+		local.FunctionEnv = map[string]*string{
+			"FIREBASE_PROJECT_ID":    str("localaws:google-project-id"),
+			"FIREBASE_CLIENT_EMAIL":  str("localaws:google-client-email"),
+			"FIREBASE_PRIVATE_KEY":   str("localaws:google-private-key"),
+			"FIREBASE_KEY_ONE_LINE":  str("localaws:google-private-key-escaped"),
+			"GOOGLE_SERVICE_ACCOUNT": str("localaws:google-service-account"),
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := guard.EnvMap(s.functionEnv("fn", nil))
+	if env["FIREBASE_PROJECT_ID"] != "localaws" || env["FIREBASE_CLIENT_EMAIL"] != "localaws@localaws.iam.gserviceaccount.com" {
+		t.Fatalf("project %q, email %q", env["FIREBASE_PROJECT_ID"], env["FIREBASE_CLIENT_EMAIL"])
+	}
+	key := env["FIREBASE_PRIVATE_KEY"]
+	if !strings.HasPrefix(key, "-----BEGIN PRIVATE KEY-----\n") || !strings.HasSuffix(key, "-----END PRIVATE KEY-----\n") {
+		t.Fatalf("private key %q", key)
+	}
+	if oneLine := env["FIREBASE_KEY_ONE_LINE"]; strings.Contains(oneLine, "\n") || strings.ReplaceAll(oneLine, `\n`, "\n") != key {
+		t.Fatalf("escaped key %q", oneLine)
+	}
+	var file map[string]string
+	if err := json.Unmarshal([]byte(env["GOOGLE_SERVICE_ACCOUNT"]), &file); err != nil || file["private_key"] != key || file["client_email"] != env["FIREBASE_CLIENT_EMAIL"] {
+		t.Fatalf("service account %v (%v)", file, err)
+	}
+	// The same account after a restart, so a warm function's token stays good.
+	again, err := New(s.Local, &config.Manifest{SchemaVersion: 1, Environment: "sandbox"}, Options{NoPostgres: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(again.Lambda.Shutdown)
+	if again.expand("localaws:google-private-key") != key {
+		t.Fatal("a new key after a restart")
+	}
 }
 
 func TestMissingDefaults(t *testing.T) {

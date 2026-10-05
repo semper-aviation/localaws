@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -16,9 +20,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/semper-aviation/localaws/internal/config"
 	"github.com/semper-aviation/localaws/internal/logx"
+	"github.com/semper-aviation/localaws/internal/server"
 )
 
 func TestMain(m *testing.M) {
@@ -170,6 +176,81 @@ func TestCommandsRefuseToChangeAnotherCheckoutsServer(t *testing.T) {
 			t.Fatalf("%d resets sent, want 1", n)
 		}
 	})
+}
+
+func TestRunCommand(t *testing.T) {
+	dataDir := t.TempDir()
+	repo := t.TempDir()
+	writeFiles(t, repo, map[string]string{".env.local": "ORDERS_QUEUE_URL=https://sqs.us-east-2.amazonaws.com/123456789012/orders\nSTRIPE_API_KEY=\n"})
+	local := &config.Local{
+		Port: 4566, AccountID: "000000000000", DataDir: dataDir, RepoRoot: repo, EnvFiles: []string{".env.local"}, AppEnvFile: ".env.local",
+		AWSCredentials: "dummy",
+		QueueURLEnv:    map[string]string{"ORDERS_QUEUE_URL": "orders"},
+		EnvDefaults:    map[string]string{"STRIPE_API_KEY": "sk_test_localaws"},
+		Intercept:      &config.Intercept{Unknown: "block", Hosts: map[string]string{"api.stripe.com": "stripe"}},
+	}
+	ours := map[string]string{"GET /_localaws/api/status": `{"dataDir": ` + strconvQuote(dataDir) + `}`}
+
+	t.Run("refuses when localaws is not running", func(t *testing.T) {
+		err := runCommand(local, &client{base: stoppedURL(t), dataDir: dataDir}, []string{"true"})
+		if err == nil || !strings.Contains(err.Error(), "localaws is not running") || !strings.Contains(err.Error(), "localaws serve") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("refuses another checkout's server", func(t *testing.T) {
+		f := newFakeServer(t, map[string]string{"GET /_localaws/api/status": `{"dataDir": "/other/checkout/.data"}`})
+		err := runCommand(local, &client{base: f.URL, dataDir: dataDir}, []string{"true"})
+		if err == nil || !strings.Contains(err.Error(), "belongs to another checkout") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("exits with the command's status", func(t *testing.T) {
+		f := newFakeServer(t, ours)
+		err := runCommand(local, &client{base: f.URL, dataDir: dataDir}, []string{"--", "sh", "-c", "exit 3"})
+		var code exitCode
+		if !errors.As(err, &code) || code != 3 {
+			t.Fatalf("err = %v, want exit status 3", err)
+		}
+	})
+	t.Run("gives the command localaws's variables and the preload", func(t *testing.T) {
+		f := newFakeServer(t, ours)
+		out := filepath.Join(t.TempDir(), "env")
+		t.Setenv("NODE_OPTIONS", "--enable-source-maps")
+		t.Setenv("AWS_PROFILE", "prod")
+		script := `printf '%s\n' "$NODE_OPTIONS" "$ORDERS_QUEUE_URL" "$STRIPE_API_KEY" "$AWS_ACCESS_KEY_ID" "${AWS_PROFILE-unset}" "$LOCALAWS_INTERCEPT" > ` + out
+		if err := runCommand(local, &client{base: f.URL, dataDir: dataDir}, []string{"sh", "-c", script}); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(out)
+		lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+		preload := filepath.Join(dataDir, "runtime", "intercept.cjs")
+		want := []string{"--enable-source-maps --require " + preload, "http://127.0.0.1:4566/000000000000/orders", "sk_test_localaws", "localaws", "unset"}
+		if len(lines) != 6 || !reflect.DeepEqual(lines[:5], want) {
+			t.Fatalf("env %q, want %q", lines, want)
+		}
+		var cfg struct {
+			Unknown string             `json:"unknown"`
+			Process string             `json:"process"`
+			Env     map[string]*string `json:"env"`
+		}
+		if err := json.Unmarshal([]byte(lines[5]), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Unknown != "block" || !strings.HasPrefix(cfg.Process, "sh -c") || cfg.Env["ORDERS_QUEUE_URL"] == nil || *cfg.Env["ORDERS_QUEUE_URL"] != want[1] {
+			t.Fatalf("intercept settings %+v", cfg)
+		}
+		if p, ok := cfg.Env["AWS_PROFILE"]; !ok || p != nil {
+			t.Fatal("AWS_PROFILE is not unset after dotenv")
+		}
+		if _, err := os.Stat(preload); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func strconvQuote(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
 }
 
 func TestRerunAndScheduleRunFailWhenTheFunctionFails(t *testing.T) {
@@ -346,6 +427,31 @@ func TestDoctor(t *testing.T) {
 		}
 	})
 
+	t.Run("the hosts the code reached or was refused are reported", func(t *testing.T) {
+		local, manifest := doctorProject(t, `{`+base+`, "envFiles": [".env"], "appEnvFile": ".env", "intercept": {"unknown": "warn", "hosts": {"api.stripe.com": "stripe"}}}`, map[string]string{
+			".env": "ORDERS_QUEUE_URL=https://sqs.us-east-2.amazonaws.com/123456789012/orders\n",
+		})
+		f := newFakeServer(t, map[string]string{"GET /_localaws/api/status": `{"baseUrl": "http://127.0.0.1:4671", "dataDir": ` + strconvQuote(local.DataDir) + `, "egress": [
+			{"host": "api.stripe.com", "decision": "local", "target": "stripe", "count": 4, "processes": ["yarn start"]},
+			{"host": "api.segment.io", "decision": "warn", "target": "unknown", "count": 2, "processes": ["yarn start"]},
+			{"host": "evil.example", "decision": "block", "target": "block", "count": 1, "processes": ["etl-sandbox"]}]}`})
+		out := runDoctorText(t, local, manifest, f.URL)
+		for _, want := range []string{
+			"1 host rule(s) route requests to localaws; AWS hosts go to localaws; other hosts: warn",
+			"reached the real network, not mapped in intercept.hosts: api.segment.io (2×, yarn start)",
+			"blocked (the code got a connection error): evil.example (1×, etl-sandbox)",
+			"start the app with `localaws run -- <command>`",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output lacks %q:\n%s", want, out)
+			}
+		}
+		// Routed by host, a real queue URL is fine.
+		if strings.Contains(out, "real SQS queue URL") || strings.Contains(out, "does not point at localaws") {
+			t.Errorf("doctor still asks for env-file changes:\n%s", out)
+		}
+	})
+
 	t.Run("a handler without an export does not crash it", func(t *testing.T) {
 		local, manifest := doctorProject(t, `{`+base+`}`, map[string]string{
 			"manifest.json": `{"schemaVersion": 1, "environment": "sandbox", "functions": [{"name": "fn-sandbox", "handler": "index"}]}`,
@@ -414,6 +520,127 @@ func TestDoctor(t *testing.T) {
 			t.Fatalf("doctor output:\n%s", out)
 		}
 	})
+}
+
+func TestManifestFromSynth(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"localaws.json": `{"repoRoot": ".", "dataDir": ".data", "port": 4672, "doctor": {"manifestSources": ["infra"]},
+			"manifest": {"synth": {"command": "cp fixture/app.template.json {out}/", "handlerEnv": "H"}}}`,
+		"infra/app.ts": "new App()",
+		"fixture/app.template.json": `{"Resources": {"F": {"Type": "AWS::Lambda::Function",
+			"Properties": {"FunctionName": "fn-sandbox", "Environment": {"Variables": {"H": "dist/fn.handler"}}}}}}`,
+		"dist/fn.js": `exports.handler = async () => ({})`,
+	})
+	local, err := config.LoadLocal(filepath.Join(dir, "localaws.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doctorSays := func() string {
+		manifest, err := config.LoadManifest(local)
+		if errors.Is(err, config.ErrManifestNotBuilt) {
+			manifest = &config.Manifest{SchemaVersion: config.ManifestSchemaVersion}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return runDoctorText(t, local, manifest, stoppedURL(t))
+	}
+
+	if out := doctorSays(); !strings.Contains(out, "the manifest has not been built from the CDK synth yet") {
+		t.Fatalf("doctor before a build:\n%s", out)
+	}
+	if err := manifestCommand(local, nil); err != nil {
+		t.Fatal(err)
+	}
+	if out := doctorSays(); !strings.Contains(out, "manifest built from the CDK synth") || !strings.Contains(out, "all 1 handlers are built") {
+		t.Fatalf("doctor after a build:\n%s", out)
+	}
+	later := time.Now().Add(time.Hour)
+	_ = os.Chtimes(filepath.Join(dir, "infra", "app.ts"), later, later)
+	if out := doctorSays(); !strings.Contains(out, "the infrastructure code changed since the manifest was built") {
+		t.Fatalf("doctor after editing the stacks:\n%s", out)
+	}
+
+	// serve rebuilds a stale manifest; when that fails it serves the last
+	// one rather than nothing, and with none it cannot start.
+	local.Manifest.Synth.Command = "echo 'synth broke' >&2; exit 1"
+	if err := refreshManifest(local); err != nil {
+		t.Fatalf("a failed rebuild with a manifest to fall back on: %v", err)
+	}
+	if _, err := config.LoadManifest(local); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(local.Manifest.Path)
+	if err := refreshManifest(local); err == nil || !strings.Contains(err.Error(), "synth broke") {
+		t.Fatalf("a failed first build: %v", err)
+	}
+}
+
+// A manifest built from the synth runs its functions as a file's do: with
+// the intercept preload, so they reach the fakes by their real hosts.
+func TestASynthManifestsFunctionsGetTheInterceptPreload(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"localaws.json": fmt.Sprintf(`{"repoRoot": ".", "dataDir": ".data", "port": %d,
+			"manifest": {"synth": {"command": "cp fixture/app.template.json {out}/", "handlerEnv": "H"}},
+			"intercept": {"unknown": "block", "hosts": {"api.sendgrid.com": "sendgrid"}}}`, ln.Addr().(*net.TCPAddr).Port),
+		"fixture/app.template.json": `{"Resources": {"F": {"Type": "AWS::Lambda::Function",
+			"Properties": {"FunctionName": "mailer-sandbox", "Timeout": 20, "Environment": {"Variables": {"H": "dist/mailer.handler"}}}}}}`,
+		"dist/mailer.js": `exports.handler = async () => {
+			const loaded = Boolean(globalThis[Symbol.for('localaws.intercept.loaded')])
+			const res = await fetch('https://api.sendgrid.com/v3/mail/send', { method: 'POST',
+				headers: { authorization: 'Bearer SG.x', 'content-type': 'application/json' },
+				body: JSON.stringify({ personalizations: [{ to: [{ email: 'a@example.test' }] }], from: { email: 'b@example.test' }, subject: 's', content: [{ type: 'text/plain', value: 'v' }] }) })
+			return { loaded, status: res.status }
+		}`,
+	})
+	local, err := config.LoadLocal(filepath.Join(dir, "localaws.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As serve starts: build the manifest, then load it.
+	if err := refreshManifest(local); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := config.LoadManifest(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New(local, manifest, server.Options{NoPostgres: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: s}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		s.Lambda.Shutdown()
+		s.State.Close()
+	})
+	res, err := s.Lambda.Invoke(context.Background(), "mailer-sandbox", []byte(`{}`), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Loaded bool
+		Status int
+	}
+	if err := json.Unmarshal(res.Payload, &got); err != nil || res.Failed() {
+		t.Fatalf("%v %s %s %v", err, res.Payload, res.ErrorMessage, res.Logs)
+	}
+	if !got.Loaded || got.Status != 202 {
+		t.Fatalf("the synth manifest's function: %+v, want the preload loaded and the mail accepted", got)
+	}
+	if n := len(s.Outbox.List("mail", 0)); n != 1 {
+		t.Fatalf("%d mails caught", n)
+	}
 }
 
 func TestHubSpotEditCommands(t *testing.T) {

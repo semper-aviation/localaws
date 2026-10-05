@@ -508,6 +508,23 @@ func TestAPISuccess(t *testing.T) {
 		"Population": map[string]any{"DataType": "Number", "StringValue": "1250800"},
 	}
 
+	t.Run("a queue URL in AWS's own forms names the local queue", func(t *testing.T) {
+		// The intercept preload sends these here unchanged.
+		for _, real := range []string{
+			"https://sqs.us-east-2.amazonaws.com/123456789012/q",
+			"https://us-east-2.queue.amazonaws.com/987654321098/q",
+			"https://queue.amazonaws.com/123456789012/q/",
+		} {
+			api := newAPI()
+			if status, sent := call(t, api, "SendMessage", map[string]any{"QueueUrl": real, "MessageBody": body}); status != http.StatusOK {
+				t.Fatalf("%s: %d %v", real, status, sent)
+			}
+			if msgs, _ := api.Engine.Peek("q", 10); len(msgs) != 1 {
+				t.Fatalf("%s: q has %d messages", real, len(msgs))
+			}
+		}
+	})
+
 	t.Run("SendMessage and ReceiveMessage answer the fields and digests the SDK checks", func(t *testing.T) {
 		api := newAPI()
 		status, sent := call(t, api, "SendMessage", map[string]any{"QueueUrl": url, "MessageBody": body, "MessageAttributes": attributes})

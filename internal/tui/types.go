@@ -22,6 +22,7 @@ type serverStatus struct {
 	Replay       []replayService   `json:"replay"`
 	Components   []string          `json:"components"`
 	Webhooks     map[string]string `json:"webhooks"`
+	Egress       []egressHost      `json:"egress"`
 }
 
 // functionInfo is a Lambda function and what invokes it.

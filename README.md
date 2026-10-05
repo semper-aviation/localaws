@@ -19,7 +19,8 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **SendGrid** | Mail is caught once it passes the checks SendGrid documents: a `to` in every personalization and no address twice in one, at most 1,000 recipients, a subject unless there is a template, non-empty content with `text/plain` before `text/html`, at most 10 unique ASCII categories, `send_at` no more than 72 hours ahead, not both `reply_to` and `reply_to_list`, base64 attachments with a filename, and 30MB in all. Custom args keep their JSON types, as the live API does (its docs say strings only), and `localaws webhook sendgrid` reports each recipient with its own personalization's args and the fields SendGrid gives that event type. Email validation answers Invalid for a malformed address, a local part starting `invalid` or an `.invalid` domain, and Risky for a local part starting `risky`. |
 | **Slack** | `chat.postMessage` (refusing blocks over Block Kit's limits and more than 100 attachments, and truncating text over 40,000 characters as Slack does) and `files.uploadV2` are caught; `conversations.list` pages through the configured channels plus every channel the code posts to. `slack.strict` answers `channel_not_found` for others. Uploads not completed within an hour are dropped. |
 | **Twilio** | SMS is caught: a Messaging Service send with no `From` starts `accepted` (otherwise `queued`), a `To` Twilio can't route fails with 21211, and a body over 1,600 characters with 21617. Twilio's test `To` numbers fail as documented: +15005550001 (21211), +15005550002 (21612), +15005550003 (21408), +15005550004 (21610, unsubscribed) and +15005550009 (21614). Each message gets the status callbacks Twilio sends: `queued` (Messaging Service sends only), `sent`, `delivered`. Lookup v2 normalises and validates numbers for the US and Canada (and the rest of +1), GB, IE, FR, DE, ES, IT, NL, CH, AU, NZ, MX, BR, JP, IN, ZA and AE, national (with `CountryCode`) or E.164; other countries answer `INVALID_COUNTRY_CODE`. Status callbacks go to a message's own `StatusCallback` when it has one. |
-| **Push notifications** | Firebase Cloud Messaging sends are caught. More than 500 tokens or a data value that is not a string fails the whole call, as the Admin SDK does; a reserved data key (`from`, `message_type`, `google.*`, `gcm.notification.*`) fails every token. A token starting with `invalid` fails like an expired one; `invalid-argument`, `mismatched`, `internal-error` or `unavailable` give those FCM errors. |
+| **Push notifications** | Firebase Cloud Messaging sends are caught, one outbox item per message. FCM's HTTP v1 API (`POST /_push/v1/projects/{project}/messages:send`, over HTTP/1.1 or HTTP/2) is what firebase-admin calls, with a Bearer token from the Google OAuth fake below: it sends to a `token`, `topic` or `condition` and answers `{name}`, or FCM's error envelope with its `FcmError` detail, which the SDK turns into its own error codes. As FCM does, it refuses (400 `INVALID_ARGUMENT`) a message with no target or more than one, a field the API doesn't have, a data value that is not a string, or a reserved data key (`from`, `message_type`, `google.*`, `gcm.notification.*`); `validate_only` checks a message without catching it. A token starting with `invalid` fails like an expired one (404 `UNREGISTERED`); `invalid-argument`, `mismatched`, `internal-error`, `unavailable` or `quota-exceeded` give `INVALID_ARGUMENT`, `SENDER_ID_MISMATCH`, `INTERNAL`, `UNAVAILABLE` (which the Admin SDK retries) or `QUOTA_EXCEEDED`. `POST /_push/send-multicast` still takes a whole MulticastMessage and answers what `sendEachForMulticast` returns: more than 500 tokens or a data value that is not a string fails the whole call, as the Admin SDK does, and a reserved data key fails every token. |
+| **Google OAuth** | Google's token endpoint (`POST /_google-oauth/token`, also at `/o/oauth2/token` and `/oauth2/v4/token`, the paths the SDKs use on `accounts.google.com` and `www.googleapis.com`). A JWT bearer grant signed by localaws's dummy service account (see the `localaws:google-*` [markers](#function-environments)) gets an access token (`expires_in` 3599), or an ID token for a `target_audience`; the assertion is checked as Google checks it (RS256 signature, `aud`, `iat` and `exp` within an hour) and refused with `invalid_grant` or `invalid_scope`. Any other request, such as a real service account's assertion or a user's refresh token, is passed on unchanged to Google's own endpoint, so real credentials keep working. |
 | **Nylas** | The Nylas v3 Email API for mail you compose: grants, folders, messages, threads and attachments, in Nylas's `{request_id, data, next_cursor}` envelopes, with its `{request_id, error: {type, message}}` errors (401 without a Bearer key, `grant.not_found`, `api.not_found_error`). Composing an email stores it and sends the signed `message.created` a real arrival would; see [Inbound email](#inbound-email-nylas). |
 | **Stripe** | PaymentIntents: create, update (the fields Stripe documents; an unknown parameter fails), confirm, capture (in full or in part), cancel, refusing what Stripe refuses (empty parameters; an amount that is fractional, under $0.50 or over eight digits; a value outside an enumeration; `return_url` without `confirm=true` or not a URL; confirming with no payment method; capturing more than is held) and replaying requests that repeat an `Idempotency-Key` (a repeat while the first still runs gets 409). With no `capture_method` an intent captures asynchronously, Stripe's default. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then and the request that caused it; canceling a hold refunds its charge. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error, as do Stripe's own test payment methods such as `pm_card_visa_chargeDeclined`; one containing `3ds` requires authentication, and one containing `processing` stays `processing` (a bank debit, with a pending charge) until the Events tab settles it. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. Refunds, disputes, a bank's answer and an expired hold come from the Events tab. |
 | **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. Records can be edited by hand ([Editing HubSpot by hand](#editing-hubspot-by-hand)), and `hubspot.sync` keeps the fake and the database's mirror tables in step both ways, as StackSync does ([HubSpot and the database](#hubspot-and-the-database)). |
@@ -56,15 +57,19 @@ Docker image.
   directory), as `localaws.json` or `tools/localaws/localaws.json`;
   `--config <path>` (or `--config=<path>`) overrides that.
 - **A manifest**: the functions, queues, event source mappings, rules and
-  buckets, generated from the project's infrastructure code. See
-  [MANIFEST.md](MANIFEST.md).
+  buckets. A CDK project can let localaws build it from the synth
+  (`manifest.synth`); otherwise the project generates it from its
+  infrastructure code. See [MANIFEST.md](MANIFEST.md).
 - **Built handlers**: localaws runs compiled JavaScript; it does not build
   anything.
-- **Base-URL overrides** in the code for each non-AWS service it should fake.
-  The AWS SDK already reads `AWS_ENDPOINT_URL_<SERVICE>`. For the others,
-  add an override where each client is built: an environment variable that,
-  when set, replaces the service's base URL. Then list those variables under
-  `serviceUrlEnv`.
+- **Nothing in the code**, with an `intercept` section: functions, and the
+  app started with `localaws run`, have their outbound requests routed to the
+  fakes by host name (see [Running your app under
+  localaws](#running-your-app-under-localaws-no-code-changes)). Without it,
+  the code needs a base-URL override for each non-AWS service it should
+  fake: an environment variable that, when set, replaces the service's base
+  URL, listed under `serviceUrlEnv` (the AWS SDK already reads
+  `AWS_ENDPOINT_URL_<SERVICE>`).
 
 [examples/](examples/) has a minimal config and manifest.
 
@@ -73,7 +78,9 @@ Docker image.
 ```bash
 localaws serve [--schedules] [--no-postgres]   # start it (foreground)
 localaws env                                   # lines for the app's env file
+localaws run -- <command>                      # or: run the app with them, no env-file or code changes
 localaws doctor                                # check builds, env files, server, database
+localaws manifest [--refresh]                  # build the manifest from the CDK synth now
 ```
 
 `localaws env` prints:
@@ -84,13 +91,14 @@ localaws doctor                                # check builds, env files, server
 - placeholders for keys the env files leave empty
 
 Add those lines to the app's env file and restart the app; remove them to
-talk to the real services again.
+talk to the real services again. Or start the app with `localaws run`,
+which gives it the same variables without touching the env file.
 
 There are three ways in, all backed by the same API:
 - **`localaws tui`:** a terminal UI with invocations and their logs,
   functions, queues, schedules, the outbox, the Nylas inbox, HubSpot (with
   its sync), Stripe, the external events you can simulate, scenarios,
-  recordings and hooks. Keys `1`–`9` and `0` pick the first ten tabs (Events
+  recordings, hooks and the hosts intercepted processes reached (Egress). Keys `1`–`9` and `0` pick the first ten tabs (Events
   is `9`, Scenarios `0`); tab and the arrow keys reach every tab; `?` lists
   the keys that work where you are.
 - **The dashboard:** <http://127.0.0.1:4566/_localaws/>.
@@ -259,6 +267,150 @@ signed like the others. The API behind the three is `GET /_localaws/api/events`
 `POST /_localaws/api/events/send` with `{"provider", "action", "fields"}`; a
 scenario's `webhook` step takes the same request.
 
+## Running your app under localaws (no code changes)
+
+```bash
+localaws serve                       # in one terminal
+localaws run -- yarn api:start:watch # in another: the app, as you start it now
+```
+
+`localaws run [--] <command…>` starts the command with every variable
+`localaws env` prints, dummy AWS credentials (unless `awsCredentials` is
+`"inherit"`), and `NODE_OPTIONS` extended with `--require
+<dataDir>/runtime/intercept.cjs`, so every Node process it starts (yarn, a
+watcher and the app it restarts) loads the intercept preload. Its output and
+input are the command's, Ctrl-C and `kill` reach it, and `localaws run` exits
+with its status. It refuses to start while localaws is not running, or when
+the localaws on the port belongs to another checkout. Nothing needs adding to
+the app's env file: `localaws run` replaces appending `localaws env` to it.
+
+### Intercept
+
+With an `intercept` section, the preload routes the process's outbound HTTP
+by host name: `http`/`https` `request` and `get`, `fetch`, and `http2.connect`
+(ES module imports included). A host mapped to a fake goes to that fake over
+plain HTTP on localaws (HTTP/2 without TLS for `http2`), whatever agent,
+TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
+
+```jsonc
+"intercept": {
+  "unknown": "warn",                       // allow | warn (the default) | block
+  "hosts": {
+    "api.sendgrid.com": "sendgrid",
+    "*.twilio.com": "twilio",              // api., lookups., with an edge and region too
+    "hooks.zapier.com": "hook:zapier",     // a hook in hooks or hookUrlEnv
+    "api.partner.example": "replay:partner",
+    "www.googleapis.com/oauth2/": "google-oauth", // only paths under /oauth2/
+    "api.segment.io": "block",
+    "status.example.com": "allow"          // the real network, on purpose
+  },
+  "rewriteResponses": [{ "from": "https://${PUBLIC_IMAGE_BUCKET_NAME}.s3.us-east-2.amazonaws.com/" }]
+}
+```
+
+- **Hosts** are exact (`api.stripe.com`) or patterns: `*.twilio.com` matches
+  any subdomain, `*` elsewhere one label (`bedrock-runtime.*.amazonaws.com`).
+  Matching ignores case and a trailing dot; an exact host wins over a pattern.
+  A `/path` after the host limits the rule to paths under it.
+- **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
+  `push`, `nylas`, `persona`, `plaid`, `google-oauth`, `s3`), `hook:<name>`,
+  `replay:<service>`, `allow` or `block`. Every target is checked when
+  localaws.json is loaded.
+- **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`),
+  KMS, Secrets Manager, Lambda and EventBridge (`PutEvents`) hosts go to
+  localaws even when the SDK was given a real endpoint or a real queue URL;
+  a queue is found by its name, whatever account or region the URL names.
+  `"aws": false` turns that off. Any other AWS host follows `unknown`.
+- **Replay** entries may be named services with `hosts` instead of an env
+  var, e.g. `"replay": {"bedrock": {"upstream": "https://bedrock-runtime.us-east-2.amazonaws.com", "sigv4": "bedrock", "hosts": ["bedrock-runtime.*.amazonaws.com"]}}`:
+  the AI SDK's own Bedrock calls are then recorded and played back, and
+  `localaws replay fail bedrock 429` reaches them. Env-var entries work as before.
+- **Unknown hosts**: `allow` lets them out; `warn` lets them out and prints
+  one line per host; `block` fails the request as a refused connection
+  (`ECONNREFUSED`, `fetch failed`) whose message names the host and
+  `intercept.unknown`.
+- **Fail closed**: a client that opens TLS itself (an npm `undici`, say)
+  to a host that goes to a fake, or is blocked, gets a connection error from
+  `tls.connect` rather than reaching the network. A client that follows
+  redirects itself (axios) makes a new, routed request; one `fetch` follows
+  internally to a routed or blocked host fails at `tls.connect` the same way.
+- **Visible**: every request the preload sends to localaws, and every
+  allow, warn or block, shows in `localaws egress`, the dashboard's and TUI's
+  Egress tab, `/_localaws/api/egress`, `/_localaws/api/status` and
+  `localaws doctor` (which flags hosts reached under `warn` and blocked ones).
+
+**Firebase** needs no wrapper: map FCM and Google's token endpoint, and
+give the function localaws's dummy service account (the `localaws:google-*`
+[markers](#function-environments)) where it reads its own. firebase-admin
+then sends over HTTP/2 to the push fake and gets its token from the Google
+OAuth fake; a real service account's token requests are still passed on to
+Google.
+
+```jsonc
+"intercept": { "hosts": {
+  "fcm.googleapis.com": "push",
+  "accounts.google.com": "google-oauth",
+  "oauth2.googleapis.com": "google-oauth"
+} },
+"functionEnv": {
+  "FIREBASE_PROJECT_ID": "localaws:google-project-id",
+  "FIREBASE_CLIENT_EMAIL": "localaws:google-client-email",
+  "FIREBASE_PRIVATE_KEY": "localaws:google-private-key-escaped"
+}
+```
+
+Functions get the same preload (`--require`, next to the runtime's
+bootstrap) whenever `intercept` is configured, with their own variables kept
+as described below. `serviceUrlEnv` and `AWS_ENDPOINT_URL_*` keep working
+for code that reads a base URL from its environment.
+
+### dotenv
+
+An app that calls `dotenv.config({ override: true })` would put the real
+queue URLs and keys from its env file back over localaws's. The preload
+wraps dotenv's `config`, `configDotenv` and `populate` (whether loaded with
+`require`, `import` or `-r dotenv/config`) and sets localaws's variables
+again after each call, removing `AWS_PROFILE` and the other credential
+variables when credentials are dummy. Variables localaws does not set keep
+the env file's values. Code that parses an env file itself and assigns
+`process.env` is not covered.
+
+### Images
+
+`rewriteResponses` rewrites URL prefixes in the bodies of HTTP responses
+the process serves (JSON, HTML, text, XML; not compressed or binary ones):
+image URLs the API returns then point at local S3. `from` and `to` may name
+variables as `${VAR}` (read from the process's environment, after dotenv);
+a rule whose variables are unset stays off. Without `to`, a bucket URL
+becomes that bucket on localaws (`http://127.0.0.1:4566/<bucket>/`).
+Content-Length is fixed; a response with `Content-Encoding` is left as it is.
+
+So rows copied from another environment still show their images, `s3.fallback`
+maps a bucket to its public URL: `"s3": {"fallback": {"${PUBLIC_IMAGE_BUCKET_NAME}": "https://${PUBLIC_IMAGE_BUCKET_NAME}.s3.us-east-2.amazonaws.com"}}`.
+A GET or HEAD of a key the bucket lacks locally answers a 302 to the public
+URL for a browser, and the object itself for server code (a request the
+preload routed, or one an SDK signed), since those don't follow a redirect
+to another host. Writes and existing keys stay local.
+
+A page on another local origin (`http://localhost:3000`) can show
+`<img src="http://127.0.0.1:4566/<bucket>/<key>">` (served with the object's
+Content-Type), and `fetch`, XHR and presigned uploads from it get CORS
+headers; pages on other sites are still refused.
+
+### What it can't intercept
+
+- Processes that don't load the preload: anything not started under
+  `localaws run` (or as a function), a child process started with its own
+  environment that drops `NODE_OPTIONS`, and programs that aren't Node.
+- Native addons and raw sockets: a gRPC native binding, `net.connect`
+  to a host (plain TCP, e.g. a database driver, is never routed). TLS opened
+  directly is blocked for routed hosts but never routed.
+- An HTTP client constructed as `new http.ClientRequest(…)`, or an npm
+  `undici` with its own dispatcher (its TLS connections to routed hosts fail).
+- Response rewriting covers `http.ServerResponse` (Express, Koa, Fastify);
+  not HTTP/2 servers or compressed bodies. URLs the browser sends back to the
+  app stay local URLs.
+
 ## Function environments
 
 Each function gets, in order (later wins):
@@ -283,6 +435,11 @@ markers, which are expanded per function:
 | `localaws:sqs-url:<queue>` | The queue's local URL |
 | `localaws:function-url:<function>` | The function's local function URL |
 | `localaws:sendgrid-public-key` | The public key localaws signs SendGrid events with |
+| `localaws:google-project-id` | The dummy Google service account's project (`localaws`) |
+| `localaws:google-client-email` | Its client email (`localaws@localaws.iam.gserviceaccount.com`) |
+| `localaws:google-private-key` | Its private key, PEM (an RSA key made on first use and kept in the data directory) |
+| `localaws:google-private-key-escaped` | The same key on one line, newlines written `\n`, for code that does `.replace(/\\n/g, '\n')` |
+| `localaws:google-service-account` | Its whole JSON key file, for `GOOGLE_APPLICATION_CREDENTIALS`-style code that takes the JSON |
 
 ## Configuration
 
@@ -292,8 +449,8 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 
 | Key | Default | |
 |---|---|---|
-| `port` | `4566` | Listens on `127.0.0.1` only |
-| `manifest` | (required) | See [MANIFEST.md](MANIFEST.md) |
+| `port` | `4566` | Listens on `127.0.0.1` only, HTTP/1.1 and HTTP/2 without TLS (prior knowledge) on the same port |
+| `manifest` | (required) | A manifest file ([MANIFEST.md](MANIFEST.md)), or `{ "synth": {...} }` to build it from the CDK synth: see [The manifest from a CDK synth](#the-manifest-from-a-cdk-synth) |
 | `repoRoot` | `../..` | Handler paths in the manifest are relative to it |
 | `dataDir` | `.data` | Saved state; keep it out of version control |
 | `accountId`, `region` | `000000000000`, `us-east-2` | Used in ARNs and queue URLs |
@@ -302,20 +459,20 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona` or `plaid`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
 | `replay` | none | Variable → `{ "mode", "upstream", "matchBody", "sigv4" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`; anything else is an error. A mode changed at runtime survives restarts until this file changes that variable's mode. The upstream defaults to the variable's value in the env files. `sigv4` names an AWS service to sign for (e.g. `"bedrock"`): the caller's signature is dropped and the request re-signed with the credentials localaws runs with, which only recording needs |
 | `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv", "url", "metadataFields" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header. Plaid's webhooks reach an API route, not a function: `url` is its local URL (or `urlEnv` a variable the env files set to it), and only a URL on this machine is accepted. `metadataFields` (Checkout.com) are the metadata keys the Events form asks for |
-| `secrets` | none | Secret name → value (a string, or JSON that is sent as a string) |
+| `secrets` | none | Secret name → value (a string, or JSON that is sent as a string). A `manifest.synth` command reads them too |
 | `slack.channels` | none | `[{ "name", "id", "member", "archived" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel`, `archived: true` answers `is_archived` |
 | `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them. Configured channels keep their flags across restarts |
 | `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
 | `hubspot.properties` | none | Keyed `"<objectType>/<name>"`: `{ "label", "type", "fieldType", "options" }`. `getByName` serves them, and writes are refused as HubSpot would: a value missing from an enumeration's options, or a `number` that is not one. Search filters match an `enumeration` case-sensitively |
 | `hubspot.associationTypes` | contacts, companies, deals | Keyed `"<fromType>/<toType>"`: `{ "defaultTypeId", "inverseDefaultTypeId", "labels" }`, the unlabelled type every association between the two carries and its id read from the other side, and the pair's labelled types, `[{ "typeId", "inverseTypeId", "label", "inverseLabel" }]` (HubSpot gives each direction of a label its own id). Built in between contacts, companies and deals |
 | `hubspot.associationLabels` | `Primary` | Association type id → label. A label's id read from the other side stays the same |
-| `hubspot.sync` | off | Keep HubSpot and the database's mirror tables in step, as StackSync does: see [HubSpot and the database](#hubspot-and-the-database) |
+| `hubspot.sync` | off | Keep HubSpot and the database's mirror tables in step, as StackSync does; `tables: "hs_"` finds the tables by StackSync's naming: see [HubSpot and the database](#hubspot-and-the-database) |
 | `nylas.grants` | none | Mailboxes the Nylas fake starts with: `[{ "grantId", "email", "name", "provider" }]`, provider `google` (default), `microsoft` or `imap`. Others are created when mail is first sent to them |
 | `nylas.applicationId` | `localaws` | The `data.application_id` of Nylas notifications |
 | `twilio.autoStatusCallbacks` | `false` | Send the status callbacks Twilio would for a delivered message |
@@ -330,12 +487,68 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes", "externalFunctions", "immediate" }`. Without `url`, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
 | `postgres.externalFunctions` | none | Functions that triggers call but another project deploys. Their invocations are recorded as `unrouted` instead of raising `ResourceNotFoundException` |
 | `postgres.immediate` | `false` | Invoke inside the writing transaction, as RDS does, through `dblink` (see [Postgres triggers](#postgres-triggers)) |
-| `scenarios` | none | Named, parameterised sequences of steps run from the TUI, the dashboard or `localaws scenario run` (see [Scenarios](#scenarios)); checked when the file is loaded |
+| `scenarios` | none | Named, parameterised sequences of steps run from the TUI, the dashboard or `localaws scenario run` (see [Scenarios](#scenarios)): an object of scenarios by name, or a directory or glob of JSON files with one scenario each; checked when the file is loaded |
 | `extraQueues`, `extraBuckets` | none | Resources the manifest does not have, in its format |
 | `guard.allow` | none | Production-guard rules to waive, by id; an unknown id is an error |
 | `appEnvFile` | none | The env file the app reads: named in `localaws env`'s output, and checked on its own by `doctor` |
-| `buildCommand`, `manifestCommand` | none | Suggested when a handler is missing or the manifest is stale |
-| `doctor` | none | `{ "builds": [{ "name", "sources", "output", "fix" }], "manifestSources": [dirs] }`: what `localaws doctor` checks for staleness |
+| `buildCommand`, `manifestCommand` | none | Suggested when a handler is missing or the manifest file is stale (`manifestCommand` is an error with `manifest.synth`, which builds it itself) |
+| `doctor` | none | `{ "builds": [{ "name", "sources", "output", "fix" }], "manifestSources": [dirs] }`: what `localaws doctor` checks for staleness. With `manifest.synth`, `manifestSources` is also what decides when the manifest is rebuilt |
+| `intercept` | off | `{ "hosts", "unknown", "aws", "rewriteResponses" }`: route outbound HTTP by host name in functions and under `localaws run` (see [Running your app under localaws](#running-your-app-under-localaws-no-code-changes)) |
+| `replay.<name>.hosts` | none | Host patterns routed to that replay service (needs `intercept` and an `upstream`); such an entry is not an env var |
+| `s3.fallback` | none | Bucket → its public URL: reads of keys missing locally go there (see [Images](#images)) |
+
+### The manifest from a CDK synth
+
+Instead of generating and committing a manifest, a CDK project can have
+localaws build it from the synthesized CloudFormation:
+
+```jsonc
+"manifest": {
+  "synth": {
+    "command": "npx cdk synth --no-staging --no-notices -q -o {out}",
+    "handlerEnv": "DD_LAMBDA_HANDLER",
+    "dropEnv": "^(SENTRY_DSN|DD_.*)$",
+    "environment": "sandbox"
+  }
+},
+"doctor": { "manifestSources": ["infra"] }
+```
+
+| Key | Default | |
+|---|---|---|
+| `command` | none | Run with `sh -c` in `repoRoot`; `{out}` becomes a fresh directory under `dataDir` (quoted). It must write a cloud assembly (or `*.template.json` files) there, or one per app in subdirectories (`cdk synth --app a.ts -o {out}/a && cdk synth --app b.ts -o {out}/b`); a stack two apps share is read once. Leave it out to read templates something else writes to `dir` |
+| `dir` | `{out}` | Where the templates are, relative to `repoRoot` |
+| `handlerEnv` | none | A variable holding the handler (`<file>.<export>` relative to `repoRoot`), for functions whose `Handler` is a wrapper's, such as Datadog's. Without it (or for a function that lacks it) the handler is the function's `Handler` (or, for an image, `ImageConfig.Command`) inside its code asset's directory |
+| `dropEnv` | none | A regular expression for variables only a deployed function needs; they are left out |
+| `environment` | none | The manifest's `environment` |
+| `stacks` | every stack | A glob on stack names |
+
+The built manifest is kept as `dataDir/manifest.json` (the synth output as
+`dataDir/cdk.out`) with a record of what it was built from: the settings and
+the files under `doctor.manifestSources` (by path, size and modification
+time). `localaws serve` rebuilds it at start when that changed, and
+`localaws manifest` rebuilds it on demand (`--refresh` even when nothing
+changed); other commands use the last one built. `localaws doctor` reports a
+manifest that is out of date. If a build fails, the error ends with the
+command's output, and `serve` carries on with the last manifest built, if
+there is one. While serving, a change to the infrastructure code prints a
+hint to restart: a synth takes a while, and the server does not swap its
+functions, queues and rules mid-run.
+
+The synth sees localaws's AWS, never the real one: its environment has no
+`AWS_*` settings of yours (credentials, profile, config files, endpoints),
+but dummy credentials, `region`, and every `AWS_ENDPOINT_URL` pointing at a
+local endpoint for the length of the build. That endpoint answers Secrets
+Manager's `GetSecretValue` from `secrets` (so an app that reads a secret
+while it synthesizes gets localaws's value, `{}` say) and STS's
+`GetCallerIdentity` with `accountId` (the CDK CLI asks), and refuses
+anything else at once; the refused calls are listed after the build. So
+commit `cdk.context.json`, as lookups cannot reach AWS. The CDK CLI's
+telemetry is turned off; pass `--no-notices` to skip its notices check.
+Turn off asset staging (`--no-staging`), which would otherwise copy each
+asset (for a Docker image, its whole build context) into the output on
+every build. How the templates become a
+manifest is in [MANIFEST.md](MANIFEST.md#from-a-cdk-synth).
 
 ## Postgres triggers
 
@@ -438,6 +651,55 @@ the bridge is):
   along with HubSpot changes not yet written) and reads them from the tables
   each time it connects.
 
+### Which tables
+
+Name the tables' prefix and localaws finds them when it connects, as
+StackSync names them:
+
+```jsonc
+"hubspot": {
+  "sync": {
+    "tables": "hs_",
+    "types": { "flight_legs": "p51409086_flight_legs", "aircraft": "p51409086_fleet", "guests": "p51409086_guests" },
+    "properties": { "hs_flight_legs": { "operator_trip_id": "operator_trip_number" } }
+  }
+}
+```
+
+- **Objects.** A table with the prefix, an `id` column and a
+  `stacksync_record_id_*` column mirrors the object type its name gives after
+  the prefix: `types` maps the name (`flight_legs`) to the type, and HubSpot's
+  standard objects need no entry (`deals`, `contacts`, `companies`, `emails`,
+  `line_items`, `tickets`, `notes`, `calls`, `meetings`, `tasks`, `products`,
+  `quotes`; singular or plural). `owners`, `pipelines` and `stages` mirror
+  HubSpot APIs that are not CRM objects, so they are skipped (seed them with a
+  scenario) unless `types` names them. A table whose type is unknown is
+  skipped, saying which name to add to `types`.
+- **Associations.** `<prefix>associations_<a>_<b>` tables get their two
+  objects from their first two `<x>_id` columns in column order (not
+  `association_type_id`), each resolved like a table name, so `company_id` is
+  `companies` and `flight_legs_id` is whatever `types.flight_legs` says.
+- **Direction.** A table is synced both ways when one of its enabled triggers
+  writes StackSync's change log (StackSync's logging trigger), and HubSpot →
+  database only otherwise (or when there is no change log).
+- **Overrides.** `objects` and `associations` entries (below) still work, for
+  tables with or without the prefix, and replace what was found for a table
+  they name. `skip` leaves found tables out.
+
+`localaws hubspot sync`, the TUI's sync view and the dashboard list every
+table with the prefix, what was decided and why (`toDatabase: no
+change-log trigger`, `HubSpot owners are not CRM objects…`); a `properties`
+or `skip` entry that matches no table is shown as a problem.
+
+| Key | Default | |
+|---|---|---|
+| `tables` | none | The prefix of the tables to find (`"hs_"`, or `"schema.hs_"`; `public` by default) |
+| `types.<name>` | standard objects | A table's name after the prefix, or an association column's object (`flight_legs` for `flight_legs_id`), → its object type |
+| `properties.<table>` | | Column → property renames for a found object table |
+| `skip` | `[]` | Found tables not to sync |
+
+Tables can also be listed one by one, with no prefix:
+
 ```jsonc
 "hubspot": {
   "sync": {
@@ -481,7 +743,7 @@ payment by writing to the database, an admin approves a quote in another
 app, a client's ACH posts. Others need a row in place first: an inbox to
 deliver mail to, the HubSpot pipelines a sync reads. A scenario is a named
 sequence of steps that does one of these, with parameters asked for when it
-runs. They live in `localaws.json`:
+runs. They live in `localaws.json`, or in files of their own (below):
 
 ```jsonc
 "scenarios": {
@@ -500,6 +762,16 @@ runs. They live in `localaws.json`:
   }
 }
 ```
+
+**In files.** `"scenarios": "scenarios"` (a directory, relative to
+localaws.json) reads every `*.json` file in it, one scenario per file, named
+by the file: `scenarios/ach-status.json` holds the object that is
+`"ach-status"`'s value above, and `//` comment lines are allowed as in
+localaws.json. A glob works too (`"scenarios/banking-*.json"`,
+`"scenarios/*/*.json"`). Files are checked like inline scenarios when
+localaws.json is loaded, and an error names the file; two files of the same
+name, a glob that matches nothing or a missing directory are errors. The
+scenarios are listed in file-name order.
 
 A parameter has a `label`, a `default`, `required`, fixed `choices`
 (values, or `{ "value", "label" }`; a value outside them is refused) and a
@@ -641,6 +913,11 @@ Go 1.25 and Node are needed; without Go, `dev.sh` builds in Docker and runs
 the tests here. To try a change in a project, point its wrapper at your
 build (e.g. `LOCALAWS_BIN=$PWD/bin/localaws`).
 
+The test that sends pushes with the real firebase-admin, from a function
+that reaches localaws only through the intercept preload, runs when
+`LOCALAWS_TEST_FIREBASE_ADMIN` names a `node_modules` directory holding it
+(`npm install firebase-admin@12`), and is skipped otherwise.
+
 Releasing: push a `v*` tag. The release workflow builds the four binaries,
 writes `checksums.txt`, and publishes them as a GitHub release.
 
@@ -650,6 +927,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/tui` | Terminal UI |
 | `internal/server` | Wiring, request routing, function environments, dashboard |
 | `internal/config` | `localaws.json` and the manifest |
+| `internal/cdk` | The manifest from a CDK synth: running it, reading the templates, caching the result |
 | `internal/lambda` | Function environments, Runtime API, Invoke, function URLs (`bootstrap.cjs` is the Node side) |
 | `internal/sqs`, `internal/esm` | Queues; SQS → Lambda polling |
 | `internal/events`, `internal/schedule` | Rules, event patterns, cron/rate |
@@ -661,5 +939,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/scenarios` | Scenario steps, templates and runs |
 | `internal/webhooks` | Signed webhooks into the local webhook functions; the Events catalog (`events.go`) |
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
+| `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
+| `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |
 | `internal/replay` | Partner API recording |
 | `internal/state`, `internal/guard` | Persistence, production guard |

@@ -1,12 +1,16 @@
 package server
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/googleauth"
+	"github.com/semper-aviation/localaws/internal/intercept"
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/replay"
 )
@@ -16,6 +20,17 @@ const (
 	sqsURLMarker      = "localaws:sqs-url:"
 	functionURLMarker = "localaws:function-url:"
 	sendgridKeyMarker = "localaws:sendgrid-public-key"
+)
+
+// Markers for localaws's dummy Google service account, which its Google
+// OAuth fake grants tokens to. The escaped key has literal \n for code
+// that does .replace(/\\n/g, '\n') on a key from a one-line env file.
+const (
+	googleProjectMarker    = "localaws:google-project-id"
+	googleEmailMarker      = "localaws:google-client-email"
+	googleKeyMarker        = "localaws:google-private-key"
+	googleEscapedKeyMarker = "localaws:google-private-key-escaped"
+	googleAccountMarker    = "localaws:google-service-account"
 )
 
 // EnvVar is one variable localaws sets to point code at itself.
@@ -98,13 +113,78 @@ func ServiceEnv(local *config.Local, services []replay.Service, forFunctions boo
 	if forFunctions {
 		vars = append(vars, EnvVar{"AWS_ENDPOINT_URL_SECRETS_MANAGER", base})
 	}
-	vars = append(vars, sortedEnv(local.ServiceURLEnv, func(fake string) string { return base + config.ServiceFakes[fake] })...)
+	vars = append(vars, sortedEnv(local.ServiceURLEnv, func(fake string) string { return base + config.ServiceFakes[fake].URLPath() })...)
 	vars = append(vars, sortedEnv(local.HookURLEnv, func(name string) string { return base + "/_hooks/" + name })...)
 	vars = append(vars, sortedEnv(local.QueueURLEnv, local.QueueURL)...)
 	for _, svc := range services {
+		// A service reached by its hosts is not an env var.
+		if len(local.Replay[svc.Var].Hosts) > 0 {
+			continue
+		}
 		vars = append(vars, EnvVar{svc.Var, replay.URL(base, svc.Var, svc.Upstream)})
 	}
 	return vars
+}
+
+// InterceptConfig is what the preload routes by, before its env and
+// process are set. Without an intercept section it routes nothing and only
+// keeps localaws's variables over dotenv's.
+func InterceptConfig(local *config.Local) intercept.Config {
+	cfg := intercept.Config{Base: local.BaseURL(), Unknown: intercept.Allow}
+	i := local.Intercept
+	if i == nil {
+		return cfg
+	}
+	cfg.Route = true
+	cfg.Unknown = i.Unknown
+	cfg.AWS = i.RoutesAWS()
+	cfg.Rewrite = i.RewriteResponses
+	for _, key := range sortedKeys(i.Hosts) {
+		// Load validated every target.
+		if rule, err := intercept.ParseTarget(key, i.Hosts[key], intercept.Targets{Fakes: config.FakeMounts()}); err == nil {
+			cfg.Rules = append(cfg.Rules, rule)
+		}
+	}
+	for _, name := range sortedKeys(local.Replay) {
+		for _, key := range local.Replay[name].Hosts {
+			host, path, _ := intercept.SplitPattern(key)
+			rule := intercept.ReplayRule(host, name)
+			rule.Path = path
+			cfg.Rules = append(cfg.Rules, rule)
+		}
+	}
+	return cfg
+}
+
+// credentialVars are what a dummy-credentials environment drops, so the SDK
+// uses the dummy keys rather than a profile or a role.
+var credentialVars = []string{"AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN"}
+
+func dropCredentials(env map[string]string) {
+	for k := range env {
+		if strings.HasPrefix(k, "AWS_CONTAINER_") || slices.Contains(credentialVars, k) {
+			delete(env, k)
+		}
+	}
+	env["AWS_ACCESS_KEY_ID"] = "localaws"
+	env["AWS_SECRET_ACCESS_KEY"] = "localaws"
+}
+
+// authoritative is the preload's env: the given keys at their values in
+// env, and the credential variables unset when credentials are dummy.
+func authoritative(env map[string]string, keys []string, dummy bool) map[string]*string {
+	out := map[string]*string{}
+	for _, k := range keys {
+		if v, ok := env[k]; ok {
+			out[k] = &v
+		}
+	}
+	if dummy {
+		for _, k := range credentialVars {
+			out[k] = nil
+		}
+	}
+	return out
 }
 
 // MissingDefaults are the envDefaults the env files leave unset: keys the
@@ -174,13 +254,22 @@ func (s *Server) functionEnv(name string, stackEnv map[string]string) []string {
 		credentials = o
 	}
 	if credentials != "inherit" {
-		for k := range env {
-			if strings.HasPrefix(k, "AWS_CONTAINER_") || k == "AWS_PROFILE" || k == "AWS_SESSION_TOKEN" || k == "AWS_SECURITY_TOKEN" || k == "AWS_WEB_IDENTITY_TOKEN_FILE" || k == "AWS_ROLE_ARN" {
-				delete(env, k)
-			}
+		dropCredentials(env)
+	}
+	if local.Intercept != nil {
+		// What localaws set stays set if the code loads an env file itself.
+		keys := []string{"AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL_SECRETS_MANAGER"}
+		for _, v := range ServiceEnv(local, s.replayServices, true) {
+			keys = append(keys, v.Key)
 		}
-		env["AWS_ACCESS_KEY_ID"] = "localaws"
-		env["AWS_SECRET_ACCESS_KEY"] = "localaws"
+		keys = append(keys, slices.Collect(maps.Keys(local.FunctionEnv))...)
+		keys = append(keys, slices.Collect(maps.Keys(local.FunctionOverrides[name].Env))...)
+		if credentials != "inherit" {
+			keys = append(keys, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+		}
+		cfg := InterceptConfig(local)
+		cfg.Env = authoritative(env, keys, credentials != "inherit")
+		env[intercept.EnvVar] = cfg.Encode()
 	}
 	out := make([]string, 0, len(env))
 	for k, v := range env {
@@ -199,6 +288,16 @@ func (s *Server) expand(v string) string {
 		return s.FunctionURL(strings.TrimPrefix(v, functionURLMarker))
 	case v == sendgridKeyMarker:
 		return s.Webhooks.SendGridPublicKey()
+	case v == googleProjectMarker:
+		return googleauth.ProjectID
+	case v == googleEmailMarker:
+		return googleauth.ClientEmail
+	case v == googleKeyMarker:
+		return s.Google.PrivateKeyPEM()
+	case v == googleEscapedKeyMarker:
+		return strings.ReplaceAll(s.Google.PrivateKeyPEM(), "\n", `\n`)
+	case v == googleAccountMarker:
+		return s.Google.JSON()
 	}
 	return v
 }

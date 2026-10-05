@@ -1,0 +1,128 @@
+{
+ "Resources": {
+  "LambdaExecutionRoleDefaultPolicy6D69732F": {
+   "Type": "AWS::IAM::Policy",
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+       ],
+       "Effect": "Allow",
+       "Resource": "arn:aws:secretsmanager:us-east-2:776188173690:secret:project-lambda-sandbox-??????"
+      },
+      {
+       "Action": "rds-db:connect",
+       "Effect": "Allow",
+       "Resource": "arn:aws:rds-db:us-east-2:776188173690:dbuser:db-QB7ZKRPICIGG6AQZPZ3PMAO6CU/goodwinsandbox"
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "LambdaExecutionRoleDefaultPolicy6D69732F",
+    "Roles": [
+     {
+      "Ref": "LambdaExecutionRoleD5C26073"
+     }
+    ]
+   },
+   "Metadata": {
+    "aws:cdk:path": "twilio-webhook-callback-stack-sandbox/LambdaExecutionRole/DefaultPolicy/Resource"
+   }
+  },
+  "twiliowebhookcallback556D2B2D": {
+   "Type": "AWS::Lambda::Function",
+   "Properties": {
+    "Architectures": [
+     "x86_64"
+    ],
+    "Code": {
+     "ImageUri": {
+      "Fn::Sub": "776188173690.dkr.ecr.us-east-2.${AWS::URLSuffix}/cdk-hnb659fds-container-assets-776188173690-us-east-2:a55eed9c8c23ebc1ed175e7bdab49a70c28b4f51311f5dae313024f224a5976c"
+     }
+    },
+    "Description": "Receives Twilio Webhooks and updates the sms_status table.",
+    "Environment": {
+     "Variables": {
+      "ENVIRONMENT": "sandbox",
+      "REGION": "us-east-2",
+      "SENTRY_DSN": "https://public@sentry.example/1",
+      "DD_SITE": "us5.datadoghq.com",
+      "DD_LOGS_ENABLED": "true",
+      "DD_ENV": "sandbox",
+      "DD_API_KEY": "",
+      "DD_LAMBDA_HANDLER": "apps/project-lambda/dist/stacks/twilioWebhookCallback/handler/index.handler"
+     }
+    },
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "FunctionName": "twilio-webhook-callback-sandbox",
+    "LoggingConfig": {
+     "LogGroup": {
+      "Ref": "LogGroupF5B46931"
+     }
+    },
+    "MemorySize": 512,
+    "PackageType": "Image",
+    "Role": {
+     "Fn::GetAtt": [
+      "LambdaExecutionRoleD5C26073",
+      "Arn"
+     ]
+    },
+    "Timeout": 300,
+    "VpcConfig": {
+     "SecurityGroupIds": [
+      {
+       "Fn::ImportValue": "defaultSecurityGroupId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "rdsSecurityGroupId-sandbox"
+      }
+     ],
+     "SubnetIds": [
+      {
+       "Fn::ImportValue": "privateSubnet1East2aId-sandbox"
+      },
+      {
+       "Fn::ImportValue": "privateSubnet2East2bId-sandbox"
+      }
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "twilio-webhook-callback-stack-sandbox/twilio-webhook-callback/Resource",
+    "aws:asset:path": "/g",
+    "aws:asset:dockerfile-path": "project-lambda.Dockerfile",
+    "aws:asset:property": "Code.ImageUri"
+   }
+  },
+  "twiliowebhookcallbackFunctionUrl8AB51C54": {
+   "Type": "AWS::Lambda::Url",
+   "Properties": {
+    "AuthType": "NONE",
+    "Cors": {
+     "AllowMethods": [
+      "*"
+     ],
+     "AllowOrigins": [
+      "*"
+     ]
+    },
+    "InvokeMode": "BUFFERED",
+    "TargetFunctionArn": {
+     "Fn::GetAtt": [
+      "twiliowebhookcallback556D2B2D",
+      "Arn"
+     ]
+    }
+   },
+   "Metadata": {
+    "aws:cdk:path": "twilio-webhook-callback-stack-sandbox/twilio-webhook-callback/FunctionUrl/Resource"
+   }
+  }
+ }
+}

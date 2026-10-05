@@ -1,0 +1,700 @@
+{
+  "schemaVersion": 1,
+  "generatedBy": "yarn localaws:manifest (apps/project-lambda/cdk-app/localawsManifest.ts)",
+  "environment": "sandbox",
+  "functions": [
+    {
+      "name": "aa-rewards-posting-sandbox",
+      "stack": "aaRewardsPosting",
+      "handler": "apps/project-lambda/dist/stacks/aaRewardsPosting/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "AA_REWARDS_FILE_TRANSFER_BUCKET": "goodwin-file-transfer-prod-776188173690",
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "account-provisioning-sandbox",
+      "stack": "accountProvisioning",
+      "handler": "apps/project-lambda/dist/stacks/accountProvisioning/handler/index.handler",
+      "timeoutSeconds": 60,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "bulk-aircraft-update-sandbox",
+      "stack": "bulkAircraftUpdate",
+      "handler": "apps/project-lambda/dist/stacks/bulkAircraftUpdate/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 256,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "cko-webhook-callback-sandbox",
+      "stack": "ckoWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/ckoWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "flight-availability-cleanup-sandbox",
+      "stack": "flightAvailabilityCleanup",
+      "handler": "apps/project-lambda/dist/stacks/flightAvailabilityCleanup/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "flight-availability-notifications-sandbox",
+      "stack": "flightAvailabilityNotifications",
+      "handler": "apps/project-lambda/dist/stacks/flightAvailabilityNotifications/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "hubspot-book-trip-sandbox",
+      "stack": "hubspotBookTrip",
+      "handler": "apps/project-lambda/dist/stacks/hubspotBookTrip/handler/index.handler",
+      "timeoutSeconds": 60,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "increase-transactions-report-sandbox",
+      "stack": "increaseTransactionsReport",
+      "handler": "apps/project-lambda/dist/stacks/increaseTransactionsReport/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "invoice-change-slack-notifications-sandbox",
+      "stack": "invoiceChangeSlackNotifications",
+      "handler": "apps/project-lambda/dist/stacks/invoiceChangeSlackNotifications/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "invoice-snapshot-sandbox",
+      "stack": "invoiceSnapshot",
+      "handler": "apps/project-lambda/dist/stacks/invoiceSnapshot/handler/index.handler",
+      "timeoutSeconds": 900,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "nylas-webhook-callback-sandbox",
+      "stack": "nylasWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/nylasWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "nylas-webhook-processor-sandbox",
+      "stack": "nylasWebhookProcessor",
+      "handler": "apps/project-lambda/dist/stacks/nylasWebhookProcessor/handler/index.handler",
+      "timeoutSeconds": 120,
+      "memoryMB": 1024,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "operator-scheduler-sandbox",
+      "stack": "operatorScheduler",
+      "handler": "apps/project-lambda/dist/stacks/operatorScheduler/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "operator-tools-email-classifier-sandbox",
+      "stack": "operatorToolsEmailClassifier",
+      "handler": "apps/project-lambda/dist/stacks/operatorToolsEmailClassifier/handler/index.handler",
+      "timeoutSeconds": 420,
+      "memoryMB": 1024,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox",
+        "OP_TOOLS_CALCULATOR_MAX_IN_FLIGHT": "6"
+      }
+    },
+    {
+      "name": "pass-update-sandbox",
+      "stack": "passUpdate",
+      "handler": "apps/project-lambda/dist/stacks/passUpdate/handler/index.handler",
+      "timeoutSeconds": 120,
+      "memoryMB": 512,
+      "reservedConcurrency": 10,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "payment-update-notifications-sandbox",
+      "stack": "paymentUpdateNotifications",
+      "handler": "apps/project-lambda/dist/stacks/paymentUpdateNotifications/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "persona-webhook-callback-sandbox",
+      "stack": "personaWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/personaWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "quote-request-operator-email-archiver-sandbox",
+      "stack": "quoteRequestOperatorEmailArchiver",
+      "handler": "apps/project-lambda/dist/stacks/quoteRequestOperatorEmailArchiver/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "quote-response-approvals-sandbox",
+      "stack": "qrrApprovalNotifications",
+      "handler": "apps/project-lambda/dist/stacks/qrrApprovalNotifications/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "report-generation-sandbox",
+      "stack": "reportGeneration",
+      "handler": "apps/project-lambda/dist/stacks/reportGeneration/handler/index.handler",
+      "timeoutSeconds": 60,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "sendgrid-webhook-callback-sandbox",
+      "stack": "sendgridWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/sendgridWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "stripe-webhook-callback-sandbox",
+      "stack": "stripeWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/stripeWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "twilio-webhook-callback-sandbox",
+      "stack": "twilioWebhookCallback",
+      "handler": "apps/project-lambda/dist/stacks/twilioWebhookCallback/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": null,
+      "functionUrl": true,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "zapier-integration-delivery-sandbox",
+      "stack": "zapierIntegrationDelivery",
+      "handler": "apps/project-lambda/dist/stacks/zapierIntegrationDelivery/handler/index.handler",
+      "timeoutSeconds": 25,
+      "memoryMB": 512,
+      "reservedConcurrency": 3,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "zapier-integration-maintenance-sandbox",
+      "stack": "zapierIntegrationMaintenance",
+      "handler": "apps/project-lambda/dist/stacks/zapierIntegrationMaintenance/handler/index.handler",
+      "timeoutSeconds": 300,
+      "memoryMB": 512,
+      "reservedConcurrency": 1,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox"
+      }
+    },
+    {
+      "name": "zapier-integration-publisher-sandbox",
+      "stack": "zapierIntegrationPublisher",
+      "handler": "apps/project-lambda/dist/stacks/zapierIntegrationPublisher/handler/index.handler",
+      "timeoutSeconds": 120,
+      "memoryMB": 512,
+      "reservedConcurrency": 1,
+      "functionUrl": false,
+      "environment": {
+        "ENVIRONMENT": "sandbox",
+        "ZAPIER_DELIVERY_QUEUE_URL": "localaws:sqs-url:goodwin-zapier-integration-delivery-sandbox.fifo"
+      }
+    }
+  ],
+  "queues": [
+    {
+      "name": "goodwin-account-provisioning-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-account-provisioning-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 360,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-account-provisioning-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-contract-review-sqs-sandbox.fifo",
+      "fifo": true,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": true
+    },
+    {
+      "name": "goodwin-hubspot-book-trip-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-hubspot-book-trip-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 360,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-hubspot-book-trip-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-invoice-change-slack-notifications-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-invoice-change-slack-notifications-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 1800,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-invoice-change-slack-notifications-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-nylas-webhook-processor-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-nylas-webhook-processor-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 720,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-nylas-webhook-processor-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-operator-tools-email-classifier-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-operator-tools-email-classifier-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 2520,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-operator-tools-email-classifier-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-pass-update-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-pass-update-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 720,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-pass-update-dlq-sandbox",
+      "maxReceiveCount": 5,
+      "external": false
+    },
+    {
+      "name": "goodwin-report-generation-dlq-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-report-generation-sandbox",
+      "fifo": false,
+      "visibilityTimeoutSeconds": 360,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-report-generation-dlq-sandbox",
+      "maxReceiveCount": 4,
+      "external": false
+    },
+    {
+      "name": "goodwin-zapier-integration-delivery-dlq-sandbox.fifo",
+      "fifo": true,
+      "visibilityTimeoutSeconds": 30,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": null,
+      "maxReceiveCount": null,
+      "external": false
+    },
+    {
+      "name": "goodwin-zapier-integration-delivery-sandbox.fifo",
+      "fifo": true,
+      "visibilityTimeoutSeconds": 150,
+      "contentBasedDeduplication": false,
+      "deadLetterQueue": "goodwin-zapier-integration-delivery-dlq-sandbox.fifo",
+      "maxReceiveCount": 5,
+      "external": false
+    }
+  ],
+  "eventSourceMappings": [
+    {
+      "queue": "goodwin-account-provisioning-sandbox",
+      "function": "account-provisioning-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-hubspot-book-trip-sandbox",
+      "function": "hubspot-book-trip-sandbox",
+      "batchSize": 10,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-invoice-change-slack-notifications-sandbox",
+      "function": "invoice-change-slack-notifications-sandbox",
+      "batchSize": 10,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-nylas-webhook-processor-sandbox",
+      "function": "nylas-webhook-processor-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": 10,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-operator-tools-email-classifier-sandbox",
+      "function": "operator-tools-email-classifier-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": 5,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-pass-update-sandbox",
+      "function": "pass-update-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-report-generation-sandbox",
+      "function": "report-generation-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    },
+    {
+      "queue": "goodwin-zapier-integration-delivery-sandbox.fifo",
+      "function": "zapier-integration-delivery-sandbox",
+      "batchSize": 1,
+      "maxConcurrency": null,
+      "maxBatchingWindowSeconds": 0,
+      "reportBatchItemFailures": false
+    }
+  ],
+  "rules": [
+    {
+      "name": "aa-rewards-posting-Rule-sandbox",
+      "stack": "aaRewardsPosting",
+      "schedule": "cron(0 6 * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "aa-rewards-posting-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "flight-availability-cleanup-Rule-sandbox",
+      "stack": "flightAvailabilityCleanup",
+      "schedule": "cron(0 8 * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "flight-availability-cleanup-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "increase-transactions-report-Rule-sandbox",
+      "stack": "increaseTransactionsReport",
+      "schedule": "cron(0 9 * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "increase-transactions-report-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "invoice-snapshot-Rule-sandbox",
+      "stack": "invoiceSnapshot",
+      "schedule": "rate(1 hour)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "invoice-snapshot-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "NylasS3PutRule",
+      "stack": "operatorToolsEmailClassifier",
+      "schedule": null,
+      "eventPattern": {
+        "source": [
+          "aws.s3"
+        ],
+        "detail-type": [
+          "Object Created"
+        ],
+        "detail": {
+          "bucket": {
+            "name": [
+              "goodwin-nylas-sandbox"
+            ]
+          },
+          "object": {
+            "key": [
+              {
+                "prefix": "nylas/"
+              }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "function": null,
+          "queue": "goodwin-operator-tools-email-classifier-sandbox",
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "operator-scheduler-Rule-sandbox",
+      "stack": "operatorScheduler",
+      "schedule": "cron(0/15 * * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "operator-scheduler-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "quote-request-operator-email-archiver-Rule-sandbox",
+      "stack": "quoteRequestOperatorEmailArchiver",
+      "schedule": "cron(0/15 * * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "quote-request-operator-email-archiver-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "zapier-integration-maintenance-Rule-sandbox",
+      "stack": "zapierIntegrationMaintenance",
+      "schedule": "cron(15 7 * * ? *)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "zapier-integration-maintenance-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    },
+    {
+      "name": "zapier-integration-publisher-Rule-sandbox",
+      "stack": "zapierIntegrationPublisher",
+      "schedule": "rate(1 minute)",
+      "eventPattern": null,
+      "targets": [
+        {
+          "function": "zapier-integration-publisher-sandbox",
+          "queue": null,
+          "input": null
+        }
+      ]
+    }
+  ],
+  "buckets": [
+    {
+      "name": "bulk-aircraft-update-sandbox",
+      "eventBridge": false,
+      "external": true
+    },
+    {
+      "name": "goodwin-file-transfer-prod-776188173690",
+      "eventBridge": false,
+      "external": true
+    },
+    {
+      "name": "goodwin-nylas-sandbox",
+      "eventBridge": true,
+      "external": false
+    }
+  ]
+}
