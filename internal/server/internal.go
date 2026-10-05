@@ -19,11 +19,11 @@ import (
 
 	"github.com/semper-aviation/localaws/internal/config"
 	"github.com/semper-aviation/localaws/internal/hooks"
-	"github.com/semper-aviation/localaws/internal/hubspot"
 	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/outbox"
 	"github.com/semper-aviation/localaws/internal/sendgrid"
 	"github.com/semper-aviation/localaws/internal/sqs"
+	"github.com/semper-aviation/localaws/internal/stacksync"
 	"github.com/semper-aviation/localaws/internal/webhooks"
 )
 
@@ -308,21 +308,12 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		in := sqs.SendInput{Body: req.Body, GroupID: req.GroupID, DeduplicationID: req.DedupID}
-		if strings.HasSuffix(req.Queue, ".fifo") {
-			if in.GroupID == "" {
-				in.GroupID = "localaws"
-			}
-			if in.DeduplicationID == "" {
-				in.DeduplicationID = outbox.NewID(8)
-			}
-		}
-		out, err := s.SQS.Send(req.Queue, in)
+		id, err := s.SendMessage(req.Queue, req.Body, req.GroupID, req.DedupID)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"messageId": out.MessageID})
+		writeJSON(w, http.StatusOK, map[string]any{"messageId": id})
 
 	case path == "/api/sqs/purge" && r.Method == http.MethodPost:
 		var req struct {
@@ -431,6 +422,18 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, res)
 
+	// --- the Nylas fake's mailboxes and the inbound email simulator
+	case strings.HasPrefix(path, "/api/nylas/"):
+		s.nylasInternal(w, r, strings.TrimPrefix(path, "/api/nylas"))
+
+	// --- scenarios
+	case path == "/api/scenarios" || strings.HasPrefix(path, "/api/scenarios/"):
+		s.scenariosAPI(w, r, strings.TrimPrefix(path, "/api/scenarios"))
+
+	// --- external events (the Events tab)
+	case strings.HasPrefix(path, "/api/events"):
+		s.events(w, r, strings.TrimPrefix(path, "/api/events"))
+
 	// --- catch-all hooks
 	case path == "/api/hooks/respond" && r.Method == http.MethodPost:
 		var req HookInfo
@@ -444,34 +447,36 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, s.Hooks.Response(req.Name))
 
-	// --- hubspot
-	case path == "/api/hubspot/objects":
-		objects := s.HubSpot.Objects(query.Get("type"))
-		if objects == nil {
-			objects = []hubspot.Object{}
+	// --- hubspot (the sync's routes first: the editor's prefix would take them)
+	case path == "/api/hubspot/sync" && r.Method == http.MethodGet:
+		if s.Sync == nil {
+			writeJSON(w, http.StatusOK, stacksync.Status{Reason: s.syncOff, Tables: []stacksync.TableStatus{}, Failing: []stacksync.Failure{}, Recent: []stacksync.Op{}})
+			return
 		}
-		writeJSON(w, http.StatusOK, objects)
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		writeJSON(w, http.StatusOK, s.Sync.Status(limit))
 
-	case strings.HasPrefix(path, "/api/hubspot/objects/"):
-		typ, id, _ := strings.Cut(strings.TrimPrefix(path, "/api/hubspot/objects/"), "/")
-		if r.Method == http.MethodPut {
-			var props map[string]any
-			if err := decode(r, &props); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, s.HubSpot.Put(typ, id, props))
+	case path == "/api/hubspot/sync/import" && r.Method == http.MethodPost:
+		if s.Sync == nil {
+			writeErr(w, http.StatusConflict, fmt.Errorf("the HubSpot sync is off: %s", s.syncOff))
 			return
 		}
-		obj, assocs, ok := s.HubSpot.Get(typ, id)
-		if !ok {
-			writeErr(w, http.StatusNotFound, errNotFound)
+		imported, err := s.Sync.Import(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "imported": imported})
 			return
 		}
-		if assocs == nil {
-			assocs = []hubspot.Association{}
+		writeJSON(w, http.StatusOK, map[string]any{"imported": imported})
+
+	case path == "/api/hubspot/sync/export" && r.Method == http.MethodPost:
+		if s.Sync == nil {
+			writeErr(w, http.StatusConflict, fmt.Errorf("the HubSpot sync is off: %s", s.syncOff))
+			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"object": obj, "associations": assocs})
+		writeJSON(w, http.StatusOK, map[string]any{"queued": s.Sync.Export()})
+
+	case strings.HasPrefix(path, "/api/hubspot/"):
+		s.hubspotAPI(w, r, strings.TrimPrefix(path, "/api/hubspot"))
 
 	// --- stripe
 	case path == "/api/stripe/intents":
@@ -588,7 +593,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"hooks", "hubspot", "invocations", "outbox", "replay", "s3", "sqs", "stripe"}
+var Components = []string{"hooks", "hubspot", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))
@@ -661,6 +666,11 @@ func ResetOffline(local *config.Local, component string) error {
 	// Recordings and objects live outside the state directory.
 	if component == "all" || component == "replay" {
 		if err := os.RemoveAll(filepath.Join(local.DataDir, "replay")); err != nil {
+			return err
+		}
+	}
+	if component == "all" || component == "nylas" {
+		if err := os.RemoveAll(filepath.Join(local.DataDir, "nylas")); err != nil {
 			return err
 		}
 	}

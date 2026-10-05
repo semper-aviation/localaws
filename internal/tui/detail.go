@@ -15,6 +15,8 @@ type detail struct {
 	// row is the item shown; the tab's item keys act on it, so they keep
 	// working even when the list has moved on.
 	row row
+	// keys work only in this view (the HubSpot sync's), before the tab's.
+	keys []action
 	// load fetches the body again on every poll, so a running invocation
 	// or a queue fills in live. It is nil for a body fixed when opened.
 	load    func(*client) (string, error)

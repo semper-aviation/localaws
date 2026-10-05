@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,9 +20,15 @@ import (
 )
 
 func (c *client) webhook(args []string) error {
+	if len(args) > 0 && args[0] == "ls" {
+		return c.webhookList(args[1:])
+	}
+	if len(args) > 0 && args[0] == "run" {
+		return c.webhookRun(args[1:])
+	}
 	flags, positional := splitFlags(args, "body")
 	if len(positional) == 0 {
-		return fmt.Errorf("usage: localaws webhook <%s> [event] [ref] [--body @file]", strings.Join(webhooks.Providers, "|"))
+		return fmt.Errorf("usage: localaws webhook <%s> [event] [ref] [--body @file] | ls [provider] | run <provider> <action> [field=value…]", strings.Join(webhooks.Providers, "|"))
 	}
 	req := webhooks.Request{Provider: positional[0]}
 	if len(positional) > 1 {
@@ -43,12 +51,114 @@ func (c *client) webhook(args []string) error {
 	if err := c.post("/_localaws/api/webhooks/send", req, &res); err != nil {
 		return err
 	}
-	fmt.Printf("%s %s → %s answered %d\n", req.Provider, res.Event, res.Function, res.Status)
+	printWebhookResult(req.Provider, res)
+	return nil
+}
+
+// printWebhookResult shows where a webhook went, the answer, and how to see
+// the invocation it started.
+func printWebhookResult(provider string, res webhooks.Result) {
+	to := res.Function
+	if to == "" {
+		to = res.Target
+	}
+	fmt.Printf("%s %s → %s answered %d\n", provider, res.Event, to, res.Status)
 	if strings.TrimSpace(res.Response) != "" {
 		fmt.Println(prettyJSON([]byte(res.Response)))
 	}
-	fmt.Println("see the invocation with `localaws logs " + res.Function + "`")
+	switch {
+	case res.Invocation != "":
+		fmt.Println("see the invocation with `localaws logs " + res.Invocation + "`")
+	case res.Function != "":
+		fmt.Println("see the invocation with `localaws logs " + res.Function + "`")
+	}
+}
+
+// webhookList prints each configured provider's actions and their fields.
+func (c *client) webhookList(args []string) error {
+	var catalog []webhooks.ProviderEvents
+	if err := c.get("/_localaws/api/events", &catalog); err != nil {
+		return err
+	}
+	if len(catalog) == 0 {
+		fmt.Println("localaws.json configures no webhooks")
+		return nil
+	}
+	for _, p := range catalog {
+		if len(args) > 0 && p.Provider != args[0] {
+			continue
+		}
+		fmt.Printf("%s → %s\n", p.Provider, orDash(p.Target))
+		if p.Error != "" {
+			fmt.Printf("  (cannot send: %s)\n", p.Error)
+		}
+		for _, a := range p.Actions {
+			fmt.Printf("  %-14s %s\n", a.Name, a.Label)
+			for _, f := range a.Fields {
+				choices := ""
+				if len(f.Options) > 0 && len(f.Options) <= 12 {
+					values := make([]string, len(f.Options))
+					for i, o := range f.Options {
+						values[i] = orDash(o.Value)
+					}
+					choices = " [" + strings.Join(values, "|") + "]"
+				}
+				value := ""
+				if f.Value != "" {
+					value = " =" + f.Value
+				}
+				fmt.Printf("      %s%s%s\n", f.Name, value, choices)
+			}
+		}
+	}
+	fmt.Println("run one with `localaws webhook run <provider> <action> field=value…` (unset fields take the value shown)")
 	return nil
+}
+
+// webhookRun runs one action; fields not given take the form's defaults.
+func (c *client) webhookRun(args []string) error {
+	if len(args) < 2 {
+		return errors.New("usage: localaws webhook run <provider> <action> [field=value…]  (see `localaws webhook ls`)")
+	}
+	var catalog []webhooks.ProviderEvents
+	if err := c.get("/_localaws/api/events", &catalog); err != nil {
+		return err
+	}
+	req := webhooks.ActRequest{Provider: args[0], Action: args[1], Fields: webhooks.FormDefaults(catalog, args[0], args[1])}
+	for _, kv := range args[2:] {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return fmt.Errorf("%q is not field=value", kv)
+		}
+		if strings.HasPrefix(v, "@") {
+			raw, err := readPayload(v)
+			if err != nil {
+				return err
+			}
+			v = string(raw)
+		}
+		req.Fields[k] = v
+	}
+	var res webhooks.ActResult
+	if err := c.post("/_localaws/api/events/send", req, &res); err != nil {
+		return err
+	}
+	fmt.Println(res.Summary)
+	for _, r := range res.Results {
+		printWebhookResult(req.Provider, r)
+	}
+	if res.Object != nil {
+		raw, _ := json.Marshal(res.Object)
+		fmt.Println(prettyJSON(raw))
+	}
+	return nil
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func (c *client) hooks(args []string) error {
@@ -88,74 +198,214 @@ func (c *client) hooks(args []string) error {
 	return nil
 }
 
+const hubspotUsage = `usage: localaws hubspot ls [type [search]] | show <type> <id> | links <type> <id> | schema
+       localaws hubspot new <type> [id] [key=value…]        create, checked like HubSpot's API
+       localaws hubspot set <type> <id> key=value…          update; key= clears a property
+       localaws hubspot archive <type> <id>
+       localaws hubspot associate <type> <id> <to-type> <to-id> [association type…]   an id or a label; none: the unlabelled one
+       localaws hubspot unassociate <type> <id> <to-type> <to-id> [association type…] none: the whole association
+       localaws hubspot put <type> <id> key=value…          seed: create or update, unchecked
+       localaws hubspot sync [status] | import | export     HubSpot ↔ the database's mirror tables`
+
 func (c *client) hubspot(args []string) error {
 	if len(args) == 0 || args[0] == "ls" {
-		typ := "deals"
-		if len(args) > 1 {
-			typ = args[1]
-		}
-		if len(args) <= 1 {
-			s, err := c.status()
-			if err != nil {
-				return err
-			}
-			if len(s.HubSpotTypes) == 0 {
-				fmt.Println("the local HubSpot is empty")
-				return nil
-			}
-			return table("TYPE\tOBJECTS", func(w *tabwriter.Writer) {
-				types := make([]string, 0, len(s.HubSpotTypes))
-				for t := range s.HubSpotTypes {
-					types = append(types, t)
-				}
-				sort.Strings(types)
-				for _, t := range types {
-					fmt.Fprintf(w, "%s\t%d\n", t, s.HubSpotTypes[t])
-				}
-			})
-		}
-		var objects []hubspot.Object
-		if err := c.get("/_localaws/api/hubspot/objects?type="+typ, &objects); err != nil {
-			return err
-		}
-		return table("ID\tUPDATED\tPROPERTIES", func(w *tabwriter.Writer) {
-			for _, o := range objects {
-				fmt.Fprintf(w, "%s\t%s\t%s\n", o.ID, shortTime(o.UpdatedAt), truncate(summarizeProps(o.Properties), 100))
-			}
-		})
+		return c.hubspotList(args)
 	}
-	switch args[0] {
-	case "show":
-		if len(args) != 3 {
-			return errors.New("usage: localaws hubspot show <type> <id>")
-		}
+	objectPath := func(typ, id string) string {
+		return "/_localaws/api/hubspot/objects/" + url.PathEscape(typ) + "/" + url.PathEscape(id)
+	}
+	jsonHeader := map[string]string{"Content-Type": "application/json"}
+	switch {
+	case args[0] == "sync":
+		return c.hubspotSync(args[1:])
+	case args[0] == "show" && len(args) == 3:
 		var raw []byte
-		if _, err := c.do("GET", "/_localaws/api/hubspot/objects/"+args[1]+"/"+args[2], nil, nil, &raw); err != nil {
+		if _, err := c.do("GET", objectPath(args[1], args[2]), nil, nil, &raw); err != nil {
 			return err
 		}
 		fmt.Println(prettyJSON(raw))
 		return nil
-	case "put":
-		if len(args) < 4 {
-			return errors.New("usage: localaws hubspot put <type> <id> key=value…")
+	case args[0] == "schema" && len(args) == 1:
+		var raw []byte
+		if _, err := c.do("GET", "/_localaws/api/hubspot/schema", nil, nil, &raw); err != nil {
+			return err
 		}
-		props := map[string]any{}
-		for _, kv := range args[3:] {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok {
-				return fmt.Errorf("%q is not key=value", kv)
-			}
-			props[k] = v
+		fmt.Println(prettyJSON(raw))
+		return nil
+	case args[0] == "links" && len(args) == 3:
+		var links []hubspot.Link
+		if err := c.get(objectPath(args[1], args[2])+"/associations", &links); err != nil {
+			return err
+		}
+		return printLinks(links)
+	case args[0] == "put" && len(args) >= 4:
+		props, err := keyValues(args[3:])
+		if err != nil {
+			return err
 		}
 		raw, _ := json.Marshal(props)
 		var out hubspot.Object
-		if _, err := c.do("PUT", "/_localaws/api/hubspot/objects/"+args[1]+"/"+args[2], strings.NewReader(string(raw)), map[string]string{"Content-Type": "application/json"}, &out); err != nil {
+		if _, err := c.do("PUT", objectPath(args[1], args[2]), bytes.NewReader(raw), jsonHeader, &out); err != nil {
 			return err
 		}
 		fmt.Printf("%s %s: %s\n", out.Type, out.ID, summarizeProps(out.Properties))
 		return nil
+	case args[0] == "new" && len(args) >= 2:
+		rest, id := args[2:], ""
+		if len(rest) > 0 && !strings.Contains(rest[0], "=") {
+			id, rest = rest[0], rest[1:]
+		}
+		props, err := keyValues(rest)
+		if err != nil {
+			return err
+		}
+		var out hubspot.Object
+		if err := c.post("/_localaws/api/hubspot/objects", map[string]any{"type": args[1], "id": id, "properties": props}, &out); err != nil {
+			return err
+		}
+		fmt.Printf("created %s %s: %s\n", out.Type, out.ID, summarizeProps(out.Properties))
+		return nil
+	case args[0] == "set" && len(args) >= 4:
+		props, err := keyValues(args[3:])
+		if err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(map[string]any{"properties": props})
+		var out hubspot.Object
+		if _, err := c.do("PATCH", objectPath(args[1], args[2]), bytes.NewReader(raw), jsonHeader, &out); err != nil {
+			return err
+		}
+		var cleared []string
+		for k, v := range props {
+			if v == "" {
+				cleared = append(cleared, k)
+			}
+		}
+		sort.Strings(cleared)
+		line := fmt.Sprintf("updated %s %s: %s", out.Type, out.ID, summarizeProps(out.Properties))
+		if len(cleared) > 0 {
+			line += " (cleared " + strings.Join(cleared, ", ") + ")"
+		}
+		fmt.Println(line)
+		return nil
+	case args[0] == "archive" && len(args) == 3:
+		var out hubspot.Object
+		if _, err := c.do("DELETE", objectPath(args[1], args[2]), nil, nil, &out); err != nil {
+			return err
+		}
+		fmt.Printf("archived %s %s, and its associations\n", out.Type, out.ID)
+		return nil
+	case (args[0] == "associate" || args[0] == "unassociate") && len(args) >= 5:
+		req := map[string]any{"fromType": args[1], "fromId": args[2], "toType": args[3], "toId": args[4], "types": args[5:]}
+		path := "/_localaws/api/hubspot/associations"
+		if args[0] == "unassociate" {
+			path += "/remove"
+		}
+		var links []hubspot.Link
+		if err := c.post(path, req, &links); err != nil {
+			return err
+		}
+		for _, l := range links {
+			// The server names the type in full ("company" → "companies").
+			if l.ID == args[4] {
+				fmt.Printf("%s %s → %s %s: %s\n", args[1], args[2], l.Type, l.ID, linkTypes(l.Types))
+				return nil
+			}
+		}
+		fmt.Printf("%s %s and %s %s are no longer associated\n", args[1], args[2], args[3], args[4])
+		return nil
 	}
-	return errors.New("usage: localaws hubspot ls [type] | show <type> <id> | put <type> <id> key=value…")
+	return errors.New(hubspotUsage)
+}
+
+func (c *client) hubspotList(args []string) error {
+	if len(args) <= 1 {
+		s, err := c.status()
+		if err != nil {
+			return err
+		}
+		if len(s.HubSpotTypes) == 0 {
+			fmt.Println("the local HubSpot is empty; create a record with `localaws hubspot new deals dealname=…`")
+			return nil
+		}
+		return table("TYPE\tOBJECTS", func(w *tabwriter.Writer) {
+			types := make([]string, 0, len(s.HubSpotTypes))
+			for t := range s.HubSpotTypes {
+				types = append(types, t)
+			}
+			sort.Strings(types)
+			for _, t := range types {
+				fmt.Fprintf(w, "%s\t%d\n", t, s.HubSpotTypes[t])
+			}
+		})
+	}
+	if len(args) > 3 {
+		return errors.New(hubspotUsage)
+	}
+	q := url.Values{"type": {args[1]}}
+	if len(args) == 3 {
+		q.Set("q", args[2])
+	}
+	var objects []hubspot.Object
+	if err := c.get("/_localaws/api/hubspot/objects?"+q.Encode(), &objects); err != nil {
+		return err
+	}
+	return table("ID\tUPDATED\tPROPERTIES", func(w *tabwriter.Writer) {
+		for _, o := range objects {
+			props := summarizeProps(o.Properties)
+			if o.Archived {
+				props = "(archived) " + props
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\n", o.ID, shortTime(o.UpdatedAt), truncate(props, 100))
+		}
+	})
+}
+
+// keyValues reads key=value arguments; key= is an empty value.
+func keyValues(args []string) (map[string]any, error) {
+	props := map[string]any{}
+	for _, kv := range args {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return nil, fmt.Errorf("%q is not key=value", kv)
+		}
+		props[k] = v
+	}
+	return props, nil
+}
+
+func printLinks(links []hubspot.Link) error {
+	if len(links) == 0 {
+		fmt.Println("no associations")
+		return nil
+	}
+	return table("TYPE\tID\tNAME\tASSOCIATION TYPES (this way / back)", func(w *tabwriter.Writer) {
+		for _, l := range links {
+			name := l.Name
+			if !l.Exists {
+				name = "(not in the local HubSpot)"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", l.Type, l.ID, truncate(name, 40), linkTypes(l.Types))
+		}
+	})
+}
+
+// linkTypes shows each type as "id label", with its inverse after a slash.
+func linkTypes(types []hubspot.LinkType) string {
+	parts := make([]string, 0, len(types))
+	for _, t := range types {
+		part := strconv.Itoa(t.TypeID)
+		if t.Label != "" {
+			part += " " + t.Label
+		} else if t.Default {
+			part += " (unlabelled)"
+		}
+		if t.InverseTypeID != 0 {
+			part += fmt.Sprintf(" / %d", t.InverseTypeID)
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // summarizeProps shows the properties people look for first.

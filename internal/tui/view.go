@@ -55,16 +55,28 @@ func counts(st *serverStatus) string {
 }
 
 func (m *Model) tabBar() string {
-	var b strings.Builder
+	labels := make([]string, len(m.tabs))
 	for i, t := range m.tabs {
-		label := fmt.Sprintf("%d %s", i+1, t.view.name())
+		label := t.view.name()
+		if i < 10 {
+			label = fmt.Sprintf("%d %s", (i+1)%10, label) // the tenth tab is 0
+		}
 		if i == m.active {
-			b.WriteString(styleTabActive.Render(label))
+			labels[i] = styleTabActive.Render(label)
 		} else {
-			b.WriteString(styleTab.Render(label))
+			labels[i] = styleTab.Render(label)
 		}
 	}
-	return ansi.Truncate(b.String(), m.width, "…")
+	// On a narrow terminal the bar starts late enough to show the active tab.
+	first := 0
+	for first < m.active && ansi.StringWidth("‹"+strings.Join(labels[first:m.active+1], "")) > m.width {
+		first++
+	}
+	bar := strings.Join(labels[first:], "")
+	if first > 0 {
+		bar = styleMuted.Render("‹") + bar
+	}
+	return ansi.Truncate(bar, m.width, "…")
 }
 
 // captionView is the line above the body: what the body shows and where.

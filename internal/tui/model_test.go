@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func mustShow(t *testing.T, m *Model, texts ...string) {
@@ -43,11 +44,18 @@ func TestKeysSwitchTabs(t *testing.T) {
 		{"shift+tab", "Queues", "goodwin-zapier-integration-delivery-sandbox.fifo"},
 		{"left", "Functions", "sqs goodwin-payment-processor-sandbox"},
 		{"right", "Queues", "after 3"},
-		{"9", "Hooks", "zapier"},
+		{"6", "Inbox", "No mail in the local Nylas yet"},
+		{"7", "HubSpot", "No HubSpot objects yet"},
+		{"8", "Stripe", "$1,234.56"},
+		{"9", "Events", "Refund (from the Dashboard)"},
+		{"0", "Scenarios", "No scenarios"},
+		// The tabs after the tenth have no key: tab and the arrows reach them.
+		{"tab", "Replay", "aeroapi.flightaware.com"},
+		{"tab", "Hooks", "zapier"},
 		{"tab", "Invocations", "TypeError"},
 		{"shift+tab", "Hooks", "zapier"},
-		{"8", "Replay", "aeroapi.flightaware.com"},
-		{"7", "Stripe", "$1,234.56"},
+		{"left", "Replay", "aeroapi.flightaware.com"},
+		{"5", "Outbox", "mail"},
 	}
 	for _, s := range steps {
 		press(t, m, s.key)
@@ -55,6 +63,29 @@ func TestKeysSwitchTabs(t *testing.T) {
 			t.Fatalf("after %s the tab is %s, want %s", s.key, got, s.tab)
 		}
 		mustShow(t, m, s.text)
+	}
+}
+
+func TestTheTabBarNumbersTenTabsAndKeepsTheActiveOneInView(t *testing.T) {
+	m := start(t, newFakeServer(t))
+	bar := ansi.Strip(m.tabBar())
+	for _, want := range []string{"1 Invocations", "6 Inbox", "9 Events", "0 Scenarios", " Replay ", " Hooks "} {
+		if !strings.Contains(bar, want) {
+			t.Errorf("the bar %q lacks %q", bar, want)
+		}
+	}
+	if strings.Contains(bar, "1 Replay") || strings.Contains(bar, "2 Hooks") {
+		t.Errorf("a tab past the tenth has a number: %q", bar)
+	}
+
+	send(t, m, tea.WindowSizeMsg{Width: 50, Height: 30})
+	gotoTab(t, m, "Hooks")
+	if bar := ansi.Strip(m.tabBar()); !strings.HasPrefix(bar, "‹") || !strings.Contains(bar, "Hooks") || strings.Contains(bar, "Invocations") {
+		t.Fatalf("on a narrow terminal the bar is %q", bar)
+	}
+	gotoTab(t, m, "Invocations")
+	if bar := ansi.Strip(m.tabBar()); !strings.HasPrefix(bar, " 1 Invocations") {
+		t.Fatalf("back on the first tab the bar is %q", bar)
 	}
 }
 

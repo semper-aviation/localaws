@@ -104,3 +104,14 @@ func TestOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestNamesSkipsWebhooksLocalawsSent(t *testing.T) {
+	store := outbox.New(10)
+	a := New(store, nil)
+	store.Add(outbox.Item{Kind: outbox.Webhook, Meta: map[string]string{"hook": "zapier"}})
+	// A Nylas notification localaws sent is kept as a webhook too.
+	store.Add(outbox.Item{Kind: outbox.Webhook, Meta: map[string]string{"provider": "nylas"}})
+	if got := a.Names(); len(got) != 1 || got[0] != "zapier" {
+		t.Fatalf("names %q", got)
+	}
+}

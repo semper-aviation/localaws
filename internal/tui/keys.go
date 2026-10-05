@@ -22,7 +22,7 @@ var keys = struct {
 	filter:   key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter")),
 	open:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open")),
 	back:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
-	digits:   key.NewBinding(key.WithKeys("1", "2", "3", "4", "5", "6", "7", "8", "9"), key.WithHelp("1-9", "tab")),
+	digits:   key.NewBinding(key.WithKeys("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"), key.WithHelp("1-9,0", "tab")),
 	nextTab:  key.NewBinding(key.WithKeys("tab", "right"), key.WithHelp("tab/→", "next tab")),
 	prevTab:  key.NewBinding(key.WithKeys("shift+tab", "left"), key.WithHelp("shift+tab/←", "previous tab")),
 	up:       key.NewBinding(key.WithKeys("up", "k"), key.WithHelp("↑/k", "up")),
@@ -35,10 +35,13 @@ var keys = struct {
 	halfDown: key.NewBinding(key.WithKeys("ctrl+d"), key.WithHelp("ctrl+d", "½ page down")),
 }
 
-// digit is the tab a 1–9 key picks.
+// digit is the tab a 1–9 key picks; 0 is the tenth.
 func digit(k tea.KeyMsg) (int, bool) {
 	if k.Type == tea.KeyRunes && len(k.Runes) == 1 && k.Runes[0] >= '1' && k.Runes[0] <= '9' {
 		return int(k.Runes[0] - '1'), true
+	}
+	if k.Type == tea.KeyRunes && len(k.Runes) == 1 && k.Runes[0] == '0' {
+		return 9, true
 	}
 	return 0, false
 }
@@ -59,8 +62,13 @@ func (m *Model) helpView() string {
 	}
 	var own []key.Binding
 	ownEnter, ownK := false, false
+	if m.detail != nil {
+		for _, a := range m.detail.keys {
+			own = append(own, a.key)
+		}
+	}
 	for _, a := range m.current().view.keys() {
-		if m.detail == nil || a.onItem {
+		if m.detail == nil || (a.onItem && m.detail.row.item != nil) {
 			own = append(own, a.key)
 			ownEnter = ownEnter || slices.Contains(a.key.Keys(), "enter")
 			ownK = ownK || slices.Contains(a.key.Keys(), "k")

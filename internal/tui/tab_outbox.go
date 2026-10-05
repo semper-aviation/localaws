@@ -240,6 +240,6 @@ func sendgridEvent(m *Model, r row) tea.Cmd {
 	}
 	m.openModal(newForm("SendGrid event for "+it.Subject, "send", func(m *Model, f *form) (tea.Cmd, error) {
 		return sendWebhook(m, webhookRequest{Provider: "sendgrid", Event: f.value(0), Ref: it.ID}), nil
-	}).field("Event", "delivered", "processed, delivered, open, click, bounce, dropped, spamreport"))
+	}).field("Event", "delivered", "processed, delivered, deferred, bounce, dropped, open, click, spamreport, unsubscribe, group_unsubscribe"))
 	return nil
 }

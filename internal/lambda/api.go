@@ -99,6 +99,8 @@ func (a *API) ServeFunctionURL(w http.ResponseWriter, r *http.Request) {
 		writeManagerError(w, err)
 		return
 	}
+	// Function URLs name the invocation, as the Invoke API does.
+	w.Header().Set("x-amzn-RequestId", res.RequestID)
 	if res.Failed() {
 		writeURLError(w)
 		return

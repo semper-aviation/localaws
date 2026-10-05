@@ -23,6 +23,8 @@
   nav { display: flex; gap: 2px; padding: 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto; }
   nav button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 12px; color: var(--muted); font: inherit; cursor: pointer; white-space: nowrap; }
   nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+  /* Twelve tabs: on a phone they wrap rather than hide off to the side. */
+  @media (max-width: 700px) { nav { flex-wrap: wrap; padding: 0 8px; } nav button { padding: 8px 8px; } }
   main { padding: 16px 20px; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); }
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -42,6 +44,16 @@
   textarea { width: 100%; min-height: 90px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
   iframe { width: 100%; height: 520px; border: 1px solid var(--line); background: #fff; }
   .wrap { overflow-x: auto; }
+  /* HubSpot tab */
+  .hsgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px 12px; margin: 8px 0; }
+  .hsform label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+  .hsform input, .hsform select { width: 100%; }
+  .hsform label.hspick { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; }
+  .hsform label.hspick input { width: auto; }
+  .hschip { display: inline-block; background: var(--code); border-radius: 4px; padding: 1px 6px; margin: 1px 0; white-space: nowrap; }
+  .hschip button.act { padding: 0 4px; }
+  .hsassoc { border-top: 1px solid var(--line); padding: 6px 0; display: flex; flex-direction: column; gap: 4px; }
+  td.hsvalue { word-break: break-word; }
 </style>
 </head>
 <body>
@@ -52,7 +64,7 @@
 <nav id="tabs"></nav>
 <main id="view"></main>
 <script>
-const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'HubSpot', 'Stripe', 'Replay', 'S3']
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Replay', 'S3']
 let kind = ''
 let hsType = ''
 let tab = location.hash.slice(1) || 'Invocations'
@@ -106,7 +118,7 @@ async function refresh() {
     document.getElementById('meta').textContent =
       `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
       (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
-    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Replay: replayTab, S3: s3 }[tab]
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3 }[tab]
     const html = render ? await render() : ''
     if (stale()) return
     // Rewriting unchanged markup would reload iframes and drop scroll and selection.
@@ -237,24 +249,286 @@ async function outboxTab() {
   return html
 }
 
+// --- HubSpot: browse the local CRM and edit it as a HubSpot user. Every
+// edit goes through /_localaws/api/hubspot/…, which takes the API's own
+// write paths.
+let hsQuery = ''
+let hsSchema = { types: [], properties: {}, associationTypes: [] }
+// HubSpot's own properties people set first, offered when localaws.json
+// defines none for the type.
+const HS_COMMON = { contacts: ['email', 'firstname', 'lastname', 'phone'], companies: ['name', 'domain'], deals: ['dealname', 'pipeline', 'dealstage', 'amount', 'closedate'] }
+const hsName = o => { const p = o.properties || {}; return p.dealname || p.name || [p.firstname, p.lastname].filter(Boolean).join(' ') || p.email || p.subject || p.hs_email_subject || p.domain || '' }
+const hsPath = (type, id) => `/_localaws/api/hubspot/objects/${encodeURIComponent(type)}/${encodeURIComponent(id)}`
+const hsDefs = type => { const defs = (hsSchema.properties || {})[type] || []; return defs.length ? defs : (HS_COMMON[type] || []).map(name => ({ name })) }
+const hsTypes = () => [...new Set([...Object.keys(status.hubspotTypes || {}), ...list(hsSchema.types), hsType])].filter(Boolean).sort()
+// hsTypeText shows a type as read from this record, then read back.
+const hsTypeText = t => `${t.typeId}${t.label ? ' ' + t.label : t.default ? ' unlabelled' : ''}${t.inverseTypeId ? ' / ' + t.inverseTypeId : ''}`
+
 async function hubspotTab() {
-  const types = Object.keys(status.hubspotTypes || {}).sort()
-  if (!hsType && types.length) hsType = types.includes('deals') ? 'deals' : types[0]
-  if (!types.length) return '<p class="muted">The local HubSpot is empty. Objects appear as the code creates them, or seed one with <code>localaws hubspot put deals 123 dealname="…"</code>.</p>'
-  const rows = list(await api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(hsType)}`))
-  let html = `<div class="toolbar"><select id="hsType">${types.map(t => `<option ${t === hsType ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
-    <div class="wrap"><table><tr><th>ID</th><th>Updated</th><th>Properties</th></tr>`
+  hsSchema = await api('/_localaws/api/hubspot/schema').catch(() => hsSchema)
+  const counts = status.hubspotTypes || {}
+  const held = Object.keys(counts).sort()
+  if (!hsType) hsType = held.includes('deals') ? 'deals' : (held[0] || 'deals')
+  const q = hsQuery ? `&q=${encodeURIComponent(hsQuery)}` : ''
+  const [objects, sync] = await Promise.all([api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(hsType)}${q}`),
+    api('/_localaws/api/hubspot/sync?limit=40').catch(err => ({ error: err.message }))])
+  const rows = list(objects)
+  let html = hsSyncHTML(sync) + `<div class="toolbar"><select id="hsType">${hsTypes().map(t => `<option value="${esc(t)}" ${t === hsType ? 'selected' : ''}>${esc(t)}${counts[t] ? ` (${counts[t]})` : ''}</option>`).join('')}</select>
+    <input id="hsQuery" type="search" placeholder="find: id, name, email…" value="${esc(hsQuery)}">
+    <button class="act" data-hsnew>New record…</button></div><div id="hsBox"></div>
+    <div class="wrap"><table><tr><th>ID</th><th>Name</th><th>Updated</th></tr>`
   for (const o of rows) {
-    const props = Object.entries(o.properties || {}).slice(0, 4).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' ')
-    html += `<tr class="clickable" data-hs="${esc(o.id)}"><td>${esc(o.id)}</td><td>${time(o.updatedAt)}</td><td class="muted">${props}</td></tr>`
+    html += `<tr class="clickable" data-hs="${esc(o.id)}"><td>${esc(o.id)}</td><td>${esc(hsName(o))}${o.archived ? ' <span class="muted">(archived)</span>' : ''}</td><td>${time(o.updatedAt)}</td></tr>`
   }
   html += '</table></div>'
+  if (!rows.length) html += `<p class="muted">${hsQuery ? 'Nothing matches.' : `No ${esc(hsType)} yet. Objects appear as the code creates them, or make one with New record.`}</p>`
   if (selected) {
-    const d = await api(`/_localaws/api/hubspot/objects/${encodeURIComponent(hsType)}/${encodeURIComponent(selected)}`).catch(() => null)
-    if (d && d.object) html += `<div class="detail"><h3>${esc(hsType)} ${esc(d.object.id)}</h3><h3>Properties</h3><pre>${esc(JSON.stringify(d.object.properties, null, 2))}</pre><h3>Associations</h3><pre>${esc(JSON.stringify(d.associations, null, 2))}</pre></div>`
+    const d = await api(hsPath(hsType, selected)).catch(() => null)
+    if (d && d.object) html += hsRecord(d.object, list(d.links))
   }
   return html
 }
+
+// --- the HubSpot sync (hubspot.sync): a collapsed section whose summary
+// says how it is doing; open, it lists the tables, what fails and the last
+// writes each way.
+let hsSyncOpen = false
+const hsDirection = d => ({ toDatabase: 'HubSpot → database', toHubSpot: 'database → HubSpot' }[d] || d)
+
+function hsSyncHTML(st) {
+  if (st.error) return `<p class="error">HubSpot sync: ${esc(st.error)}</p>`
+  if (!st.enabled) return `<p class="muted">HubSpot sync off: ${esc(st.reason)}.</p>`
+  const failing = list(st.failing), problems = list(st.tables).filter(t => t.problem)
+  const state = !st.connected ? '<span class="error">not connected</span>'
+    : failing.length || problems.length || st.changeLogProblem ? `<span class="error">${failing.length} failing, ${problems.length} table problem(s)</span>` : '<span class="ok">in step</span>'
+  let html = `<details id="hsSync" class="detail" style="margin:0 0 12px" ${hsSyncOpen ? 'open' : ''}><summary><b>Sync with the database</b> · ${state}
+    <span class="muted">· ${st.queuedToDatabase} queued for the database</span></summary>
+    <div class="muted" style="margin-top:6px">${esc(st.changeLog)}${st.pollIntervalMs ? ` · polled every ${st.pollIntervalMs} ms` : ''}</div>
+    ${st.lastError ? `<pre class="error">${esc(st.lastError)}</pre>` : ''}${st.changeLogProblem ? `<pre class="error">${esc(st.changeLogProblem)}</pre>` : ''}
+    <div class="toolbar" style="margin-top:8px"><button class="act" data-hssync="import">Import tables → HubSpot…</button>
+      <button class="act" data-hssync="export">Export HubSpot → tables…</button></div>
+    <h3>Tables</h3><div class="wrap"><table><tr><th>Table</th><th>Kind</th><th>Type</th><th>Direction</th></tr>${list(st.tables).map(t =>
+      `<tr><td>${t.problem ? '<span class="error">✗</span>' : '<span class="ok">✓</span>'} <code>${esc(t.table)}</code>${t.problem ? `<div class="error">${esc(t.problem)}</div>` : ''}</td>
+       <td>${esc(t.kind)}</td><td>${esc(t.objectType)}</td><td>${esc(t.direction)}</td></tr>`).join('')}</table></div>
+    <h3 style="margin-top:12px">Failing</h3>${failing.length ? `<div class="wrap"><table><tr><th>Direction</th><th>Item</th><th>Error</th><th>Attempts</th><th>Next try</th></tr>${failing.map(f =>
+      `<tr><td>${esc(hsDirection(f.direction))}</td><td><code>${esc(f.key)}</code></td><td class="error">${esc(f.error)}</td><td>${f.attempts}</td><td>${time(f.nextRetry)}</td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing.</p>'}`
+  for (const dir of ['toDatabase', 'toHubSpot']) {
+    const ops = list(st.recent).filter(o => o.direction === dir).slice(0, 20)
+    html += `<h3 style="margin-top:12px">Last writes ${hsDirection(dir)}</h3>${ops.length ? `<div class="wrap"><table><tr><th>Time</th><th>Action</th><th>Table</th><th>Object</th></tr>${ops.map(o =>
+      `<tr><td>${time(o.time)}</td><td>${esc(o.action)}</td><td><code>${esc(o.table)}</code></td><td>${esc(o.object)}${o.error ? `<div class="error">${esc(o.error)}</div>` : ''}</td></tr>`).join('')}</table></div>` : '<p class="muted">None yet.</p>'}`
+  }
+  return html + '</details>'
+}
+
+// toggle does not bubble; capturing it keeps the section as the user left it
+// across redraws.
+document.getElementById('view').addEventListener('toggle', e => { if (e.target.id === 'hsSync') hsSyncOpen = e.target.open }, true)
+
+async function hsSyncAct(what) {
+  const ask = what === 'import'
+    ? 'Load every row with a HubSpot id from the mirror tables into the local HubSpot?'
+    : 'Write every synced object and association in the local HubSpot to the mirror tables?'
+  if (!confirm(ask)) return
+  const res = await api(`/_localaws/api/hubspot/sync/${what}`, { method: 'POST', body: '{}' })
+  if (what === 'import') {
+    const parts = Object.keys(res.imported || {}).sort().map(t => `${t}: ${res.imported[t]}`)
+    alert(parts.length ? `Imported ${parts.join(', ')}` : 'No rows with a HubSpot id to import.')
+  } else {
+    alert(`${res.queued} object(s) and association(s) queued for the database.`)
+  }
+  refresh()
+}
+
+function hsRecord(o, links) {
+  const ref = `${esc(o.type)}|${esc(o.id)}`
+  const props = Object.keys(o.properties || {}).sort().map(k =>
+    `<tr><td><code>${esc(k)}</code></td><td class="hsvalue">${o.properties[k] === '' ? '<span class="muted">(empty)</span>' : esc(o.properties[k])}</td></tr>`).join('')
+  const assocs = links.map(l => {
+    const to = `${esc(l.type)}|${esc(l.id)}`
+    const types = list(l.types).map(t => `<span class="hschip">${esc(hsTypeText(t))}${t.default ? '' : ` <button class="act" title="remove this label" data-hsunlabel="${to}|${t.typeId}">×</button>`}</span>`).join(' ')
+    // A block per association rather than a table row: it fits a phone.
+    return `<div class="hsassoc"><div>${esc(l.type)} ${l.exists ? `<button class="act" data-hsgo="${to}">${esc(l.id)}</button> ${esc(l.name)}` : `${esc(l.id)} <span class="muted">not in the local HubSpot</span>`}
+      <button class="act" data-hsunassoc="${to}">Remove</button></div><div>${types}</div></div>`
+  }).join('')
+  return `<div class="detail"><h3>${esc(o.type)} ${esc(o.id)} ${esc(hsName(o))}${o.archived ? ' <span class="muted">(archived)</span>' : ''}</h3>
+    <div class="muted">created ${new Date(o.createdAt).toLocaleString()} · updated ${new Date(o.updatedAt).toLocaleString()}</div>
+    ${o.archived ? '' : `<div class="toolbar" style="margin-top:8px"><button class="act" data-hsedit="${ref}">Edit properties…</button>
+      <button class="act" data-hsassoc="${ref}">Associate…</button><button class="act" data-hsarchive="${ref}">Archive</button></div>`}
+    <h3>Properties</h3><div class="wrap"><table>${props || '<tr><td class="muted">(none)</td></tr>'}</table></div>
+    <h3 style="margin-top:12px">Associations <span class="muted">type as read from here / read back</span></h3>
+    ${assocs || '<p class="muted">(none)</p>'}</div>`
+}
+
+// hsField is an input for one property: a select for an enumeration's
+// options (keeping a value it does not list), else text.
+function hsField(def, value) {
+  const label = `<code>${esc(def.name)}</code>${def.label && def.label !== def.name ? ` <span class="muted">${esc(def.label)}</span>` : ''}`
+  const attrs = `data-prop="${esc(def.name)}" data-before="${esc(value ?? '')}"`
+  const options = list(def.options)
+  if (options.length && def.fieldType !== 'checkbox') {
+    const values = options.map(o => o.value)
+    const extra = value && !values.includes(value) ? [{ value, label: value }] : []
+    return `<label>${label}<select ${attrs}><option value=""></option>${[...options, ...extra].map(o =>
+      `<option value="${esc(o.value)}" ${o.value === value ? 'selected' : ''}>${esc(o.label && o.label !== o.value ? `${o.label} (${o.value})` : o.value)}</option>`).join('')}</select></label>`
+  }
+  const hint = options.length ? options.map(o => o.value).join(';') : def.type === 'number' ? 'a number' : ''
+  return `<label>${label}<input ${attrs} value="${esc(value ?? '')}" placeholder="${esc(hint)}"></label>`
+}
+
+function hsPropFields(type, current) {
+  const defs = Object.fromEntries(hsDefs(type).map(d => [d.name, d]))
+  const names = [...Object.keys(current).sort(), ...Object.keys(defs).filter(n => !(n in current))]
+  return `<div class="hsgrid">${names.map(n => hsField(defs[n] || { name: n }, current[n])).join('')}</div>`
+}
+
+// hsChanges reads the property fields and the extra name=value lines:
+// values that changed, and '' (which clears in HubSpot) for emptied ones.
+function hsChanges(box, keepEmpty) {
+  const out = {}
+  for (const el of box.querySelectorAll('[data-prop]')) {
+    if (el.value.trim() !== el.dataset.before) out[el.dataset.prop] = el.value.trim()
+  }
+  for (const [i, line] of box.querySelector('.hsmore').value.split('\n').entries()) {
+    const text = line.trim()
+    if (!text || text.startsWith('#')) continue
+    const at = text.indexOf('=')
+    if (at < 1) throw new Error(`line ${i + 1} is not name=value: ${text}`)
+    out[text.slice(0, at).trim()] = text.slice(at + 1).trim()
+  }
+  if (!keepEmpty) for (const k of Object.keys(out)) if (out[k] === '') delete out[k]
+  return out
+}
+
+const hsMore = '<label>More properties <span class="muted">one name=value per line</span><textarea class="hsmore" placeholder="hs_custom_property=value"></textarea></label>'
+
+function hsOpen(html) {
+  paused = true
+  const box = document.getElementById('hsBox')
+  box.innerHTML = `<div class="detail hsform">${html}</div>`
+  // On a phone the button that opened it may be a screen further down.
+  box.scrollIntoView({ block: 'nearest' })
+}
+
+function hsNewForm() {
+  hsOpen(`<h3>New HubSpot record</h3><div class="hsgrid">
+    <label>Type<input id="hsNewType" list="hsTypeList" value="${esc(hsType)}" autocapitalize="off"></label>
+    <datalist id="hsTypeList">${hsTypes().map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+    <label>ID <span class="muted">optional</span><input id="hsNewId" inputmode="numeric" placeholder="the next HubSpot id"></label></div>
+    <div id="hsNewProps">${hsPropFields(hsType, {})}</div>${hsMore}
+    <div class="toolbar"><button class="act" data-hscreate>Create</button><button class="act" data-close>Cancel</button></div>`)
+}
+
+async function hsEditForm(type, id) {
+  const d = await api(hsPath(type, id))
+  hsOpen(`<h3>Edit ${esc(type)} ${esc(id)}</h3><p class="muted">Empty a field to clear the property, as HubSpot does.</p>
+    ${hsPropFields(type, d.object.properties || {})}${hsMore}
+    <div class="toolbar"><button class="act" data-hssave="${esc(type)}|${esc(id)}">Save</button><button class="act" data-close>Cancel</button></div>`)
+}
+
+// hsKinds are the association types to offer from one type to another.
+function hsKinds(from, to) {
+  // The pair's own labels first, then labels configured without a pair.
+  const all = list(hsSchema.associationTypes).filter(a => !a.default)
+  const kinds = [...all.filter(a => a.fromType === from && a.toType === to), ...all.filter(a => !a.fromType && a.label)]
+  return `<option value="">unlabelled (the pair's default type)</option>${kinds.map(a =>
+    `<option value="${a.typeId}">${a.typeId}${a.label ? ' ' + esc(a.label) : ''}${a.fromType ? '' : ' (any objects)'}</option>`).join('')}`
+}
+
+function hsAssocForm(type, id) {
+  const to = hsTypes().find(t => t !== type) || type
+  hsOpen(`<h3>Associate ${esc(type)} ${esc(id)}</h3><div class="hsgrid">
+    <label>With a<select id="hsAssocType" data-from="${esc(type)}">${hsTypes().map(t => `<option value="${esc(t)}" ${t === to ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+    <label>Find <span class="muted">id, name, email…</span><input id="hsAssocFind" type="search"></label></div>
+    <div class="toolbar"><button class="act" data-hsfind>Find</button></div><div id="hsAssocResults"></div>
+    <div class="hsgrid"><label>Association type<select id="hsAssocKind">${hsKinds(type, to)}</select></label>
+    <label>…or another type id or label<input id="hsAssocOther"></label></div>
+    <div class="toolbar"><button class="act" data-hsassociate="${esc(type)}|${esc(id)}">Associate</button><button class="act" data-close>Cancel</button></div>`)
+}
+
+async function hsFind(from) {
+  const type = document.getElementById('hsAssocType').value
+  const q = document.getElementById('hsAssocFind').value.trim()
+  const found = list(await api(`/_localaws/api/hubspot/objects?type=${encodeURIComponent(type)}&q=${encodeURIComponent(q)}`))
+    .filter(o => !o.archived && !(o.type === from[0] && o.id === from[1]))
+  const exact = found.find(o => o.id === q)
+  const shown = (exact ? [exact] : found).slice(0, 20)
+  document.getElementById('hsAssocResults').innerHTML = shown.length ? shown.map((o, i) =>
+    `<label class="hspick"><input type="radio" name="hsAssocTo" value="${esc(o.id)}" ${i === 0 ? 'checked' : ''}> ${esc(o.id)} <span class="muted">${esc(hsName(o))}</span></label>`).join('') +
+    (found.length > shown.length ? `<div class="muted">${found.length - shown.length} more; narrow the search</div>` : '')
+    : `<p class="muted">No live ${esc(type)} matches.</p>`
+}
+
+async function hsAct(d) {
+  const go = (type, id) => { paused = false; hsType = type; selected = id; hsQuery = ''; refresh() }
+  if (d.hsnew !== undefined) hsNewForm()
+  if (d.hsedit) await hsEditForm(...d.hsedit.split('|'))
+  if (d.hsassoc) hsAssocForm(...d.hsassoc.split('|'))
+  if (d.hsgo) go(...d.hsgo.split('|'))
+  if (d.hsfind !== undefined) await hsFind(document.querySelector('[data-hsassociate]').dataset.hsassociate.split('|'))
+  if (d.hscreate !== undefined) {
+    const box = document.getElementById('hsBox')
+    const type = document.getElementById('hsNewType').value.trim()
+    if (!type) throw new Error('give the object type')
+    const o = await api('/_localaws/api/hubspot/objects', { method: 'POST', body: JSON.stringify({ type, id: document.getElementById('hsNewId').value.trim(), properties: hsChanges(box, false) }) })
+    go(o.type, o.id)
+  }
+  if (d.hssave) {
+    const [type, id] = d.hssave.split('|')
+    const properties = hsChanges(document.getElementById('hsBox'), true)
+    if (!Object.keys(properties).length) throw new Error('nothing changed')
+    await api(hsPath(type, id), { method: 'PATCH', body: JSON.stringify({ properties }) })
+    go(type, id)
+  }
+  if (d.hsassociate) {
+    const [fromType, fromId] = d.hsassociate.split('|')
+    const picked = document.querySelector('input[name="hsAssocTo"]:checked')
+    if (!picked) throw new Error('find the record to associate with first')
+    const other = document.getElementById('hsAssocOther').value.trim()
+    const kind = other || document.getElementById('hsAssocKind').value
+    await api('/_localaws/api/hubspot/associations', { method: 'POST', body: JSON.stringify({
+      fromType, fromId, toType: document.getElementById('hsAssocType').value, toId: picked.value, types: kind ? [kind] : [] }) })
+    go(fromType, fromId)
+  }
+  const unassociate = async (to, types) => {
+    await api('/_localaws/api/hubspot/associations/remove', { method: 'POST', body: JSON.stringify({ fromType: hsType, fromId: selected, toType: to[0], toId: to[1], types }) })
+    refresh()
+  }
+  if (d.hsunassoc && confirm(`Remove the association between ${hsType} ${selected} and ${d.hsunassoc.replace('|', ' ')}?`)) await unassociate(d.hsunassoc.split('|'), [])
+  if (d.hsunlabel) { const [type, id, typeId] = d.hsunlabel.split('|'); await unassociate([type, id], [typeId]) }
+  if (d.hsarchive) {
+    const [type, id] = d.hsarchive.split('|')
+    if (confirm(`Archive ${type} ${id}? Its associations are removed too.`)) { await api(hsPath(type, id), { method: 'DELETE' }); refresh() }
+  }
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-hsnew],[data-hsedit],[data-hsassoc],[data-hsgo],[data-hsfind],[data-hscreate],[data-hssave],[data-hsassociate],[data-hsunassoc],[data-hsunlabel],[data-hsarchive],[data-hssync]')
+  if (!t) return
+  lastHTML = ''
+  t.disabled = true
+  try {
+    if (t.dataset.hssync) await hsSyncAct(t.dataset.hssync)
+    else await hsAct(t.dataset)
+  } catch (err) {
+    // A form stays open to fix; anything else must not leave the page paused.
+    if (document.querySelector('#hsBox .hsform')) showError('hsBox', err)
+    else { paused = false; alert(err.message || String(err)); refresh() }
+  } finally {
+    t.disabled = false
+  }
+})
+
+document.getElementById('view').addEventListener('change', e => {
+  if (e.target.id === 'hsQuery') { hsQuery = e.target.value.trim(); selected = null; refresh() }
+  if (e.target.id === 'hsNewType') document.getElementById('hsNewProps').innerHTML = hsPropFields(e.target.value.trim(), {})
+  if (e.target.id === 'hsAssocType') {
+    document.getElementById('hsAssocKind').innerHTML = hsKinds(e.target.dataset.from, e.target.value)
+    document.getElementById('hsAssocResults').innerHTML = ''
+  }
+})
+document.getElementById('view').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.id === 'hsAssocFind') { e.preventDefault(); document.querySelector('[data-hsfind]').click() }
+})
 
 async function stripeTab() {
   const rows = list(await api('/_localaws/api/stripe/intents'))
@@ -406,6 +680,344 @@ async function act(t, d) {
   }
   if (d.clearreplay && confirm(`Delete the recordings for ${d.clearreplay}?`)) { await api('/_localaws/api/replay/clear', { method: 'POST', body: JSON.stringify({ var: d.clearreplay }) }); refresh() }
 }
+
+// --- Inbox: the local Nylas's mail. Composing stores a message there and
+// sends the signed message.created a real arrival would.
+async function inboxTab() {
+  const rows = list(await api('/_localaws/api/nylas/messages?limit=200'))
+  const fn = (status.webhooks || {}).nylas
+  let html = `<div class="toolbar"><button class="act" data-mailcompose>Compose inbound…</button>
+    <span class="muted">${fn ? `New mail is announced to <code>${esc(fn)}</code>.` : 'localaws.json has no webhooks.nylas function: mail is stored, not announced.'}</span></div>
+    <div id="mailBox"></div>
+    <div class="wrap"><table><tr><th>Time</th><th>Mailbox</th><th>Folder</th><th>From</th><th>Subject</th><th>Webhook</th></tr>`
+  for (const m of rows) {
+    const last = list(m.deliveries).slice(-1)[0]
+    const hook = !last ? '' : last.error ? '<span class="error">failed</span>' : `<span class="${last.status < 400 ? 'ok' : 'error'}">${last.status}</span>`
+    html += `<tr class="clickable" data-mail="${esc(m.id)}"><td>${new Date(m.date * 1000).toLocaleTimeString()}</td><td>${esc(m.mailbox)}</td>
+      <td class="muted">${esc(list(m.folders).join(', '))}</td><td>${esc(mailPeople(m.from))}</td>
+      <td>${m.unread ? '<b>' : ''}${esc(m.subject || '(no subject)')}${m.unread ? '</b>' : ''}${list(m.attachments).length ? ` <span class="muted">(${m.attachments.length} att.)</span>` : ''}</td><td>${hook}</td></tr>`
+  }
+  html += '</table></div>'
+  if (rows.length === 0) html += '<p class="muted">No mail yet. Compose an inbound email, or seed a mailbox in localaws.json (nylas.grants).</p>'
+  if (selected) {
+    const m = await api(`/_localaws/api/nylas/messages/${encodeURIComponent(selected)}`).catch(() => null)
+    if (m && m.id) html += mailDetail(m)
+  }
+  return html
+}
+
+const mailPeople = ps => list(ps).map(p => p.name ? `${p.name} <${p.email}>` : p.email).join(', ')
+
+function mailDetail(m) {
+  const sends = list(m.deliveries).map(d => `<tr><td>${time(d.at)}</td><td>${esc(d.event)}</td>
+    <td>${d.error ? `<span class="error">${esc(d.error)}</span>` : `${esc(d.function)} → <span class="${d.status < 400 ? 'ok' : 'error'}">${d.status}</span>`}</td>
+    <td>${d.invocation ? `<button class="act" data-mailinv="${esc(d.invocation)}">Invocation</button>` : ''}</td></tr>`).join('')
+  const last = list(m.deliveries).slice(-1)[0]
+  return `<div class="detail"><h3>${esc(m.subject || '(no subject)')}</h3>
+    <div class="muted">${esc(mailPeople(m.from))} → ${esc(mailPeople(m.to))}${list(m.cc).length ? ' · cc ' + esc(mailPeople(m.cc)) : ''}</div>
+    <div class="muted">${esc(m.mailbox)} · ${esc(list(m.folders).join(', '))} · ${m.unread ? 'unread' : 'read'} · thread <code>${esc(m.thread_id)}</code> · <code>${esc(m.id)}</code></div>
+    <div class="toolbar" style="margin-top:8px"><button class="act" data-mailreply="${esc(m.id)}">Follow-up in thread…</button>
+      <button class="act" data-mailsent="${esc(m.id)}">Mailbox reply (SENT)…</button>
+      <button class="act" data-mailread="${esc(m.id)}" data-unread="${m.unread ? '' : '1'}">Mark ${m.unread ? 'read' : 'unread'}</button>
+      <button class="act" data-mailresend="${esc(m.id)}">Resend message.created</button></div>
+    <h3>Body</h3><iframe sandbox srcdoc="${esc(m.body)}" style="height:260px"></iframe>
+    ${list(m.attachments).length ? `<h3>Attachments</h3><pre>${list(m.attachments).map(a => `${esc(a.filename)}  ${esc(a.content_type)}  ${a.size} B`).join('\n')}</pre>` : ''}
+    <h3>Webhooks</h3>${sends ? `<div class="wrap"><table>${sends}</table></div>` : '<p class="muted">None sent.</p>'}
+    ${last && last.response ? `<h3>Last answer</h3><pre>${esc(pretty(last.response))}</pre>` : ''}</div>`
+}
+
+// mailForm opens the compose box; a reply (to set) or the mailbox's own
+// reply (folder SENT) fills in the thread, subject and addresses itself.
+function mailForm(replyTo, folder) {
+  paused = true
+  const field = (id, label, value, hint) => `<label style="display:block;margin:6px 0">${label}<br><input id="${id}" value="${esc(value)}" placeholder="${esc(hint)}" style="width:100%"></label>`
+  const title = replyTo ? (folder ? 'Mailbox reply, filed in SENT' : 'Follow-up in the thread') : 'Compose an inbound email'
+  document.getElementById('mailBox').innerHTML = `<div class="detail" id="mailForm"><h3>${title}</h3>
+    ${replyTo ? '' : field('mailTo', 'To (the inbox)', '', 'ops@yourcompany.test')}
+    ${field('mailFrom', 'From', '', !replyTo ? 'Jane Flyer <jane@example.com>' : folder ? 'the mailbox' : 'the other side of the thread')}
+    ${replyTo ? '' : field('mailSubject', 'Subject', '', '')}
+    ${replyTo ? '' : field('mailFolder', 'Folder', 'INBOX', '')}
+    <label style="display:block;margin:6px 0">Body<textarea id="mailBody"></textarea></label>
+    <div class="toolbar"><label><input type="checkbox" id="mailHtml"> HTML body</label>
+      <label>Attach <input type="file" id="mailFiles" multiple></label></div>
+    <div class="toolbar"><label>Delay webhook <input id="mailDelay" type="number" min="0" step="any" style="width:5em"> s</label>
+      <label>Mark read after <input id="mailReadAfter" type="number" min="0" step="any" style="width:5em"> s</label>
+      <label><input type="checkbox" id="mailTruncated"> truncated</label>
+      <label><input type="checkbox" id="mailNoWebhook"> no webhook</label></div>
+    <div class="toolbar"><button class="act" data-mailsend="${esc(replyTo || '')}" data-folder="${esc(folder || '')}">Send</button>
+      <button class="act" data-mailclose>Close</button></div></div>`
+}
+
+const fileBase64 = file => new Promise((resolve, reject) => {
+  const reader = new FileReader()
+  reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ''))
+  reader.onerror = () => reject(reader.error)
+  reader.readAsDataURL(file)
+})
+
+// mailOutcome shows what the webhook function answered, with its invocation.
+function mailOutcome(res) {
+  const d = res.delivery
+  let html = `<div class="detail"><h3>Stored <code>${esc(res.message.id)}</code> in ${esc(res.message.mailbox)}</h3>`
+  if (res.scheduled) html += '<p class="muted">The webhook follows after the delay; it shows on the message when sent.</p>'
+  else if (!d) html += '<p class="muted">No webhook sent.</p>'
+  else if (d.error) html += `<pre class="error">Not sent: ${esc(d.error)}</pre>`
+  else html += `<div>${esc(d.event)} → ${esc(d.function)} answered <span class="${d.status < 400 ? 'ok' : 'error'}">${d.status}</span>
+    ${d.invocation ? ` <button class="act" data-mailinv="${esc(d.invocation)}">Open invocation</button>` : ''}</div><pre>${esc(pretty(d.response))}</pre>`
+  return html + '<button class="act" data-mailclose>Close</button></div>'
+}
+
+async function mailAct(t, d) {
+  const value = id => { const el = document.getElementById(id); return el ? el.value.trim() : '' }
+  const checked = id => { const el = document.getElementById(id); return !!(el && el.checked) }
+  if (d.mail) { selected = d.mail; refresh() }
+  if (d.mailcompose !== undefined) mailForm()
+  if (d.mailreply) mailForm(d.mailreply)
+  if (d.mailsent) mailForm(d.mailsent, 'SENT')
+  if (d.mailclose !== undefined) { paused = false; refresh() }
+  if (d.mailinv) { paused = false; tab = 'Invocations'; location.hash = tab; selected = d.mailinv; refresh() }
+  if (d.mailsend !== undefined) {
+    const req = { from: value('mailFrom'), body: document.getElementById('mailBody').value, html: checked('mailHtml'),
+      truncated: checked('mailTruncated'), noWebhook: checked('mailNoWebhook'),
+      delaySeconds: Number(value('mailDelay')) || 0, readAfterSeconds: Number(value('mailReadAfter')) || 0, attachments: [] }
+    if (d.mailsend) req.inReplyTo = d.mailsend
+    else Object.assign(req, { to: [value('mailTo')], subject: value('mailSubject'), folder: value('mailFolder') })
+    if (d.folder) req.folder = d.folder
+    t.disabled = true
+    try {
+      for (const file of document.getElementById('mailFiles').files) {
+        req.attachments.push({ filename: file.name, contentType: file.type || undefined, content: await fileBase64(file) })
+      }
+      const res = await api('/_localaws/api/nylas/messages', { method: 'POST', body: JSON.stringify(req) })
+      selected = res.message.id
+      document.getElementById('mailBox').innerHTML = mailOutcome(res)
+    } catch (err) {
+      t.disabled = false; showError('mailForm', err)
+    }
+  }
+  if (d.mailread) {
+    const res = await api(`/_localaws/api/nylas/messages/${encodeURIComponent(d.mailread)}/update`, { method: 'POST', body: JSON.stringify({ unread: !!d.unread }) })
+    paused = true; document.getElementById('mailBox').innerHTML = mailOutcome(res)
+  }
+  if (d.mailresend) {
+    t.disabled = true
+    const res = await api(`/_localaws/api/nylas/messages/${encodeURIComponent(d.mailresend)}/webhook`, { method: 'POST', body: JSON.stringify({ event: 'message.created' }) })
+    paused = true; document.getElementById('mailBox').innerHTML = mailOutcome(res)
+  }
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-mail],[data-mailcompose],[data-mailreply],[data-mailsent],[data-mailsend],[data-mailclose],[data-mailinv],[data-mailread],[data-mailresend]')
+  if (!t) return
+  lastHTML = ''
+  try {
+    await mailAct(t, t.dataset)
+  } catch (err) {
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
+
+// --- Scenarios: localaws.json's scenarios, a run form, and each run's steps.
+let scRun = null // the run shown below the lists
+const scClass = st => ({ succeeded: 'ok', ok: 'ok', failed: 'error', running: 'running', pending: 'running' }[st] || 'muted')
+
+async function scenariosTab() {
+  const [defs, runs] = await Promise.all([api('/_localaws/api/scenarios'), api('/_localaws/api/scenarios/runs?limit=30')])
+  if (!list(defs).length) return '<p class="muted">No scenarios: add them to the <code>scenarios</code> section of localaws.json (see the README).</p>'
+  const last = {}
+  for (const r of list(runs)) if (!last[r.scenario]) last[r.scenario] = r
+  let html = `<div class="wrap"><table><tr><th>Scenario</th><th>Parameters</th><th>Steps</th><th>Last run</th><th></th></tr>`
+  for (const sc of list(defs)) {
+    const params = list(sc.params).map(p => esc(p.name) + (p.required ? '*' : p.default ? `=${esc(p.default)}` : '')).join(' ')
+    const r = last[sc.name]
+    html += `<tr><td>${esc(sc.name)}${sc.title ? `<div class="muted">${esc(sc.title)}</div>` : ''}${sc.description ? `<div class="muted">${esc(sc.description)}</div>` : ''}</td>
+      <td class="muted">${params || '—'}</td>
+      <td class="muted">${list(sc.steps).map(s => `${s.index} ${esc(s.title)}`).join('<br>')}</td>
+      <td>${r ? `<a href="#Scenarios" data-scrun="${esc(r.id)}" class="${scClass(r.status)}">${esc(r.status)}${r.dryRun ? ' (dry run)' : ''}</a> <span class="muted">${time(r.startedAt)}</span>` : '<span class="muted">never</span>'}</td>
+      <td><button class="act" data-scopen="${esc(sc.name)}">Run…</button> <button class="act" data-scopen="${esc(sc.name)}" data-scdry="1">Dry run…</button></td></tr>`
+  }
+  html += '</table></div><div id="scBox"></div>'
+  if (list(runs).length) {
+    html += `<h3>Recent runs</h3><div class="wrap"><table><tr><th>Started</th><th>Scenario</th><th>Status</th><th>Error</th></tr>${list(runs).map(r =>
+      `<tr class="clickable" data-scrun="${esc(r.id)}"><td>${time(r.startedAt)}</td><td>${esc(r.scenario)}</td><td class="${scClass(r.status)}">${esc(r.status)}${r.dryRun ? ' (dry run)' : ''}</td><td class="muted">${esc(r.error)}</td></tr>`).join('')}</table></div>`
+  }
+  if (scRun) {
+    const r = await api(`/_localaws/api/scenarios/runs/${encodeURIComponent(scRun)}`).catch(() => null)
+    if (r && r.id) html += scRunHTML(r)
+  }
+  return html
+}
+
+function scRunHTML(r) {
+  const params = Object.entries(r.params || {}).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(' ')
+  let html = `<div class="detail"><h3>${esc(r.scenario)} <span class="muted">${esc(r.id)}</span></h3>
+    <div class="muted"><span class="${scClass(r.status)}">${esc(r.status)}</span>${r.dryRun ? ' · dry run: SQL rolled back, other steps skipped' : ''} · started ${time(r.startedAt)}${params ? ' · ' + params : ''}
+    ${r.status === 'running' ? ` <button class="act" data-sccancel="${esc(r.id)}">Cancel</button>` : ''}</div>
+    ${r.error ? `<pre class="error">${esc(r.error)}</pre>` : ''}<h3>Steps</h3>`
+  for (const s of list(r.steps)) {
+    html += `<div><span class="${scClass(s.status)}">${esc(s.status)}</span> ${s.index} · ${esc(s.title)}
+      ${s.summary ? `<span class="muted">— ${esc(s.summary)}</span>` : ''}${s.status === 'ok' || s.status === 'failed' ? ` <span class="muted">(${s.durationMs} ms)</span>` : ''}</div>
+      ${s.error ? `<pre class="error">${esc(s.error)}</pre>` : ''}
+      ${s.output !== undefined && s.output !== null ? `<details><summary class="muted">output</summary><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></details>` : ''}`
+  }
+  if (list(r.invocations).length) {
+    html += `<h3>Invocations</h3><div class="wrap"><table><tr><th>Time</th><th>Function</th><th>Step</th><th>Status</th><th>Source</th></tr>${list(r.invocations).map(i =>
+      `<tr class="clickable" data-scinv="${esc(i.id)}"><td>${time(i.enqueued)}</td><td>${esc(i.function)}</td><td>${i.step >= 0 ? i.step : ''}</td>
+       <td class="${i.status}">${esc(i.status)}</td><td class="muted">${esc(i.source)}</td></tr>`).join('')}</table></div>`
+  }
+  return html + '</div>'
+}
+
+// scForm asks for a scenario's parameters: a select for fixed choices, a
+// field with suggestions for queried ones, else a plain field.
+async function scForm(name, dry) {
+  paused = true
+  const sc = await api(`/_localaws/api/scenarios/${encodeURIComponent(name)}`)
+  const fields = list(sc.params).map((p, i) => {
+    const id = `scp${i}`
+    const label = `<div>${esc(p.name)}${p.label ? ` <span class="muted">${esc(p.label)}</span>` : ''}${p.required ? ' <span class="error">*</span>' : ''}</div>`
+    const choices = list(p.choices)
+    let input
+    if (choices.length && !p.hasQuery) {
+      input = `<select id="${id}" data-scparam="${esc(p.name)}">${p.required || p.default ? '' : '<option value=""></option>'}${choices.map(c =>
+        `<option value="${esc(c.value)}" ${c.value === p.default ? 'selected' : ''}>${esc(c.value)}${c.label ? ' — ' + esc(c.label) : ''}</option>`).join('')}</select>`
+    } else {
+      input = `<input id="${id}" data-scparam="${esc(p.name)}" value="${esc(p.default)}" list="${id}l" style="width: 100%; max-width: 420px">
+        <datalist id="${id}l">${choices.map(c => `<option value="${esc(c.value)}">${esc(c.label)}</option>`).join('')}</datalist>`
+    }
+    return `<div style="margin-bottom: 8px">${label}${input}${p.choicesError ? `<div class="error">choices query failed: ${esc(p.choicesError)}</div>` : ''}</div>`
+  }).join('')
+  document.getElementById('scBox').innerHTML = `<div class="detail"><h3>${dry ? 'Dry-run' : 'Run'} ${esc(name)}</h3>
+    ${sc.description ? `<p class="muted">${esc(sc.description)}</p>` : ''}${fields}
+    <label><input type="checkbox" id="scdry" ${dry ? 'checked' : ''}> dry run <span class="muted">(SQL rolled back, other steps skipped)</span></label>
+    <div class="toolbar" style="margin-top: 8px"><button class="act" data-scstart="${esc(name)}">Run</button> <button class="act" data-scclose>Cancel</button></div></div>`
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-scrun],[data-scopen],[data-scstart],[data-scclose],[data-scinv],[data-sccancel]')
+  if (!t) return
+  e.preventDefault()
+  lastHTML = ''
+  const d = t.dataset
+  try {
+    if (d.scrun) { scRun = d.scrun; refresh() }
+    if (d.scopen) await scForm(d.scopen, !!d.scdry)
+    if (d.scclose !== undefined) { paused = false; refresh() }
+    if (d.scinv) { tab = 'Invocations'; location.hash = tab; selected = d.scinv; refresh() }
+    if (d.sccancel) { await api(`/_localaws/api/scenarios/runs/${encodeURIComponent(d.sccancel)}/cancel`, { method: 'POST', body: '{}' }); refresh() }
+    if (d.scstart) {
+      const params = {}
+      for (const el of document.querySelectorAll('#scBox [data-scparam]')) if (el.value.trim()) params[el.dataset.scparam] = el.value.trim()
+      const dryRun = document.getElementById('scdry').checked
+      t.disabled = true
+      let run
+      try {
+        run = await api(`/_localaws/api/scenarios/${encodeURIComponent(d.scstart)}/run`, { method: 'POST', body: JSON.stringify({ params, dryRun }) })
+      } catch (err) {
+        t.disabled = false; showError('scBox', err); return
+      }
+      scRun = run.id; paused = false; refresh()
+    }
+  } catch (err) {
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
+
+// --- Events: the external events that reach the project's webhooks (a
+// refund, a Persona decision, an SMS that fails), one form per action from
+// /_localaws/api/events, filled from what the fakes hold. An open form pauses
+// the polling; Close resumes it.
+async function eventsTab() {
+  const catalog = list(await api('/_localaws/api/events'))
+  if (!catalog.length) return '<p class="muted">No providers: list them in localaws.json\'s <code>webhooks</code> section to simulate their events here.</p>'
+  let html = '<p class="muted">What happens outside your code — a payment refunded from the Stripe Dashboard, an identity check approved, a mail that bounces — sent to your webhooks signed like the real thing.</p>'
+  for (const p of catalog) {
+    html += `<div class="detail"><h3>${esc(p.provider)} <span class="muted">→ ${esc(p.target || '—')}</span></h3>
+      ${p.error ? `<div class="error">${esc(p.error)}</div>` : ''}
+      <div class="toolbar">${list(p.actions).map(a => `<button class="act" data-evopen="${esc(p.provider)}" data-evaction="${esc(a.name)}" title="${esc(a.help || '')}">${esc(a.label)}…</button>`).join('')}</div></div>`
+  }
+  return html + '<div id="eventBox"></div>'
+}
+
+function eventField(f) {
+  const id = 'ev-f-' + f.name
+  const opts = list(f.options)
+  const help = f.help ? `<div class="muted" style="font-size:12px">${esc(f.help)}</div>` : ''
+  const wide = 'style="width:100%;max-width:560px"'
+  let input
+  if (f.multiline) {
+    input = `<textarea id="${esc(id)}" data-evfield="${esc(f.name)}" placeholder="{}">${esc(f.value || '')}</textarea>`
+  } else if (opts.length && f.strict) {
+    input = `<select id="${esc(id)}" data-evfield="${esc(f.name)}" ${wide}>${opts.map(o => `<option value="${esc(o.value)}" ${o.value === (f.value || '') ? 'selected' : ''}>${esc(o.label || o.value || '—')}</option>`).join('')}</select>`
+  } else if (opts.length) {
+    input = `<input id="${esc(id)}" data-evfield="${esc(f.name)}" list="${esc(id)}-list" value="${esc(f.value || '')}" ${wide}>
+      <datalist id="${esc(id)}-list">${opts.map(o => `<option value="${esc(o.value)}">${esc(o.label || '')}</option>`).join('')}</datalist>`
+  } else {
+    input = `<input id="${esc(id)}" data-evfield="${esc(f.name)}" value="${esc(f.value || '')}" ${wide}>`
+  }
+  return `<label for="${esc(id)}" style="display:block;margin:10px 0 3px;font-weight:600">${esc(f.label)}</label>${input}${help}`
+}
+
+async function openEventForm(provider, actionName) {
+  const catalog = list(await api('/_localaws/api/events'))
+  const p = catalog.find(x => x.provider === provider)
+  const a = p && list(p.actions).find(x => x.name === actionName)
+  if (!a) throw new Error(`${provider} has no action ${actionName}`)
+  paused = true
+  const box = document.getElementById('eventBox')
+  box.innerHTML = `<div class="detail" data-evprovider="${esc(provider)}" data-evname="${esc(actionName)}">
+    <h3>${esc(provider)}: ${esc(a.label)} <span class="muted">→ ${esc(p.target || '—')}</span></h3>
+    ${a.help ? `<div class="muted">${esc(a.help)}</div>` : ''}
+    ${p.error ? `<div class="error">${esc(p.error)}</div>` : ''}
+    <form id="eventForm" onsubmit="return false">${list(a.fields).map(eventField).join('')}
+    <div class="toolbar" style="margin-top:12px"><button class="act" data-evsend>Send</button> <button class="act" data-close>Close</button></div></form>
+    <div id="eventResult"></div></div>`
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function eventResultHTML(res) {
+  let html = `<h3 class="${list(res.results).some(r => r.status >= 400) ? 'error' : 'ok'}">${esc(res.summary)}</h3>`
+  for (const r of list(res.results)) {
+    html += `<div class="muted">${esc(r.event)} → ${esc(r.function || r.target)} · <span class="${r.status >= 400 ? 'error' : 'ok'}">${r.status}</span>
+      ${r.invocation ? ` · <button class="act" data-evinv="${esc(r.invocation)}">Open invocation</button>` : ''}</div>
+      <pre>${esc(pretty(r.response)) || '<span class="muted">(empty answer)</span>'}</pre>`
+  }
+  if (res.object) html += `<h3>What changed</h3><pre>${esc(JSON.stringify(res.object, null, 2))}</pre>`
+  return html
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-evopen],[data-evsend],[data-evinv]')
+  if (!t) return
+  try {
+    if (t.dataset.evopen) await openEventForm(t.dataset.evopen, t.dataset.evaction)
+    if (t.dataset.evinv) { paused = false; tab = 'Invocations'; location.hash = tab; selected = t.dataset.evinv; lastHTML = ''; refresh() }
+    if (t.dataset.evsend !== undefined) {
+      const holder = t.closest('[data-evprovider]')
+      const fields = {}
+      for (const el of holder.querySelectorAll('[data-evfield]')) if (el.value.trim() !== '') fields[el.dataset.evfield] = el.value.trim()
+      t.disabled = true
+      const out = document.getElementById('eventResult')
+      out.innerHTML = '<p class="muted">Sending…</p>'
+      try {
+        const res = await api('/_localaws/api/events/send', { method: 'POST', body: JSON.stringify({ provider: holder.dataset.evprovider, action: holder.dataset.evname, fields }) })
+        out.innerHTML = eventResultHTML(res)
+      } catch (err) {
+        out.innerHTML = `<pre class="error">${esc(err.message || String(err))}</pre>`
+      } finally {
+        t.disabled = false
+      }
+    }
+  } catch (err) {
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
 
 refresh()
 // A poll waits for the last one; an action's refresh supersedes it.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -30,13 +32,19 @@ type fakeServer struct {
 	mu       sync.Mutex
 	routes   map[string]string
 	requests []string
+	calls    []fakeCall
 }
+
+// fakeCall is one request in full.
+type fakeCall struct{ route, query, body string }
 
 func newFakeServer(t *testing.T, routes map[string]string) *fakeServer {
 	f := &fakeServer{routes: routes}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+		f.calls = append(f.calls, fakeCall{r.Method + " " + r.URL.Path, r.URL.RawQuery, string(raw)})
 		body, ok := f.routes[r.Method+" "+r.URL.Path]
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -406,4 +414,114 @@ func TestDoctor(t *testing.T) {
 			t.Fatalf("doctor output:\n%s", out)
 		}
 	})
+}
+
+func TestHubSpotEditCommands(t *testing.T) {
+	const deal = `{"id": "123", "type": "deals", "properties": {"dealname": "B"}}`
+	links := `[{"type": "companies", "id": "2", "exists": true, "types": [{"typeId": 341, "default": true}, {"typeId": 5, "label": "Primary"}]}]`
+	routes := map[string]string{
+		"GET /_localaws/api/hubspot/objects":                        `[]`,
+		"POST /_localaws/api/hubspot/objects":                       deal,
+		"PATCH /_localaws/api/hubspot/objects/deals/123":            deal,
+		"DELETE /_localaws/api/hubspot/objects/deals/123":           deal,
+		"POST /_localaws/api/hubspot/associations":                  links,
+		"POST /_localaws/api/hubspot/associations/remove":           `[]`,
+		"GET /_localaws/api/hubspot/objects/deals/123/associations": links,
+	}
+	cases := []struct {
+		name               string
+		args               []string
+		route, query, body string
+	}{
+		{"new with an id", []string{"new", "deals", "123", "dealname=A", "dealstage=quoted"},
+			"POST /_localaws/api/hubspot/objects", "", `{"type": "deals", "id": "123", "properties": {"dealname": "A", "dealstage": "quoted"}}`},
+		{"new without an id", []string{"new", "contacts", "email=a=b@example.test"},
+			"POST /_localaws/api/hubspot/objects", "", `{"type": "contacts", "id": "", "properties": {"email": "a=b@example.test"}}`},
+		{"set clears key=", []string{"set", "deals", "123", "dealname=B", "amount="},
+			"PATCH /_localaws/api/hubspot/objects/deals/123", "", `{"properties": {"dealname": "B", "amount": ""}}`},
+		{"archive", []string{"archive", "deals", "123"}, "DELETE /_localaws/api/hubspot/objects/deals/123", "", ""},
+		{"associate with types", []string{"associate", "deals", "123", "companies", "2", "Primary", "289"},
+			"POST /_localaws/api/hubspot/associations", "", `{"fromType": "deals", "fromId": "123", "toType": "companies", "toId": "2", "types": ["Primary", "289"]}`},
+		{"unassociate the whole association", []string{"unassociate", "deals", "123", "companies", "2"},
+			"POST /_localaws/api/hubspot/associations/remove", "", `{"fromType": "deals", "fromId": "123", "toType": "companies", "toId": "2", "types": []}`},
+		{"ls searches", []string{"ls", "contacts", "jane"}, "GET /_localaws/api/hubspot/objects", "q=jane&type=contacts", ""},
+		{"links", []string{"links", "deals", "123"}, "GET /_localaws/api/hubspot/objects/deals/123/associations", "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeServer(t, routes)
+			cl := &client{base: f.URL}
+			if err := cl.hubspot(c.args); err != nil {
+				t.Fatal(err)
+			}
+			if len(f.calls) != 1 || f.calls[0].route != c.route || f.calls[0].query != c.query {
+				t.Fatalf("calls = %+v, want one %s?%s", f.calls, c.route, c.query)
+			}
+			if c.body != "" {
+				var got, want any
+				_ = json.Unmarshal([]byte(f.calls[0].body), &got)
+				_ = json.Unmarshal([]byte(c.body), &want)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("body = %s, want %s", f.calls[0].body, c.body)
+				}
+			}
+		})
+	}
+
+	t.Run("arguments that are not key=value send nothing", func(t *testing.T) {
+		f := newFakeServer(t, routes)
+		cl := &client{base: f.URL}
+		for _, args := range [][]string{{"set", "deals", "123", "dealname"}, {"new", "deals", "123", "=x"}, {"associate", "deals", "123", "companies"}, {"archive", "deals"}} {
+			if err := cl.hubspot(args); err == nil {
+				t.Errorf("%q was accepted", args)
+			}
+		}
+		if len(f.calls) != 0 {
+			t.Fatalf("sent %+v", f.calls)
+		}
+	})
+
+	t.Run("the server's refusal is the error", func(t *testing.T) {
+		f := newFakeServer(t, map[string]string{})
+		cl := &client{base: f.URL}
+		if err := cl.hubspot([]string{"archive", "deals", "9"}); err == nil || err.Error() != "not found" {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+func TestWebhookRunFillsTheFormsDefaults(t *testing.T) {
+	var sent []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /_localaws/api/events":
+			_, _ = io.WriteString(w, `[{"provider":"stripe","target":"stripe-hook","actions":[{"name":"refund","fields":[
+				{"name":"intent","value":"pi_1"},{"name":"amount"},{"name":"reason","value":"duplicate"}]}]}]`)
+		case "POST /_localaws/api/events/send":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sent = append(sent, body)
+			_, _ = io.WriteString(w, `{"summary":"stripe charge.refunded → 200","results":[]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c := &client{base: srv.URL}
+
+	if err := c.webhook([]string{"run", "stripe", "refund", "amount=500"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.webhook([]string{"run", "stripe", "refund", "amount"}); err == nil || !strings.Contains(err.Error(), "not field=value") {
+		t.Fatalf("error %v", err)
+	}
+
+	if len(sent) != 1 {
+		t.Fatalf("%d requests", len(sent))
+	}
+	want := map[string]any{"provider": "stripe", "action": "refund", "fields": map[string]any{"intent": "pi_1", "amount": "500", "reason": "duplicate"}}
+	if !reflect.DeepEqual(sent[0], want) {
+		t.Fatalf("sent %v", sent[0])
+	}
 }

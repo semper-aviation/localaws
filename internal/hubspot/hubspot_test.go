@@ -830,9 +830,177 @@ func TestPersistence(t *testing.T) {
 	}
 }
 
+// TestConsoleEdits covers the edits localaws's own UIs make: they take the
+// API's write paths, so what watches those sees them.
+func TestConsoleEdits(t *testing.T) {
+	api := newCRM(t)
+	changes := 0
+	api.OnChange = func() { changes++ }
+	expectChange := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if changes == 0 {
+			t.Fatalf("%s did not report a change", what)
+		}
+		changes = 0
+	}
+
+	contact, err := api.Create("contact", "", map[string]any{"email": "flyer@example.com"})
+	expectChange(t, "create", err)
+	_, err = api.Update("deals", "41000000001", map[string]any{"dealstage": "quoted", "amount": ""})
+	expectChange(t, "update", err)
+	expectChange(t, "associate", api.Associate("deals", "41000000001", "contacts", contact.ID, nil))
+	expectChange(t, "associate by type id", api.Associate("deals", "41000000002", "contacts", contact.ID, []string{"3"}))
+	expectChange(t, "unassociate", api.Unassociate("contacts", contact.ID, "deals", "41000000002", nil))
+
+	// The code reads what the edits wrote through the API.
+	_, deal := call(t, api, "GET", "/crm/v3/objects/deals/41000000001", "")
+	if props := deal["properties"].(map[string]any); props["dealstage"] != "quoted" || props["amount"] != "" {
+		t.Errorf("after the update the API reads %v", props)
+	}
+	if got := associationTypes(t, api, "contacts", contact.ID, "deals", 41000000001); got != `[{"category":"HUBSPOT_DEFINED","label":null,"typeId":4}]` {
+		t.Errorf("the contact's deal association reads %s", got)
+	}
+
+	if _, err := api.Update("deals", "41000000001", map[string]any{"dealstage": "lost"}); err == nil || err.(*Error).Status != http.StatusBadRequest {
+		t.Errorf("an invalid option: %v", err)
+	}
+	expectChange(t, "archive", api.Archive("contacts", contact.ID))
+	if links := api.Links("deals", "41000000001"); len(links) != 0 {
+		t.Errorf("the archived contact is still linked: %+v", links)
+	}
+	if err := api.Archive("contacts", contact.ID); err == nil || err.(*Error).Status != http.StatusNotFound {
+		t.Errorf("archiving twice: %v", err)
+	}
+	if _, err := api.Update("deals", "999", map[string]any{"dealname": "x"}); err == nil || err.(*Error).Status != http.StatusNotFound {
+		t.Errorf("updating a missing deal: %v", err)
+	}
+	if _, _, ok := api.Get("deals", "999"); ok {
+		t.Error("updating a missing deal made it up")
+	}
+}
+
 var isUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func asJSON(v any) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
+}
+
+func TestLabelledTypesReadFromEitherSide(t *testing.T) {
+	logx.SetQuiet(true)
+	api := New(Config{AssociationTypes: map[string]PairTypes{
+		"p51409086_flight_legs/companies": {Labels: []LabelType{
+			{TypeID: 253, InverseTypeID: 254, Label: "Operator", InverseLabel: "Operated leg"},
+			{TypeID: 306, Label: "Brokerage"},
+		}},
+	}})
+	call(t, api, "PUT", "/crm/v4/objects/p51409086_flight_legs/3001/associations/companies/2001", `[{"associationCategory":"USER_DEFINED","associationTypeId":253},{"associationCategory":"USER_DEFINED","associationTypeId":306}]`)
+	if got := associationTypes(t, api, "p51409086_flight_legs", "3001", "companies", 2001); got != `[{"category":"USER_DEFINED","label":"Operator","typeId":253},{"category":"USER_DEFINED","label":"Brokerage","typeId":306}]` {
+		t.Errorf("from the leg: %s", got)
+	}
+	// A label with no inverse configured keeps its id, as before.
+	if got := associationTypes(t, api, "companies", "2001", "p51409086_flight_legs", 3001); got != `[{"category":"USER_DEFINED","label":"Operated leg","typeId":254},{"category":"USER_DEFINED","label":"Brokerage","typeId":306}]` {
+		t.Errorf("from the company: %s", got)
+	}
+}
+
+func TestObserve(t *testing.T) {
+	logx.SetQuiet(true)
+	api := New(Config{
+		Properties:       map[string]Property{"deal/dealstage": {Type: "enumeration", Options: []Option{{Value: "closedwon"}}}},
+		AssociationTypes: map[string]PairTypes{"p51409086_flight_legs/companies": {DefaultTypeID: 251, InverseDefaultTypeID: 252, Labels: []LabelType{{TypeID: 253, InverseTypeID: 254, Label: "Operator"}}}},
+	})
+	var got []string
+	api.Observe(func(c Change) {
+		line := fmt.Sprintf("%s %s %s", c.Kind, c.ObjectType, c.ObjectID)
+		if c.ToID != "" {
+			ids := []string{}
+			for _, at := range c.Types {
+				ids = append(ids, fmt.Sprint(at.TypeID))
+			}
+			line += fmt.Sprintf(" → %s %s [%s]", c.ToType, c.ToID, strings.Join(ids, " "))
+		}
+		if len(c.Properties) > 0 {
+			line += " " + strings.Join(c.Properties, ",")
+		}
+		if c.Origin != "" {
+			line += " (" + c.Origin + ")"
+		}
+		got = append(got, line)
+	})
+	expect := func(t *testing.T, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("changes:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+		}
+		got = nil
+	}
+
+	t.Run("object writes, from the API and the CLI", func(t *testing.T) {
+		call(t, api, "POST", "/crm/v3/objects/deals", `{"properties":{"dealname":"TEB-PBI","amount":"1"}}`)
+		call(t, api, "PATCH", "/crm/v3/objects/deals/41000000001", `{"properties":{"amount":"2"}}`)
+		api.Put("companies", "2001", map[string]any{"name": "Jet Excellence"})
+		expect(t, "object.created deals 41000000001 amount,dealname", "object.updated deals 41000000001 amount", "object.created companies 2001 name")
+	})
+
+	t.Run("reads report nothing, even one that creates an empty object", func(t *testing.T) {
+		call(t, api, "GET", "/crm/v3/objects/deals/41000000001", "")
+		call(t, api, "GET", "/crm/v3/objects/deals/555", "")
+		expect(t)
+	})
+
+	t.Run("a Writer's changes carry its origin", func(t *testing.T) {
+		if _, err := api.As("stacksync").Put("deals", "41000000001", map[string]any{"dealstage": "closedwon"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := api.As("stacksync").Create("deals", map[string]any{"dealstage": "lost"}); err == nil || !strings.Contains(err.Error(), "lost was not one of the allowed options") {
+			t.Errorf("an invalid value was written: %v", err)
+		}
+		expect(t, "object.updated deals 41000000001 dealstage (stacksync)")
+	})
+
+	t.Run("associations, with the types left after each change", func(t *testing.T) {
+		call(t, api, "PUT", "/crm/v4/objects/p51409086_flight_legs/3001/associations/companies/2001", `[{"associationCategory":"USER_DEFINED","associationTypeId":253}]`)
+		call(t, api, "POST", "/crm/v4/associations/companies/p51409086_flight_legs/batch/labels/archive", `{"inputs":[{"from":{"id":"2001"},"to":{"id":"3001"},"types":[{"associationCategory":"USER_DEFINED","associationTypeId":254}]}]}`)
+		api.As("stacksync").Associate("companies", "2001", "p51409086_flight_legs", "3001", []int{254})
+		expect(t,
+			"association.created p51409086_flight_legs 3001 → companies 2001 [251 253]",
+			"association.removed p51409086_flight_legs 3001 → companies 2001 [251]",
+			"association.created p51409086_flight_legs 3001 → companies 2001 [251 253] (stacksync)",
+		)
+		if types, ok := api.Linked("companies", "2001", "p51409086_flight_legs", "3001"); !ok || asJSON(types) != `[{"associationCategory":"USER_DEFINED","associationTypeId":252},{"associationCategory":"USER_DEFINED","associationTypeId":254}]` {
+			t.Errorf("Linked from the company = %s %v", asJSON(types), ok)
+		}
+	})
+
+	t.Run("archiving an object reports its associations' removal", func(t *testing.T) {
+		call(t, api, "DELETE", "/crm/v3/objects/companies/2001", "")
+		expect(t, "object.archived companies 2001", "association.removed p51409086_flight_legs 3001 → companies 2001 []")
+		if _, ok := api.Linked("companies", "2001", "p51409086_flight_legs", "3001"); ok {
+			t.Error("still linked")
+		}
+	})
+}
+
+func TestCheckTypesRefusesAnIdTwoPairsClaim(t *testing.T) {
+	cases := []struct {
+		name  string
+		types map[string]PairTypes
+		want  string
+	}{
+		{"distinct ids", map[string]PairTypes{"p_legs/deals": {DefaultTypeID: 186, InverseDefaultTypeID: 185}, "p_legs/companies": {Labels: []LabelType{{TypeID: 253, InverseTypeID: 254, Label: "Operator"}}}}, ""},
+		{"a built-in id", map[string]PairTypes{"p_legs/deals": {DefaultTypeID: 186, InverseDefaultTypeID: 2}}, "association type 2 is companies→contacts (built in) and deals→p_legs"},
+		{"two configured pairs", map[string]PairTypes{"p_legs/deals": {DefaultTypeID: 186}, "p_legs/companies": {Labels: []LabelType{{TypeID: 186, Label: "Operator"}}}}, "association type 186 is p_legs→companies and p_legs→deals"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := CheckTypes(Config{AssociationTypes: c.types})
+			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+				t.Fatalf("CheckTypes = %v, want %q", err, c.want)
+			}
+		})
+	}
 }

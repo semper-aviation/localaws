@@ -45,6 +45,9 @@ func newFakeServer(t *testing.T) *fakeServer {
 		"GET /_localaws/api/outbox":                                           outboxJSON,
 		"GET /_localaws/api/stripe/intents":                                   intentsJSON,
 		"GET /_localaws/api/hubspot/objects":                                  `[]`,
+		"GET /_localaws/api/scenarios":                                        `[]`,
+		"GET /_localaws/api/scenarios/runs":                                   `[]`,
+		"GET /_localaws/api/events":                                           eventsJSON,
 	}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
@@ -269,3 +272,15 @@ const intentsJSON = `[
   {"id": "pi_123", "object": "payment_intent", "amount": 123456, "currency": "usd", "status": "requires_capture",
    "capture_method": "manual", "created": 1790000000, "metadata": {"trip": "T-1"}}
 ]`
+
+// gotoTab switches to the tab named name, whatever its key.
+func gotoTab(t *testing.T, m *Model, name string) {
+	t.Helper()
+	for i, tab := range m.tabs {
+		if tab.view.name() == name {
+			drive(t, m, m.switchTab(i))
+			return
+		}
+	}
+	t.Fatalf("no %s tab", name)
+}

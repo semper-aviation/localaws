@@ -20,16 +20,21 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Slack** | `chat.postMessage` (refusing blocks over Block Kit's limits and more than 100 attachments, and truncating text over 40,000 characters as Slack does) and `files.uploadV2` are caught; `conversations.list` pages through the configured channels plus every channel the code posts to. `slack.strict` answers `channel_not_found` for others. Uploads not completed within an hour are dropped. |
 | **Twilio** | SMS is caught: a Messaging Service send with no `From` starts `accepted` (otherwise `queued`), a `To` Twilio can't route fails with 21211, and a body over 1,600 characters with 21617. Twilio's test `To` numbers fail as documented: +15005550001 (21211), +15005550002 (21612), +15005550003 (21408), +15005550004 (21610, unsubscribed) and +15005550009 (21614). Each message gets the status callbacks Twilio sends: `queued` (Messaging Service sends only), `sent`, `delivered`. Lookup v2 normalises and validates numbers for the US and Canada (and the rest of +1), GB, IE, FR, DE, ES, IT, NL, CH, AU, NZ, MX, BR, JP, IN, ZA and AE, national (with `CountryCode`) or E.164; other countries answer `INVALID_COUNTRY_CODE`. Status callbacks go to a message's own `StatusCallback` when it has one. |
 | **Push notifications** | Firebase Cloud Messaging sends are caught. More than 500 tokens or a data value that is not a string fails the whole call, as the Admin SDK does; a reserved data key (`from`, `message_type`, `google.*`, `gcm.notification.*`) fails every token. A token starting with `invalid` fails like an expired one; `invalid-argument`, `mismatched`, `internal-error` or `unavailable` give those FCM errors. |
-| **Stripe** | PaymentIntents: create, update (the fields Stripe documents; an unknown parameter fails), confirm, capture (in full or in part), cancel, refusing what Stripe refuses (empty parameters; an amount that is fractional, under $0.50 or over eight digits; a value outside an enumeration; `return_url` without `confirm=true` or not a URL; confirming with no payment method; capturing more than is held) and replaying requests that repeat an `Idempotency-Key` (a repeat while the first still runs gets 409). With no `capture_method` an intent captures asynchronously, Stripe's default. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then and the request that caused it; canceling a hold refunds its charge. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error, as do Stripe's own test payment methods such as `pm_card_visa_chargeDeclined`; one containing `3ds` requires authentication. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. |
-| **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. |
+| **Nylas** | The Nylas v3 Email API for mail you compose: grants, folders, messages, threads and attachments, in Nylas's `{request_id, data, next_cursor}` envelopes, with its `{request_id, error: {type, message}}` errors (401 without a Bearer key, `grant.not_found`, `api.not_found_error`). Composing an email stores it and sends the signed `message.created` a real arrival would; see [Inbound email](#inbound-email-nylas). |
+| **Stripe** | PaymentIntents: create, update (the fields Stripe documents; an unknown parameter fails), confirm, capture (in full or in part), cancel, refusing what Stripe refuses (empty parameters; an amount that is fractional, under $0.50 or over eight digits; a value outside an enumeration; `return_url` without `confirm=true` or not a URL; confirming with no payment method; capturing more than is held) and replaying requests that repeat an `Idempotency-Key` (a repeat while the first still runs gets 409). With no `capture_method` an intent captures asynchronously, Stripe's default. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then and the request that caused it; canceling a hold refunds its charge. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error, as do Stripe's own test payment methods such as `pm_card_visa_chargeDeclined`; one containing `3ds` requires authentication, and one containing `processing` stays `processing` (a bank debit, with a pending charge) until the Events tab settles it. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. Refunds, disputes, a bank's answer and an expired hold come from the Events tab. |
+| **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. Records can be edited by hand ([Editing HubSpot by hand](#editing-hubspot-by-hand)), and `hubspot.sync` keeps the fake and the database's mirror tables in step both ways, as StackSync does ([HubSpot and the database](#hubspot-and-the-database)). |
 | **Outbound webhooks** | Any URL configured as a hook (`/_hooks/<name>`) is caught. You choose what each one answers, to test failure handling; `hooks respond <name> 0` goes back to the configured answer. |
-| **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com or Nylas webhook to the local function that receives it, so its signature check runs for real. |
+| **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com, Nylas or Plaid webhook to the local function (or, for Plaid, the local API route) that receives it, so its signature check runs for real. The Events tab simulates what happens outside your code and sends the webhooks it causes: see [External events](#external-events). |
+| **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. A request without a bearer token answers 401. |
+| **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
+| **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
-State survives restarts (queues, captured messages, HubSpot, Stripe,
-invocation history, S3, recordings) in the data directory. `localaws reset
-[component]` forgets it, whether or not localaws is running; it keeps the
-real upstreams localaws remembered for recorded partner APIs.
+State survives restarts (queues, captured messages, HubSpot and the sync's
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, invocation history, S3,
+recordings) in the data directory. `localaws reset [component]` forgets it,
+whether or not localaws is running; it keeps the real upstreams localaws
+remembered for recorded partner APIs.
 
 ## Install
 
@@ -82,7 +87,12 @@ Add those lines to the app's env file and restart the app; remove them to
 talk to the real services again.
 
 There are three ways in, all backed by the same API:
-- **`localaws tui`:** a terminal UI with invocations and their logs, functions, queues, schedules, the outbox, HubSpot, Stripe, recordings and hooks.
+- **`localaws tui`:** a terminal UI with invocations and their logs,
+  functions, queues, schedules, the outbox, the Nylas inbox, HubSpot (with
+  its sync), Stripe, the external events you can simulate, scenarios,
+  recordings and hooks. Keys `1`–`9` and `0` pick the first ten tabs (Events
+  is `9`, Scenarios `0`); tab and the arrow keys reach every tab; `?` lists
+  the keys that work where you are.
 - **The dashboard:** <http://127.0.0.1:4566/_localaws/>.
 - **The CLI:**
 
@@ -103,10 +113,16 @@ localaws webhook stripe payment_intent.succeeded pi_…
 localaws webhook twilio delivered SM…
 localaws webhook sendgrid bounce                 # for the latest caught email
 localaws webhook persona inquiry.completed --body @event.json
+localaws webhook ls                              # what the Events tab can simulate, per provider
+localaws webhook run stripe refund amount=500    # one of them; fields not given take the form's defaults
 localaws hooks respond zapier 503                # make a hook's deliveries fail
+localaws email send --to ops@yourcompany.test --from jane@example.com --subject Quote   # mail arrives (Nylas)
+localaws scenario run ach-status transferId=ach_123 status=returned                     # see "Scenarios"
 
 localaws hubspot ls deals
-localaws hubspot put deals 123456 dealname="Example" dealstage=closedwon
+localaws hubspot new deals 123456 dealname="Example" dealstage=closedwon   # see "Editing HubSpot by hand"
+localaws hubspot sync                            # HubSpot ↔ the hs_* tables: tables, failures, recent writes
+localaws hubspot sync import | export            # load the tables into HubSpot, or write HubSpot to them
 localaws stripe ls
 localaws stripe next insufficient_funds          # the next confirmation fails so, whatever its token
 localaws replay ls
@@ -115,7 +131,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stripe, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -124,6 +140,124 @@ Function names may leave off the environment suffix
 The CLI and TUI check that the server on the port is this checkout's (by
 its data directory); another checkout's server can be read but not changed.
 `rerun` and `schedule run` exit non-zero when the function fails.
+
+### Editing HubSpot by hand
+
+The HubSpot tab (TUI and dashboard) and `localaws hubspot` let you act as a
+HubSpot user: create a record, edit its properties, associate it with other
+records and archive it. Edits take the same path as the code's own HubSpot API
+calls, with the same checks (enumeration options, numbers, unique contact
+emails), so anything that watches the fake sees them as HubSpot changes: with
+`hubspot.sync` on, they reach the mirror tables as a user's edit in HubSpot
+reaches them through StackSync.
+
+- **Create:** pick a type (the ones the fake holds, the ones `localaws.json`
+  names, or any other). The form starts with the type's `hubspot.properties`
+  and their options. An id is optional: give one to match a record the local
+  database already points at.
+- **Edit:** an empty value clears a property, as HubSpot does (it stores `""`).
+- **Associate:** pick the other record's type, find it by id or by text in
+  any property (a name, an email, a deal name), then the association type:
+  unlabelled, a label configured for the pair, or any id or label. Labels add
+  to the ones the pair has. A record shows each association's types as read
+  from it and, after a slash, as read back from the other record; the TUI's
+  `f` (the dashboard's id button) opens the other record.
+- **Archive** removes the record's associations too. HubSpot's API has no
+  restore, so neither has localaws.
+
+In the TUI's HubSpot tab: `n` new, `e` edit, `a` associate, `u` unassociate,
+`f` follow an association, `x` archive, `k` next type, and `s` the sync's
+view (`I` import, `E` export; see [HubSpot and the database](#hubspot-and-the-database)).
+
+```bash
+localaws hubspot new deals 123 dealname="TEB to PBI" dealstage=closedwon
+localaws hubspot set deals 123 amount=42000 closedate=          # closedate= clears it
+localaws hubspot associate deals 123 companies 456 Primary      # an id or a label; none: unlabelled
+localaws hubspot unassociate deals 123 companies 456 Primary    # none: the whole association
+localaws hubspot links deals 123                                # both directions, with labels
+localaws hubspot ls contacts jane                               # search
+localaws hubspot archive deals 123
+localaws hubspot schema                                         # types, properties, association types
+```
+
+`localaws hubspot put` still seeds a record without those checks.
+
+### Inbound email (Nylas)
+
+The Nylas fake holds mailboxes (grants) and their mail. Point the code's
+Nylas base URL at it with `serviceUrlEnv` (`"NYLAS_API_URI": "nylas"`, which
+becomes `http://127.0.0.1:4566/_nylas`); any Bearer key is accepted. To have
+mail arrive, compose it from the TUI's **Inbox** tab (`c`), the dashboard's
+**Inbox** tab, or the CLI:
+
+```bash
+localaws email send --to ops@yourcompany.test --from "Jane <jane@example.com>" \
+  --subject "Quote TEB-MIA" --body @body.txt --attach itinerary.pdf
+localaws email send --reply-to <message id> --body "and a stop in ORL"          # a follow-up in the thread
+localaws email send --reply-to <message id> --folder SENT --body "quote attached" # the mailbox's own reply
+localaws email ls [inbox] | show <id> | grants
+localaws email read <id>                       # mark it read and send message.updated
+localaws email webhook <id> [message.created]  # send its notification again
+localaws webhook nylas message.updated <id>    # the same, through the generic command
+```
+
+Each message is stored under its mailbox's grant, then a `message.created`
+notification (Nylas's CloudEvents envelope, with the message as
+`data.object`) is signed with `X-Nylas-Signature` (hex HMAC-SHA256 of the
+body, keyed with `webhooks.nylas.secretEnv`) and posted to
+`webhooks.nylas.function`. What the function answered, and its invocation,
+are shown and kept on the message; the notification is also in the outbox
+as a `webhook`. Everything the code then asks the API for is answered from
+the stored message: `GET /v3/grants/{grant}` (by id or email), its
+`folders` (paged with `limit`, `page_token` and `next_cursor`), `messages`
+(filtered by `from`, `to`, `cc`, `bcc`, `any_email`, `subject`, `thread_id`,
+`in`, `unread`, `starred`, `has_attachment`, `received_before` and
+`received_after`), `messages/{id}` (`PUT` changes `unread`, `starred` or
+`folders` and sends `message.updated`; `DELETE` moves it to the trash),
+`threads`, and `attachments/{id}` and `attachments/{id}/download?message_id=`.
+
+- A mailbox not in `nylas.grants` gets a grant the first time mail is sent
+  to it (or, for SENT and DRAFT, from it).
+- A Google mailbox (the default) has Gmail's folder ids, `INBOX`, `SENT`,
+  `DRAFT`, `TRASH` and `SPAM`, each with its attribute (`\Inbox`, `\Sent`,
+  `\Drafts`, `\Trash`, `\Junk`). Microsoft and IMAP mailboxes get opaque
+  folder ids, as there, so code has to find Sent by its attribute.
+- A plain-text body becomes simple HTML; the snippet is the text's first 200
+  characters. `--html` sends the body as it is.
+- `--delay s` holds the notification back (the message is there at once),
+  `--read-after s` marks the message read later and sends `message.updated`,
+  `--truncated` sends `message.created.truncated` without the body, and
+  `--no-webhook` only stores the message.
+- Without `webhooks.nylas`, mail is stored and the reason no notification
+  went out is shown on the message.
+
+### External events
+
+The **Events** tab (key `9` in the TUI, the dashboard's Events tab, and
+`localaws webhook ls` / `run` in the CLI) lists every provider in
+`localaws.json`'s `webhooks` section with the things that happen outside
+your code that it can simulate. Each opens a form whose choices come from
+what the fakes hold (a PaymentIntent, a caught mail or SMS, an inquiry sent
+before); sending changes the fake where there is one, signs and posts the
+webhooks the provider would send, in its order, and shows each answer with a
+link to the invocation it started. The per-item keys (Stripe's `w`, the
+outbox's `t` and `e`) still work.
+
+| Provider | Events |
+|---|---|
+| Stripe | **Refund** a captured payment, in full or in part, as from the Dashboard: `charge.refunded`, `refund.created`, then `charge.refund.updated` and `refund.updated` as its acquirer reference number arrives. A disputed or fully refunded charge is refused, as Stripe refuses it. **Dispute** a charge: `charge.dispute.created`, `charge.dispute.funds_withdrawn` (the amount and the $15 fee); **decide** it: won is `charge.dispute.updated` (under review), `charge.dispute.closed`, `charge.dispute.funds_reinstated`; lost is `charge.dispute.closed`. **Settle** a `processing` debit: `charge.succeeded` and `payment_intent.succeeded` (or `amount_capturable_updated` for a manual capture), or `charge.failed` and `payment_intent.payment_failed` with the bank's failure code. **Expire a hold**: `charge.expired` and `payment_intent.canceled` with `cancellation_reason: automatic`. These are sent whether or not `stripe.autoWebhooks` is on, after any events the API is still delivering. |
+| Twilio | Status callbacks for a caught SMS, as a sequence: `sent → delivered`, `queued → sent → delivered`, `sent → undelivered`, `queued → failed` or any list, with the `ErrorCode` (30001–30008) that `failed` and `undelivered` report. |
+| SendGrid | Any Event Webhook type (`processed`, `delivered`, `deferred`, `bounce`, `dropped`, `open`, `click`, `spamreport`, `unsubscribe`, `group_unsubscribe`) for a caught mail, for every recipient or one, with that type's fields (a bounce's `type` and `bounce_classification`, a click's `url`, a group unsubscribe's `asm_group_id`). Each recipient has its own `sg_message_id`, the same on every event about it, as SendGrid sends each recipient its own message. |
+| Persona | An inquiry (KYC) or case (KYB) reaching a status: `inquiry.created`, `.started`, `.completed`, `.approved`, `.declined`, `.expired`, `.failed`, `.marked-for-review`; `case.created` or `case.status-updated`. The body has camelCase keys by default (the inflection a webhook can be set to; kebab and snake are options), the reference id your app gave Persona, and `updatedAt` (now unless given). A case's webhook includes the business's inquiry, carrying the reference id, and its control person's. The person's and business's details (name, birthdate, address, SSN, EIN…) take fake-but-valid defaults, and the Persona fake serves the same record to `GET /inquiries/{id}` and `/cases/{id}`. Moving a known inquiry or case on keeps its values. |
+| Checkout.com | A payment event (`payment_approved`, `payment_pending`, `payment_declined`, `payment_captured`, `payment_capture_declined`, `payment_refunded`, `payment_refund_declined`, `payment_voided`, `payment_void_declined`, `payment_expired`, `payment_canceled`) with `data.id` (`pay_…`), amount, currency, `response_code` and `response_summary` (a decline's code is a choice), `processed_on`, `metadata` (one field per `metadataFields` name, plus any JSON), balances and `_links`. Later events for the same payment keep its id and metadata and refuse to capture or refund more than it has. |
+| Nylas | **Receive an email**: the mail is stored in the local Nylas (the mailbox's grant is made if it is new; in reply to a stored message it joins that thread), then `message.created` is sent, as the Inbox tab's compose does (which also takes attachments and delays). **Notify** about a stored message: `message.created`, `message.updated` or `message.created.truncated`. A notification that cannot be sent is kept on the message. |
+| Plaid | A transfer's status (`pending`, `posted`, `settled`, `funds_available`, `failed`, `returned`, `cancelled`, with an ACH return code for the last ones): queued for `/transfer/event/sync` with the next `event_id`, then announced with `TRANSFER_EVENTS_UPDATE`, signed with a `Plaid-Verification` JWT whose key the Plaid fake serves. |
+
+Every provider but Twilio also has **Send a webhook with my own body**,
+signed like the others. The API behind the three is `GET /_localaws/api/events`
+(the catalog, with each form's fields and choices) and
+`POST /_localaws/api/events/send` with `{"provider", "action", "fields"}`; a
+scenario's `webhook` step takes the same request.
 
 ## Function environments
 
@@ -168,19 +302,22 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot` or `push`. Set to that fake's URL for functions; printed by `localaws env` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona` or `plaid`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
 | `replay` | none | Variable → `{ "mode", "upstream", "matchBody", "sigv4" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`; anything else is an error. A mode changed at runtime survives restarts until this file changes that variable's mode. The upstream defaults to the variable's value in the env files. `sigv4` names an AWS service to sign for (e.g. `"bedrock"`): the caller's signature is dropped and the request re-signed with the credentials localaws runs with, which only recording needs |
-| `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header |
+| `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv", "url", "metadataFields" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header. Plaid's webhooks reach an API route, not a function: `url` is its local URL (or `urlEnv` a variable the env files set to it), and only a URL on this machine is accepted. `metadataFields` (Checkout.com) are the metadata keys the Events form asks for |
 | `secrets` | none | Secret name → value (a string, or JSON that is sent as a string) |
 | `slack.channels` | none | `[{ "name", "id", "member", "archived" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel`, `archived: true` answers `is_archived` |
 | `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them. Configured channels keep their flags across restarts |
 | `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
 | `hubspot.properties` | none | Keyed `"<objectType>/<name>"`: `{ "label", "type", "fieldType", "options" }`. `getByName` serves them, and writes are refused as HubSpot would: a value missing from an enumeration's options, or a `number` that is not one. Search filters match an `enumeration` case-sensitively |
-| `hubspot.associationTypes` | contacts, companies, deals | Keyed `"<fromType>/<toType>"`: `{ "defaultTypeId", "inverseDefaultTypeId" }`, the unlabelled type every association between the two carries and its id read from the other side. Built in between contacts, companies and deals |
+| `hubspot.associationTypes` | contacts, companies, deals | Keyed `"<fromType>/<toType>"`: `{ "defaultTypeId", "inverseDefaultTypeId", "labels" }`, the unlabelled type every association between the two carries and its id read from the other side, and the pair's labelled types, `[{ "typeId", "inverseTypeId", "label", "inverseLabel" }]` (HubSpot gives each direction of a label its own id). Built in between contacts, companies and deals |
 | `hubspot.associationLabels` | `Primary` | Association type id → label. A label's id read from the other side stays the same |
+| `hubspot.sync` | off | Keep HubSpot and the database's mirror tables in step, as StackSync does: see [HubSpot and the database](#hubspot-and-the-database) |
+| `nylas.grants` | none | Mailboxes the Nylas fake starts with: `[{ "grantId", "email", "name", "provider" }]`, provider `google` (default), `microsoft` or `imap`. Others are created when mail is first sent to them |
+| `nylas.applicationId` | `localaws` | The `data.application_id` of Nylas notifications |
 | `twilio.autoStatusCallbacks` | `false` | Send the status callbacks Twilio would for a delivered message |
 | `stripe.autoWebhooks` | `false` | Send the events Stripe would for each PaymentIntent and charge change |
 | `awsCredentials` | `"dummy"` | `"inherit"` passes your shell's AWS credentials through, for functions that call real AWS services; `functionOverrides` can set it per function |
@@ -193,6 +330,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes", "externalFunctions", "immediate" }`. Without `url`, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
 | `postgres.externalFunctions` | none | Functions that triggers call but another project deploys. Their invocations are recorded as `unrouted` instead of raising `ResourceNotFoundException` |
 | `postgres.immediate` | `false` | Invoke inside the writing transaction, as RDS does, through `dblink` (see [Postgres triggers](#postgres-triggers)) |
+| `scenarios` | none | Named, parameterised sequences of steps run from the TUI, the dashboard or `localaws scenario run` (see [Scenarios](#scenarios)); checked when the file is loaded |
 | `extraQueues`, `extraBuckets` | none | Resources the manifest does not have, in its format |
 | `guard.allow` | none | Production-guard rules to waive, by id; an unknown id is an error |
 | `appEnvFile` | none | The env file the app reads: named in `localaws env`'s output, and checked on its own by `doctor` |
@@ -258,6 +396,180 @@ a new connection, so a write that fires many triggers is slower.
 The shim installs only when every host of the connection string is in
 `postgres.allowedHosts` (or a loopback address or socket), and never on a
 database that has the real `aws_lambda` extension.
+
+## HubSpot and the database
+
+In production, StackSync keeps a project's mirror tables (`hs_deals`,
+`hs_associations_deal_flight_legs`, …) and HubSpot in step both ways. With
+`hubspot.sync` in localaws.json, localaws does the same between its HubSpot
+fake and the local database (the one `postgres` names; the sync is off when
+the bridge is):
+
+- **HubSpot → database.** Every change to the fake (the code's API calls,
+  edits from the HubSpot tabs or `localaws hubspot`, `localaws hubspot put`)
+  is written to the table that mirrors its type. An object's row is found by `id` and its columns for the
+  properties the change set are updated; columns HubSpot has no value for are
+  left alone. With no row, one is inserted and the table's defaults fill the
+  rest (the StackSync uuid, generated columns). An archived object's rows are
+  deleted. An association's rows are made to match the types HubSpot has
+  between the two objects: one row per type, with the type id and label read
+  from the table's first-named object (`hs_associations_company_flight_legs`
+  holds the company's ids). Values are converted to the column: `""` is NULL
+  except in text, dates from `YYYY-MM-DD` or midnight epoch milliseconds,
+  timestamps from ISO 8601 or epoch milliseconds.
+- **Database → HubSpot.** StackSync's triggers log each row change in its
+  change-log table; localaws polls it and applies each change, oldest first:
+  an insert or update sets the row's columns as properties (a NULL clears
+  one HubSpot has), and a row with no `id` creates the object and gets its id
+  written back. A delete archives the object or removes the association
+  type. A `TRUNCATE` is reported and skipped. The change-log row is then
+  deleted, unless a newer change replaced it meanwhile.
+- **No echoes.** The change-log rows the sync's own writes make are deleted in
+  the same transaction; a change the app made to the same row before is kept,
+  so it still reaches HubSpot. The sync's writes to the fake are not written
+  back.
+- **Failures** are retried with a growing delay (up to 30 s) and listed,
+  with each table's problems and the last writes in each direction, by the
+  HubSpot tab (the TUI's `s`, the dashboard's "Sync with the database"
+  section), `localaws hubspot sync` and `GET /_localaws/api/hubspot/sync`.
+  The sync reconnects when the database restarts.
+- **Deletes need ids.** A logged DELETE carries only the row's uuid, so
+  localaws keeps each row's HubSpot id (in `<dataDir>/state/stacksync.json`,
+  along with HubSpot changes not yet written) and reads them from the tables
+  each time it connects.
+
+```jsonc
+"hubspot": {
+  "sync": {
+    "changeLog": "stacksync_logging.change_history_7888b8ce", // default: the only stacksync_logging.change_history_*
+    "pollIntervalMs": 500,
+    "objects": {
+      "hs_deals": { "type": "deals" },
+      "hs_flight_legs": { "type": "p51409086_flight_legs", "properties": { "operator_trip_id": "operator_trip_number" } },
+      "hs_emails": { "type": "emails", "direction": "toDatabase" }
+    },
+    "associations": {
+      "hs_associations_deal_flight_legs": { "from": "deals", "to": "p51409086_flight_legs", "fromColumn": "deal_id", "toColumn": "flight_legs_id" }
+    }
+  }
+}
+```
+
+| Key | Default | |
+|---|---|---|
+| `objects.<table>` | | A table (`"schema.table"`, or a table in `public`) → `{ "type", "properties", "skip", "direction" }`. Columns are properties of the same name; `properties` renames them (column → property); `skip` columns are not synced |
+| `associations.<table>` | | `{ "from", "to", "fromColumn", "toColumn", "typeColumn", "labelColumn", "direction" }`; the type and label columns default to `association_type_id` and `association_label` |
+| `direction` | `both` | `toDatabase` (HubSpot → database only) or `toHubSpot` |
+
+Each table needs its `stacksync_record_id_*` uuid column, and an object table
+an `id`. A table or column that does not exist is reported at startup and in
+the status, and that table is not synced; the others are. The association
+type ids in the rows depend on `hubspot.associationTypes` knowing each type's
+id from the other side (`inverseDefaultTypeId`, `labels[].inverseTypeId`).
+
+For a database restored from one StackSync kept in step with HubSpot,
+import (`localaws hubspot sync import`, `I` in the TUI's sync view, or the
+dashboard's button; `POST /_localaws/api/hubspot/sync/import`) loads its rows
+into the fake; export writes every object and association of the synced
+types in the fake to the tables (rows the fake has nothing for are left
+alone).
+
+## Scenarios
+
+Some events reach a project without a webhook: a bank's service settles a
+payment by writing to the database, an admin approves a quote in another
+app, a client's ACH posts. Others need a row in place first: an inbox to
+deliver mail to, the HubSpot pipelines a sync reads. A scenario is a named
+sequence of steps that does one of these, with parameters asked for when it
+runs. They live in `localaws.json`:
+
+```jsonc
+"scenarios": {
+  "ach-status": {
+    "title": "Banking moves an ACH payment",
+    "description": "What the bank's service does when a transfer posts, settles or returns.",
+    "params": {
+      "transferId": { "label": "Pending ACH payment", "required": true,
+        "query": "SELECT transfer_id, 'payment ' || id || ' · $' || amount FROM payments WHERE status = 'pending' ORDER BY id DESC LIMIT 50" },
+      "status": { "default": "settled", "choices": ["posted", "settled", "returned"] }
+    },
+    "steps": [
+      { "id": "payment", "sql": "UPDATE payments SET status = :status WHERE transfer_id = :transferId RETURNING id, status" },
+      { "wait": { "until": "SELECT status = 'COMPLETE' FROM payments WHERE id = {{steps.payment.rows.0.id}}", "timeoutSeconds": 30 } }
+    ]
+  }
+}
+```
+
+A parameter has a `label`, a `default`, `required`, fixed `choices`
+(values, or `{ "value", "label" }`; a value outside them is refused) and a
+`query` whose rows (`value[, label]`) are offered as further choices when
+the run form opens. The query runs read-only and cannot use parameters.
+
+Each step does one thing, and its result is shown when it ends:
+
+| Step | Does | Output |
+|---|---|---|
+| `{ "sql": "…" }` or `{ "sql": ["…", "…"] }` | Runs the statements in one transaction on the Postgres the trigger bridge uses | `rows` (the last statement's that returned any, so a `RETURNING` clause), `rowsAffected`, each statement's, and `triggered`: the invocations triggers recorded |
+| `{ "invoke": "<function>", "payload": {…}, "async": false }` | Invokes a function, synchronously unless `async` | `requestId`, `response`, `failed`, `errorType` |
+| `{ "sqs": "<queue>", "body": "…" or {…}, "groupId", "dedupId" }` | Sends a message; a FIFO queue's ids default as the dashboard's do | `messageId` |
+| `{ "webhook": { "provider", "event", "ref", "body", … } }` | Signs and sends a provider webhook: the object is the request `POST /_localaws/api/webhooks/send` takes | the function's `status` and `response` |
+| `{ "webhook": { "provider", "action", "fields": {…} } }` | Runs one of the [External events](#external-events) (`localaws webhook ls` lists them): `{ "provider": "plaid", "action": "transfer", "fields": { "transferId": "{{params.transferId}}", "eventType": "returned" } }`. A field that is not given takes the form's default; a number is sent as its text | `summary`, each webhook's `results`, and the `object` the fake made or changed |
+| `{ "http": "POST", "url": "…", "headers": {…}, "body": … }` | Sends a request to this machine only (`localhost`, `*.localhost`, loopback; a path is localaws's own), e.g. the app's API | `status`, `headers`, `body` |
+| `{ "wait": 5 }` or `{ "wait": { "until": "<query>", "timeoutSeconds": 30, "intervalSeconds": 0.5 } }` | Pauses, or polls until the query returns a row whose first column is neither false nor NULL (30 s by default) | `row`: that row |
+
+A step may have an `id` and a `title`. A step that fails (a SQL error, a
+function that throws, a webhook or HTTP answer of 400 or more, a wait that
+times out) stops the run, and the steps after it are not run.
+
+**Templates** put a parameter or an earlier step's output into a step:
+`{{params.transferId}}`, `{{steps.0.rows.0.id}}` or `{{steps.payment.rows.0.id}}`.
+In SQL, `:name` is a parameter too. Values are never pasted into code:
+- **SQL:** each value is a bound parameter (`$1`…), sent as text that
+  Postgres reads as the type the statement needs; a JSON value is its JSON
+  text. `:name` and `{{…}}` inside string literals, quoted identifiers,
+  comments and dollar quotes are left alone, `::` casts are casts, and `$1`
+  placeholders are refused.
+- **JSON** (a payload, a body, a webhook request): a string that is only a
+  template becomes the value itself (a number stays a number, an object an
+  object); a template inside other text is text. `| number`, `| json` and
+  `| string` convert, e.g. `"{{params.amount | number}}"`. The document is
+  decoded and re-encoded, so a value cannot add a field.
+- **URLs:** each value is escaped as one component. Other strings (a function
+  or queue name, a header) take the text.
+
+**Safety.** SQL runs only on the bridge's database, after the same check the
+bridge makes (every host local); with the bridge off, SQL and `wait.until`
+steps fail. Each statement has 60 seconds. A **dry run** runs only the SQL
+steps, each in a transaction that is rolled back, and skips the rest. It
+shows the rows a `RETURNING` clause would return, the counts, and the
+invocations triggers would make (deferred triggers are fired before the
+rollback, and with `postgres.immediate` the dry run's own transaction
+records them locally, so nothing is invoked). Sequences still advance.
+
+**Running.** From the TUI's Scenarios tab (`x` run, `D` dry run, `c`
+cancel, `v` open an invocation, enter for the scenario and its last run), the
+dashboard's Scenarios tab, or the CLI:
+
+```bash
+localaws scenario ls
+localaws scenario show ach-status                  # parameters, with the query's choices
+localaws scenario run ach-status transferId=ach_123 status=returned [--dry-run] [--json]
+localaws scenario runs [name]
+```
+
+A run goes on in the background; each view follows its steps live. The run
+lists the invocations recorded from its start until 30 seconds after it
+ends, each tied to the step that made it (an `invoke`, or a trigger its SQL
+fired). The last 50 runs are kept until localaws restarts. `scenario run`
+exits non-zero when the run fails; ctrl-c cancels it.
+
+The API: `GET /_localaws/api/scenarios`, `GET /_localaws/api/scenarios/<name>`
+(with the queries' choices), `POST /_localaws/api/scenarios/<name>/run`
+`{ "params": {…}, "dryRun": false }` (202 with the run),
+`GET /_localaws/api/scenarios/runs[?scenario=&limit=]`,
+`GET /_localaws/api/scenarios/runs/<id>`, and
+`POST /_localaws/api/scenarios/runs/<id>/cancel`.
 
 ## Where it differs from AWS
 
@@ -344,7 +656,10 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/s3`, `internal/kms`, `internal/secrets` | Object store, encryption, secrets |
 | `internal/pgbridge` | Trigger shim (`shim.sql`) and the listener |
 | `internal/sendgrid`, `internal/slack`, `internal/twilio`, `internal/push`, `internal/hooks` | Catchers, all writing to `internal/outbox` |
-| `internal/stripe`, `internal/hubspot` | Stateful fakes |
-| `internal/webhooks` | Signed webhooks into the local webhook functions |
+| `internal/stripe`, `internal/hubspot`, `internal/nylas` | Stateful fakes (`hubspot/console.go` is the hand edits, `observe.go` what the sync watches) |
+| `internal/stacksync` | HubSpot ↔ the database's mirror tables |
+| `internal/scenarios` | Scenario steps, templates and runs |
+| `internal/webhooks` | Signed webhooks into the local webhook functions; the Events catalog (`events.go`) |
+| `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
 | `internal/replay` | Partner API recording |
 | `internal/state`, `internal/guard` | Persistence, production guard |

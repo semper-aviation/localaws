@@ -48,8 +48,8 @@ func newTabState(view tabView) *tabState {
 	return &tabState{view: view, grid: table{cols: view.columns()}}
 }
 
-// tabs is every tab in key order; the Invocations tab must stay first, as
-// the jumps to an invocation rely on it.
+// tabs is every tab in key order (1–9, then 0; the rest by tab/arrows); the
+// Invocations tab must stay first, as the jumps to an invocation rely on it.
 func tabs() []*tabState {
 	views := []tabView{
 		&invocationsTab{},
@@ -57,8 +57,11 @@ func tabs() []*tabState {
 		queuesTab{},
 		schedulesTab{},
 		&outboxTab{},
+		inboxTab{},
 		&hubspotTab{},
 		stripeTab{},
+		eventsTab{},
+		scenariosTab{},
 		replayTab{},
 		hooksTab{},
 	}

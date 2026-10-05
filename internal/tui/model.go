@@ -111,6 +111,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case resultMsg:
 		return m, m.finish(msg)
 
+	case applyMsg:
+		return m, msg(m)
+
 	case flashExpiredMsg:
 		if int(msg) == m.flashSeq {
 			m.flash = ""
@@ -137,6 +140,9 @@ func (m *Model) finish(msg resultMsg) tea.Cmd {
 	}
 	if msg.showTitle != "" {
 		cmds = append(cmds, m.openDetail(&detail{title: msg.showTitle, body: msg.showBody}))
+	}
+	if msg.then != nil && msg.err == nil {
+		cmds = append(cmds, msg.then(m))
 	}
 	return tea.Batch(cmds...)
 }
@@ -242,6 +248,11 @@ func (m *Model) detailKey(k tea.KeyMsg) tea.Cmd {
 		m.detail = nil
 		m.layout()
 		return nil
+	}
+	for _, a := range d.keys {
+		if key.Matches(k, a.key) {
+			return a.run(m, d.row)
+		}
 	}
 	if d.row.item != nil && !key.Matches(k, keys.open) {
 		for _, a := range m.current().view.keys() {

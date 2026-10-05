@@ -472,6 +472,12 @@ func TestFunctionURL(t *testing.T) {
 				t.Errorf("requestContext.%s should be null for auth type NONE, got %v (present %v)", key, v, ok)
 			}
 		}
+		// The response names the invocation, so a webhook sender can link it.
+		if id := rec.Header().Get("x-amzn-RequestId"); id == "" {
+			t.Error("no x-amzn-RequestId on the response")
+		} else if _, ok := m.History.Get(id); !ok {
+			t.Errorf("x-amzn-RequestId %q is not an invocation's ID", id)
+		}
 	})
 
 	t.Run("base64-encodes a form post", func(t *testing.T) {

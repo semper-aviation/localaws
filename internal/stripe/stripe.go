@@ -6,8 +6,9 @@
 // A confirmation token or payment method whose id contains an outcome's name
 // (see Outcomes) gets that outcome: "insufficient_funds", "lost_card",
 // "stolen_card", "expired_card", "incorrect_cvc" and "processing_error" fail
-// like those cards, "decline" is a generic decline and "3ds" needs
-// authentication. Stripe's own test payment methods (pm_card_visa_chargeDeclined
+// like those cards, "decline" is a generic decline, "3ds" needs
+// authentication and "processing" leaves the payment processing, as a bank
+// debit does, until an external action (see external.go) settles it. Stripe's own test payment methods (pm_card_visa_chargeDeclined
 // and the like) do what Stripe documents for them. SetNext picks the next
 // confirmation's outcome instead, for Stripe.js's real ctoken_… ids, which
 // cannot carry a name.
@@ -45,8 +46,11 @@ type API struct {
 	mu      sync.Mutex
 	intents map[string]Intent
 	charges map[string]Charge
-	order   []string
-	next    string
+	// refunds and disputes are made by external actions (external.go).
+	refunds  map[string]map[string]any
+	disputes map[string]map[string]any
+	order    []string
+	next     string
 	// queue holds events not yet given to OnEvent; sending is set while a
 	// goroutine is giving them.
 	queue   []Event
@@ -62,12 +66,12 @@ type API struct {
 
 // New returns an empty Stripe.
 func New() *API {
-	return &API{intents: map[string]Intent{}, charges: map[string]Charge{}, keys: map[string]*answer{}}
+	return &API{intents: map[string]Intent{}, charges: map[string]Charge{}, refunds: map[string]map[string]any{}, disputes: map[string]map[string]any{}, keys: map[string]*answer{}}
 }
 
 // Outcomes are what a confirmation can be made to do, most specific first,
 // so a token naming "insufficient_funds" is not taken for a generic decline.
-var Outcomes = []string{"insufficient_funds", "lost_card", "stolen_card", "expired_card", "incorrect_cvc", "processing_error", "decline", "3ds", "succeed"}
+var Outcomes = []string{"insufficient_funds", "lost_card", "stolen_card", "expired_card", "incorrect_cvc", "processing_error", "decline", "3ds", "processing", "succeed"}
 
 // cardErrors are the outcomes that fail, with Stripe's error code, decline
 // code and message for each.
@@ -507,6 +511,15 @@ func (a *API) confirmLocked(intent Intent, params map[string]any) ([]Event, map[
 	a.charges[chargeID] = charge
 	intent["latest_charge"], intent["next_action"] = chargeID, nil
 
+	if outcome == "processing" {
+		// A bank debit: the charge is pending until the bank answers
+		// (https://docs.stripe.com/payments/payment-intents/verifying-status).
+		charge["status"], charge["paid"] = "pending", false
+		charge["payment_method_details"] = map[string]any{"type": "us_bank_account", "us_bank_account": testBankAccount()}
+		intent["status"], intent["payment_method"], intent["last_payment_error"] = "processing", pm, nil
+		return []Event{{Type: "charge.pending", Object: clone(charge)}, {Type: "payment_intent.processing", Object: clone(intent)}}, nil
+	}
+
 	if failed, ok := cardErrors[outcome]; ok {
 		reason, seller := failed.declineCode, "The bank did not return any further details with this decline."
 		if reason == "" {
@@ -570,6 +583,12 @@ func (a *API) outcomeLocked(source string) string {
 // testCard is the card every local confirmation uses: a test Visa.
 func testCard() map[string]any {
 	return map[string]any{"brand": "visa", "country": "US", "exp_month": 12, "exp_year": time.Now().Year() + 3, "funding": "credit", "last4": "4242", "network": "visa"}
+}
+
+// testBankAccount is the account a processing confirmation debits: Stripe's
+// test routing number and account.
+func testBankAccount() map[string]any {
+	return map[string]any{"account_holder_type": "individual", "account_type": "checking", "bank_name": "STRIPE TEST BANK", "fingerprint": "localawsbank0001", "last4": "6789", "routing_number": "110000000"}
 }
 
 // paymentMethod is the payment method a confirmation used, as a card error
@@ -802,6 +821,19 @@ func (a *API) deliver() {
 	}
 }
 
+// Drain waits, up to five seconds, until every queued event has been given
+// to OnEvent, so the events an external action sends come after them.
+func (a *API) Drain() {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		a.mu.Lock()
+		idle := !a.sending && len(a.queue) == 0
+		a.mu.Unlock()
+		if idle {
+			return
+		}
+	}
+}
+
 // answer is the first response to an idempotency key.
 type answer struct {
 	fingerprint string
@@ -888,7 +920,8 @@ func (a *API) changed() {
 	}
 }
 
-// Snapshot persists intents in creation order, then their charges. Restore
+// Snapshot persists intents in creation order, then their charges, refunds
+// and disputes. Restore
 // tells them apart by "object", so files saved before charges still load.
 func (a *API) Snapshot() any {
 	a.mu.Lock()
@@ -904,6 +937,16 @@ func (a *API) Snapshot() any {
 	sort.Strings(ids)
 	for _, id := range ids {
 		out = append(out, clone(a.charges[id]))
+	}
+	for _, objects := range []map[string]map[string]any{a.refunds, a.disputes} {
+		ids = ids[:0]
+		for id := range objects {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			out = append(out, clone(objects[id]))
+		}
 	}
 	return out
 }
@@ -922,6 +965,10 @@ func (a *API) Restore(raw []byte) error {
 		case id == "":
 		case obj["object"] == "charge":
 			a.charges[id] = obj
+		case obj["object"] == "refund":
+			a.refunds[id] = obj
+		case obj["object"] == "dispute":
+			a.disputes[id] = obj
 		default:
 			if _, exists := a.intents[id]; !exists {
 				a.order = append(a.order, id)
@@ -932,10 +979,12 @@ func (a *API) Restore(raw []byte) error {
 	return nil
 }
 
-// Reset forgets every intent, charge, idempotency key and pending outcome.
+// Reset forgets every intent, charge, refund, dispute, idempotency key and
+// pending outcome.
 func (a *API) Reset() {
 	a.mu.Lock()
 	a.intents, a.charges, a.order, a.next = map[string]Intent{}, map[string]Charge{}, nil, ""
+	a.refunds, a.disputes = map[string]map[string]any{}, map[string]map[string]any{}
 	a.mu.Unlock()
 	a.keysMu.Lock()
 	a.keys = map[string]*answer{}

@@ -6,14 +6,17 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/semper-aviation/localaws/internal/hooks"
 	"github.com/semper-aviation/localaws/internal/replay"
+	"github.com/semper-aviation/localaws/internal/scenarios"
 )
 
 // ManifestSchemaVersion is the manifest format this localaws reads.
@@ -121,17 +124,25 @@ type Local struct {
 	Hooks                       map[string]Hook             `json:"hooks"`
 	Twilio                      Twilio                      `json:"twilio"`
 	Stripe                      Stripe                      `json:"stripe"`
+	Nylas                       Nylas                       `json:"nylas"`
 	Replay                      map[string]ReplayService    `json:"replay"`
+	Scenarios                   scenarios.Set               `json:"scenarios"`
 	Path                        string                      `json:"-"`
 }
 
 // WebhookTarget is the function that receives a provider's webhooks and
-// the variables in its environment that hold what signing needs.
+// the variables in its environment that hold what signing needs. A provider
+// whose webhooks reach an API route (Plaid) has a URL instead, or a urlEnv
+// the env files set.
 type WebhookTarget struct {
 	Function         string `json:"function"`
 	SecretEnv        string `json:"secretEnv"`
 	URLEnv           string `json:"urlEnv"`
 	AuthorizationEnv string `json:"authorizationEnv"`
+	URL              string `json:"url"`
+	// MetadataFields are the metadata keys the simulator asks for (a
+	// Checkout.com payment's).
+	MetadataFields []string `json:"metadataFields"`
 }
 
 // Doctor lists what `localaws doctor` checks for staleness.
@@ -157,6 +168,9 @@ var ServiceFakes = map[string]string{
 	"twilio":   "/_twilio",
 	"hubspot":  "/_hubspot",
 	"push":     "/_push",
+	"nylas":    "/_nylas",
+	"persona":  "/_persona",
+	"plaid":    "/_plaid",
 }
 
 // Guard waives production-guard rules by id.
@@ -186,14 +200,65 @@ type HubSpot struct {
 	Properties        map[string]HubSpotProperty        `json:"properties"`
 	AssociationTypes  map[string]HubSpotAssociationType `json:"associationTypes"`
 	AssociationLabels map[int]string                    `json:"associationLabels"`
+	Sync              *HubSpotSync                      `json:"sync"`
 }
 
 // HubSpotAssociationType is the unlabelled association type between two
-// object types, keyed "<fromType>/<toType>", and its id from the other side.
+// object types, keyed "<fromType>/<toType>", and its id from the other side,
+// plus the pair's labelled types.
 type HubSpotAssociationType struct {
-	DefaultTypeID        int `json:"defaultTypeId"`
-	InverseDefaultTypeID int `json:"inverseDefaultTypeId"`
+	DefaultTypeID        int                       `json:"defaultTypeId"`
+	InverseDefaultTypeID int                       `json:"inverseDefaultTypeId"`
+	Labels               []HubSpotAssociationLabel `json:"labels"`
 }
+
+// HubSpotAssociationLabel is a labelled association type: its id from the
+// pair's first type, and its id (and label, if it differs) from the other.
+type HubSpotAssociationLabel struct {
+	TypeID        int    `json:"typeId"`
+	InverseTypeID int    `json:"inverseTypeId"`
+	Label         string `json:"label"`
+	InverseLabel  string `json:"inverseLabel"`
+}
+
+// HubSpotSync keeps the CRM fake and Postgres tables in step both ways, as
+// StackSync does: object tables keyed by table name ("table" in public, or
+// "schema.table"), and association tables.
+type HubSpotSync struct {
+	// Enabled defaults to true once the section is there.
+	Enabled *bool `json:"enabled"`
+	// ChangeLog is StackSync's change-log table ("schema.table"); empty
+	// finds the one stacksync_logging.change_history_* table.
+	ChangeLog      string                            `json:"changeLog"`
+	PollIntervalMs int                               `json:"pollIntervalMs"`
+	Objects        map[string]HubSpotSyncObject      `json:"objects"`
+	Associations   map[string]HubSpotSyncAssociation `json:"associations"`
+}
+
+// HubSpotSyncObject maps a table to an object type. Columns are properties
+// of the same name unless Properties renames them (column → property); Skip
+// columns are not synced at all.
+type HubSpotSyncObject struct {
+	Type       string            `json:"type"`
+	Properties map[string]string `json:"properties"`
+	Skip       []string          `json:"skip"`
+	Direction  string            `json:"direction"`
+}
+
+// HubSpotSyncAssociation maps a table to the associations between two object
+// types. Rows hold the type id and label as read from From.
+type HubSpotSyncAssociation struct {
+	From        string `json:"from"`
+	To          string `json:"to"`
+	FromColumn  string `json:"fromColumn"`
+	ToColumn    string `json:"toColumn"`
+	TypeColumn  string `json:"typeColumn"`
+	LabelColumn string `json:"labelColumn"`
+	Direction   string `json:"direction"`
+}
+
+// SyncDirections are the values of a sync table's direction.
+var SyncDirections = []string{"both", "toDatabase", "toHubSpot"}
 
 // HubSpotProperty is a property definition, keyed "<objectType>/<name>".
 type HubSpotProperty struct {
@@ -207,6 +272,55 @@ type HubSpotProperty struct {
 type HubSpotOption struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
+}
+
+// check validates the sync section and fills its defaults.
+func (s *HubSpotSync) check() error {
+	if s == nil {
+		return nil
+	}
+	if s.PollIntervalMs < 0 {
+		return errors.New("pollIntervalMs must be positive")
+	}
+	if s.PollIntervalMs == 0 {
+		s.PollIntervalMs = 500
+	}
+	if s.ChangeLog != "" && strings.Count(s.ChangeLog, ".") != 1 {
+		return fmt.Errorf("changeLog %q must be \"schema.table\"", s.ChangeLog)
+	}
+	checkDirection := func(where, d string) error {
+		if d != "" && !slices.Contains(SyncDirections, d) {
+			return fmt.Errorf("%s.direction is %q; use %s", where, d, strings.Join(SyncDirections, ", "))
+		}
+		return nil
+	}
+	for table, o := range s.Objects {
+		if o.Type == "" {
+			return fmt.Errorf("objects.%s needs a type (the HubSpot object type it mirrors)", table)
+		}
+		if err := checkDirection("objects."+table, o.Direction); err != nil {
+			return err
+		}
+	}
+	for table, a := range s.Associations {
+		if _, dup := s.Objects[table]; dup {
+			return fmt.Errorf("%s is in both objects and associations", table)
+		}
+		if a.From == "" || a.To == "" || a.FromColumn == "" || a.ToColumn == "" {
+			return fmt.Errorf("associations.%s needs from, to, fromColumn and toColumn", table)
+		}
+		if err := checkDirection("associations."+table, a.Direction); err != nil {
+			return err
+		}
+		if a.TypeColumn == "" {
+			a.TypeColumn = "association_type_id"
+		}
+		if a.LabelColumn == "" {
+			a.LabelColumn = "association_label"
+		}
+		s.Associations[table] = a
+	}
+	return nil
 }
 
 // Hook is what a webhook catcher answers.
@@ -223,6 +337,23 @@ type Twilio struct {
 // Stripe configures the Stripe fake.
 type Stripe struct {
 	AutoWebhooks bool `json:"autoWebhooks"`
+}
+
+// Nylas configures the Nylas fake: the mailboxes (grants) it starts with,
+// and the application id its notifications carry. Composing mail to an
+// address with no grant creates one.
+type Nylas struct {
+	ApplicationID string       `json:"applicationId"`
+	Grants        []NylasGrant `json:"grants"`
+}
+
+// NylasGrant is a connected mailbox. Provider is google (the default),
+// microsoft or imap, which decides the folder ids.
+type NylasGrant struct {
+	GrantID  string `json:"grantId"`
+	Email    string `json:"email"`
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
 }
 
 // ReplayService configures one recorded partner API (keyed by env var).
@@ -291,10 +422,39 @@ func Load(path string) (*Local, *Manifest, error) {
 			return nil, nil, fmt.Errorf("%s: serviceUrlEnv.%s names unknown fake %q", abs, envVar, fake)
 		}
 	}
-	for pair, t := range local.HubSpot.AssociationTypes {
-		if from, to, ok := strings.Cut(pair, "/"); !ok || from == "" || to == "" || t.DefaultTypeID <= 0 {
-			return nil, nil, fmt.Errorf("%s: hubspot.associationTypes.%s needs a \"<fromType>/<toType>\" key and a defaultTypeId", abs, pair)
+	for envVar := range local.ServiceURLEnv {
+		// Both would set the variable, and which wins is not obvious.
+		if _, ok := local.Replay[envVar]; ok {
+			return nil, nil, fmt.Errorf("%s: %s is in both serviceUrlEnv and replay; keep one", abs, envVar)
 		}
+	}
+	seenGrants := map[string]bool{}
+	for i, g := range local.Nylas.Grants {
+		if g.GrantID == "" || g.Email == "" {
+			return nil, nil, fmt.Errorf("%s: nylas.grants[%d] needs a grantId and an email", abs, i)
+		}
+		if p := g.Provider; p != "" && p != "google" && p != "microsoft" && p != "imap" {
+			return nil, nil, fmt.Errorf("%s: nylas.grants[%d].provider must be google, microsoft or imap", abs, i)
+		}
+		for _, key := range []string{g.GrantID, strings.ToLower(g.Email)} {
+			if seenGrants[key] {
+				return nil, nil, fmt.Errorf("%s: nylas.grants lists %s twice", abs, key)
+			}
+			seenGrants[key] = true
+		}
+	}
+	for pair, t := range local.HubSpot.AssociationTypes {
+		if from, to, ok := strings.Cut(pair, "/"); !ok || from == "" || to == "" || (t.DefaultTypeID <= 0 && len(t.Labels) == 0) {
+			return nil, nil, fmt.Errorf("%s: hubspot.associationTypes.%s needs a \"<fromType>/<toType>\" key and a defaultTypeId or labels", abs, pair)
+		}
+		for i, l := range t.Labels {
+			if l.TypeID <= 0 || l.InverseTypeID < 0 || l.Label == "" {
+				return nil, nil, fmt.Errorf("%s: hubspot.associationTypes.%s.labels[%d] needs a typeId and a label", abs, pair, i)
+			}
+		}
+	}
+	if err := local.HubSpot.Sync.check(); err != nil {
+		return nil, nil, fmt.Errorf("%s: hubspot.sync.%w", abs, err)
 	}
 	// Checked here, not when used: an unknown mode used to act like record
 	// and call the real service.
@@ -307,6 +467,9 @@ func Load(path string) (*Local, *Manifest, error) {
 		if err := hooks.CheckStatus(h.Status); err != nil {
 			return nil, nil, fmt.Errorf("%s: hooks.%s.%w", abs, name, err)
 		}
+	}
+	if err := local.Scenarios.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", abs, err)
 	}
 	manifestRaw, err := os.ReadFile(local.Manifest)
 	if err != nil {

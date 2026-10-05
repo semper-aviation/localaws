@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -160,7 +161,8 @@ func TestStripeWebhookDefaultsTheEventFromTheStatus(t *testing.T) {
 	f.answer("POST /_localaws/api/webhooks/send", `{"function": "stripe-webhook-callback-sandbox", "status": 200,
 		"response": "{\"received\":true}", "event": "payment_intent.amount_capturable_updated"}`)
 	m := start(t, f)
-	press(t, m, "7", "w")
+	gotoTab(t, m, "Stripe")
+	press(t, m, "w")
 	mustShow(t, m, "payment_intent.amount_capturable_updated")
 	press(t, m, "enter")
 	onePost(t, f, "/_localaws/api/webhooks/send",
@@ -209,14 +211,16 @@ func TestKindKeyRefetchesTheOutbox(t *testing.T) {
 func TestReplayModeKeySetsTheNextMode(t *testing.T) {
 	f := newFakeServer(t)
 	m := start(t, f)
-	press(t, m, "8", "m")
+	gotoTab(t, m, "Replay")
+	press(t, m, "m")
 	onePost(t, f, "/_localaws/api/replay/mode", `{"var": "FLIGHTAWARE_API_URL", "mode": "replay"}`)
 }
 
 func TestHookStatusMustBeAnHTTPStatus(t *testing.T) {
 	f := newFakeServer(t)
 	m := start(t, f)
-	press(t, m, "9", "s", "abc", "enter")
+	gotoTab(t, m, "Hooks")
+	press(t, m, "s", "abc", "enter")
 	mustShow(t, m, "a status is a number from 100 to 599")
 	noPost(t, f, "/_localaws/api/hooks/respond")
 
@@ -278,4 +282,311 @@ func TestAnotherCheckoutsServerIsReadOnly(t *testing.T) {
 	c.dataDir = "/tmp/localaws"
 	press(t, m, "x", "y")
 	onePost(t, f, "/_localaws/api/sqs/purge", `{"queue": "goodwin-hubspot-book-trip-dlq-sandbox"}`)
+}
+
+const (
+	hubspotDealsJSON = `[{"id": "41000000001", "type": "deals", "properties": {"dealname": "TEB to PBI", "amount": "10"},
+	  "createdAt": "2026-10-03T09:00:00Z", "updatedAt": "2026-10-03T09:00:00Z", "archived": false}]`
+	hubspotSchemaJSON = `{"types": ["companies", "contacts", "deals", "p_legs"],
+	  "properties": {"deals": [{"name": "dealstage", "label": "Deal stage", "type": "enumeration", "fieldType": "select",
+	    "options": [{"value": "quoted", "label": "Quoted"}, {"value": "booked", "label": "Booked"}]}]},
+	  "associationTypes": [
+	    {"typeId": 289, "label": "Operator"},
+	    {"typeId": 341, "fromType": "deals", "toType": "companies", "default": true, "inverseTypeId": 342},
+	    {"typeId": 5, "fromType": "deals", "toType": "companies", "label": "Primary", "inverseTypeId": 6},
+	    {"typeId": 3, "fromType": "deals", "toType": "contacts", "default": true, "inverseTypeId": 4}]}`
+	hubspotLinksJSON = `[{"type": "companies", "id": "2", "name": "Jet Excellence", "exists": true,
+	    "types": [{"typeId": 341, "default": true, "inverseTypeId": 342}, {"typeId": 5, "label": "Primary", "inverseTypeId": 6}]},
+	  {"type": "contacts", "id": "9", "exists": false, "types": [{"typeId": 3, "default": true, "inverseTypeId": 4}]}]`
+)
+
+// hubspotServer is the fake server holding one deal, associated with a
+// company and a contact the local HubSpot lacks.
+func hubspotServer(t *testing.T) *fakeServer {
+	f := newFakeServer(t)
+	f.answer("GET /_localaws/api/hubspot/objects", hubspotDealsJSON)
+	f.answer("GET /_localaws/api/hubspot/schema", hubspotSchemaJSON)
+	f.answer("GET /_localaws/api/hubspot/objects/deals/41000000001", `{"object": `+strings.Trim(hubspotDealsJSON, "[]")+`, "links": `+hubspotLinksJSON+`}`)
+	f.answer("GET /_localaws/api/hubspot/objects/deals/41000000001/associations", hubspotLinksJSON)
+	return f
+}
+
+func TestHubSpotRecordShowsAssociationsBothWays(t *testing.T) {
+	m := start(t, hubspotServer(t))
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "enter")
+	mustShow(t, m, "dealname", "TEB to PBI", "Associations (2)",
+		"→ companies 2  Jet Excellence  341 unlabelled / 342 · 5 Primary / 6",
+		"→ contacts 9  (not in the local HubSpot)  3 unlabelled / 4")
+}
+
+func TestHubSpotNewRecordOffersTypesAndConfiguredProperties(t *testing.T) {
+	f := hubspotServer(t)
+	created := `{"id": "123", "type": "deals", "properties": {"dealstage": "quoted"}}`
+	f.answer("POST /_localaws/api/hubspot/objects", created)
+	f.answer("GET /_localaws/api/hubspot/objects/deals/123", `{"object": `+created+`, "links": []}`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "n")
+	mustShow(t, m, "New HubSpot record of which type?", "p_legs", "another type…", "› deals")
+
+	press(t, m, "enter")
+	mustShow(t, m, "New deals", "# dealstage: Deal stage, one of quoted (Quoted) | booked (Booked)", "dealstage=")
+	// The editor has the cursor, after "dealstage=".
+	press(t, m, "quoted", "shift+tab", "123", "ctrl+s")
+	onePost(t, f, "/_localaws/api/hubspot/objects", `{"type": "deals", "id": "123", "properties": {"dealstage": "quoted"}}`)
+	if m.detail == nil || m.detail.title != "deals  123" {
+		t.Fatalf("the new record is not open: %+v", m.detail)
+	}
+	mustShow(t, m, "created deals 123", "quoted")
+}
+
+func TestHubSpotNewRecordOfATypeTypedIn(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("POST /_localaws/api/hubspot/objects", `{"id": "41000000002", "type": "p_trips", "properties": {}}`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "n", "j", "j", "enter") // past deals to "another type…"
+	mustShow(t, m, "Object type")
+	press(t, m, "enter")
+	mustShow(t, m, "give the object type")
+	press(t, m, "p_trips", "enter", "ctrl+s")
+	onePost(t, f, "/_localaws/api/hubspot/objects", `{"type": "p_trips", "id": "", "properties": {}}`)
+	mustShow(t, m, "created p_trips 41000000002")
+}
+
+func TestHubSpotEditSendsOnlyTheChanges(t *testing.T) {
+	f := hubspotServer(t)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "e")
+	mustShow(t, m, "Edit deals 41000000001", "amount=10", "dealname=TEB to PBI", "dealstage=")
+	press(t, m, "ctrl+s")
+	mustShow(t, m, "nothing changed")
+	if n := len(f.sent("PATCH", "/_localaws/api/hubspot/objects/deals/41000000001")); n != 0 {
+		t.Fatalf("%d PATCHes for no change", n)
+	}
+
+	// Drop the amount line and change the name.
+	m.modal.(*form).area.SetValue("dealname=TEB to APF\ndealstage=\n")
+	press(t, m, "ctrl+s")
+	patches := f.sent("PATCH", "/_localaws/api/hubspot/objects/deals/41000000001")
+	if len(patches) != 1 {
+		t.Fatalf("%d PATCHes, want 1", len(patches))
+	}
+	jsonEqual(t, patches[0].body, `{"properties": {"dealname": "TEB to APF", "amount": ""}}`)
+	mustShow(t, m, "updated deals 41000000001: set dealname; cleared amount")
+}
+
+func TestHubSpotPropertyChanges(t *testing.T) {
+	before := map[string]string{"dealname": "A", "amount": "10", "notes": ""}
+	cases := []struct {
+		name, text, want string
+	}{
+		{"unchanged", "amount=10\ndealname=A", `{}`},
+		{"a changed value", "amount=12\ndealname=A", `{"amount": "12"}`},
+		{"an emptied value clears it", "amount=\ndealname=A", `{"amount": ""}`},
+		{"a removed line clears it", "dealname=A", `{"amount": ""}`},
+		{"a new property, and hints are skipped", "# stage: one of a | b\namount=10\ndealname=A\ndealstage=a", `{"dealstage": "a"}`},
+		{"an empty hint line is no change", "amount=10\ndealname=A\ndealstage=", `{}`},
+		{"a value keeps its = signs", "amount=10\ndealname=A=B", `{"dealname": "A=B"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			after, err := parseProperties(c.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := json.Marshal(propertyChanges(before, after))
+			jsonEqual(t, string(got), c.want)
+		})
+	}
+	if _, err := parseProperties("dealname=A\nno equals sign"); err == nil || err.Error() != `line 2 is not name=value: "no equals sign"` {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestHubSpotArchiveAsksFirst(t *testing.T) {
+	f := hubspotServer(t)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "x")
+	mustShow(t, m, "Archive deals 41000000001? Its associations are removed too.")
+	if n := len(f.sent("DELETE", "/_localaws/api/hubspot/objects/deals/41000000001")); n != 0 {
+		t.Fatal("archived before the answer")
+	}
+	press(t, m, "y")
+	if n := len(f.sent("DELETE", "/_localaws/api/hubspot/objects/deals/41000000001")); n != 1 {
+		t.Fatalf("%d DELETEs, want 1", n)
+	}
+	mustShow(t, m, "archived deals 41000000001")
+}
+
+func TestHubSpotAssociateFindsTheRecordAndOffersTheTypes(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("POST /_localaws/api/hubspot/associations", hubspotLinksJSON)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "a")
+	mustShow(t, m, "Associate deals 41000000001 with which type?")
+	press(t, m, "enter") // companies
+	mustShow(t, m, "Associate deals 41000000001 with a companies record", "Find")
+
+	f.answer("GET /_localaws/api/hubspot/objects", `[{"id": "2", "type": "companies", "properties": {"name": "Jet Excellence"}},
+	  {"id": "3", "type": "companies", "properties": {"name": "Jet Aviation"}}, {"id": "4", "type": "companies", "properties": {"name": "Jet Gone"}, "archived": true}]`)
+	press(t, m, "Jet", "enter")
+	searched := false
+	for _, get := range f.sent("GET", "/_localaws/api/hubspot/objects") {
+		searched = searched || get.query == "q=Jet&type=companies"
+	}
+	if !searched {
+		t.Fatalf("no search for Jet among %+v", f.sent("GET", "/_localaws/api/hubspot/objects"))
+	}
+	mustShow(t, m, "Which companies? (2 found)", "2  Jet Excellence", "3  Jet Aviation")
+	mustNotShow(t, m, "Jet Gone")
+
+	press(t, m, "enter")
+	mustShow(t, m, "Association type from deals to companies", "unlabelled (the pair's default type)", "5 Primary", "289 Operator  (any objects)", "another type id or label…")
+	mustNotShow(t, m, "341")
+	if view := m.View(); strings.Index(view, "5 Primary") > strings.Index(view, "289 Operator") {
+		t.Fatal("a label configured without its pair comes before the pair's own")
+	}
+	press(t, m, "j", "enter")
+	onePost(t, f, "/_localaws/api/hubspot/associations",
+		`{"fromType": "deals", "fromId": "41000000001", "toType": "companies", "toId": "2", "types": ["5"]}`)
+	mustShow(t, m, "associated deals 41000000001 → companies 2 (341 unlabelled / 342 · 5 Primary / 6)")
+}
+
+func TestHubSpotAssociateByAnExactIDWithTheDefaultType(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("POST /_localaws/api/hubspot/associations", hubspotLinksJSON)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "a", "j", "enter") // contacts
+	f.answer("GET /_localaws/api/hubspot/objects", `[{"id": "90", "type": "contacts", "properties": {}}, {"id": "9", "type": "contacts", "properties": {"email": "a@b.test"}}]`)
+	press(t, m, "9", "enter")
+	mustShow(t, m, "Association type from deals to contacts")
+	press(t, m, "enter")
+	onePost(t, f, "/_localaws/api/hubspot/associations",
+		`{"fromType": "deals", "fromId": "41000000001", "toType": "contacts", "toId": "9", "types": []}`)
+}
+
+func TestHubSpotAssociateFindingNothingSaysSo(t *testing.T) {
+	f := hubspotServer(t)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "a", "enter")
+	f.answer("GET /_localaws/api/hubspot/objects", `[]`)
+	press(t, m, "nobody", "enter")
+	mustShow(t, m, `no live companies record matches "nobody"`)
+	noPost(t, f, "/_localaws/api/hubspot/associations")
+}
+
+func TestHubSpotUnassociateALabelOrTheWholeAssociation(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("POST /_localaws/api/hubspot/associations/remove", `[]`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "u")
+	mustShow(t, m, "Unassociate deals 41000000001 from…", "companies 2  Jet Excellence")
+	press(t, m, "enter")
+	mustShow(t, m, "Remove what between deals 41000000001 and companies 2?", "the whole association", "type 5 Primary")
+	press(t, m, "j", "enter")
+	onePost(t, f, "/_localaws/api/hubspot/associations/remove",
+		`{"fromType": "deals", "fromId": "41000000001", "toType": "companies", "toId": "2", "types": ["5"]}`)
+	mustShow(t, m, "removed type 5 Primary between deals 41000000001 and companies 2")
+
+	// The contact has only the unlabelled type: no second question.
+	press(t, m, "u", "j", "enter")
+	posts := f.sent("POST", "/_localaws/api/hubspot/associations/remove")
+	if len(posts) != 2 {
+		t.Fatalf("%d removals, want 2", len(posts))
+	}
+	jsonEqual(t, posts[1].body, `{"fromType": "deals", "fromId": "41000000001", "toType": "contacts", "toId": "9", "types": []}`)
+}
+
+func TestHubSpotFollowOpensTheAssociatedRecord(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("GET /_localaws/api/hubspot/objects/companies/2", `{"object": {"id": "2", "type": "companies", "properties": {"name": "Jet Excellence"}},
+	  "links": [{"type": "deals", "id": "41000000001", "name": "TEB to PBI", "exists": true, "types": [{"typeId": 342, "default": true, "inverseTypeId": 341}]}]}`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "enter", "f")
+	mustShow(t, m, "Follow which association of deals 41000000001?")
+	press(t, m, "j", "enter")
+	mustShow(t, m, "contacts 9 is not in the local HubSpot")
+
+	press(t, m, "f", "enter")
+	if m.detail == nil || m.detail.title != "companies  2" {
+		t.Fatalf("detail = %+v", m.detail)
+	}
+	mustShow(t, m, "Jet Excellence", "→ deals 41000000001  TEB to PBI  342 unlabelled / 341")
+	// The keys act on the record followed to.
+	press(t, m, "x")
+	mustShow(t, m, "Archive companies 2?")
+}
+
+const hubspotSyncJSON = `{"enabled": true, "connected": true, "changeLog": "stacksync_logging.change_history_7888b8ce", "pollIntervalMs": 500, "queuedToDatabase": 2,
+  "tables": [
+    {"table": "public.hs_deals", "kind": "object", "objectType": "deals", "direction": "both", "uuidColumn": "stacksync_record_id_hirjvh"},
+    {"table": "public.hs_associations_flight_legs_guests", "kind": "association", "objectType": "p_legs/p_guests", "direction": "both", "problem": "no table public.hs_associations_flight_legs_guests"}],
+  "failing": [{"direction": "toDatabase", "key": "deals/501", "error": "column \"leg_count\" is of type integer", "attempts": 3,
+    "since": "2026-10-05T09:00:00Z", "nextRetry": "2026-10-05T09:00:08Z"}],
+  "recent": [
+    {"time": "2026-10-05T09:00:02Z", "direction": "toHubSpot", "table": "public.hs_deals", "action": "update", "object": "deals 502"},
+    {"time": "2026-10-05T09:00:01Z", "direction": "toDatabase", "table": "public.hs_deals", "action": "insert", "object": "deals 503"}]}`
+
+func TestHubSpotSyncViewShowsTablesFailuresAndBothDirections(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("GET /_localaws/api/hubspot/sync", hubspotSyncJSON)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "s")
+	if m.detail == nil || m.detail.title != "HubSpot sync" {
+		t.Fatalf("detail = %+v", m.detail)
+	}
+	if gets := f.sent("GET", "/_localaws/api/hubspot/sync"); len(gets) == 0 || gets[0].query != "limit=40" {
+		t.Fatalf("GETs = %+v", gets)
+	}
+	mustShow(t, m, "connected", "Queued for the database", "✓ public.hs_deals", "✗ public.hs_associations_flight_legs_guests",
+		"no table public.hs_associations_flight_legs_guests", "Failing (1)", "deals/501  3 attempt(s)", `column "leg_count" is of type integer`,
+		"Last writes HubSpot → database", "insert       public.hs_deals", "deals 503",
+		"Last writes database → HubSpot", "update       public.hs_deals", "deals 502")
+	// The record keys do not act on the sync view; s closes it.
+	press(t, m, "x")
+	mustNotShow(t, m, "Archive")
+	press(t, m, "s")
+	if m.detail != nil {
+		t.Fatal("s left the sync view open")
+	}
+}
+
+func TestHubSpotSyncImportAndExportAskFirst(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("GET /_localaws/api/hubspot/sync", hubspotSyncJSON)
+	f.answer("POST /_localaws/api/hubspot/sync/import", `{"imported": {"public.hs_deals": 3, "public.hs_companies": 1}}`)
+	f.answer("POST /_localaws/api/hubspot/sync/export", `{"queued": 7}`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+
+	press(t, m, "s", "I")
+	mustShow(t, m, "Load every row with a HubSpot id from the mirror tables into the local HubSpot?")
+	press(t, m, "n")
+	noPost(t, f, "/_localaws/api/hubspot/sync/import")
+	press(t, m, "I", "y")
+	onePost(t, f, "/_localaws/api/hubspot/sync/import", `{}`)
+	mustShow(t, m, "imported public.hs_companies 1, public.hs_deals 3")
+
+	press(t, m, "esc", "E", "y") // from the list too
+	onePost(t, f, "/_localaws/api/hubspot/sync/export", `{}`)
+	mustShow(t, m, "7 object(s) and association(s) queued for the database")
+}
+
+func TestHubSpotSyncViewSaysWhyTheSyncIsOff(t *testing.T) {
+	f := hubspotServer(t)
+	f.answer("GET /_localaws/api/hubspot/sync", `{"enabled": false, "reason": "localaws.json has no hubspot.sync section", "tables": [], "failing": [], "recent": []}`)
+	m := start(t, f)
+	gotoTab(t, m, "HubSpot")
+	press(t, m, "s")
+	mustShow(t, m, "off: localaws.json has no hubspot.sync section", "Add a hubspot.sync section")
 }

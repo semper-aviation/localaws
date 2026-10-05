@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,16 +23,19 @@ import (
 	"github.com/semper-aviation/localaws/internal/kms"
 	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/logx"
+	"github.com/semper-aviation/localaws/internal/nylas"
 	"github.com/semper-aviation/localaws/internal/outbox"
 	"github.com/semper-aviation/localaws/internal/pgbridge"
 	"github.com/semper-aviation/localaws/internal/push"
 	"github.com/semper-aviation/localaws/internal/replay"
 	"github.com/semper-aviation/localaws/internal/s3"
+	"github.com/semper-aviation/localaws/internal/scenarios"
 	"github.com/semper-aviation/localaws/internal/schedule"
 	"github.com/semper-aviation/localaws/internal/secrets"
 	"github.com/semper-aviation/localaws/internal/sendgrid"
 	"github.com/semper-aviation/localaws/internal/slack"
 	"github.com/semper-aviation/localaws/internal/sqs"
+	"github.com/semper-aviation/localaws/internal/stacksync"
 	"github.com/semper-aviation/localaws/internal/state"
 	"github.com/semper-aviation/localaws/internal/stripe"
 	"github.com/semper-aviation/localaws/internal/twilio"
@@ -61,12 +65,21 @@ type Server struct {
 	Hooks    *hooks.API
 	Replay   *replay.Proxy
 	Webhooks *webhooks.Sender
+	Nylas    *nylas.Store
 	Postgres string // redacted URL, empty when the bridge is off
+	// Sync keeps HubSpot and the hs_* tables in step; nil when it is off,
+	// for the reason in syncOff.
+	Sync *stacksync.Syncer
+	// Scenarios runs localaws.json's scenarios; their SQL uses the bridge's
+	// database.
+	Scenarios *scenarios.Runner
 
 	replayServices     []replay.Service
 	poller             *esm.Poller
 	mappings           []esm.Mapping
 	bridge             *pgbridge.Bridge
+	syncState          *stacksync.State
+	syncOff            string
 	lambdaAPI          *lambda.API
 	sqsAPI             *sqs.API
 	s3API              *s3.API
@@ -106,6 +119,9 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 
 	s.Outbox = outbox.New(500)
+	if err := hubspot.CheckTypes(hubspotConfig(local)); err != nil {
+		return nil, err
+	}
 	s.HubSpot = hubspot.New(hubspotConfig(local))
 	s.Stripe = stripe.New()
 	hookResponses := map[string]hooks.Response{}
@@ -144,6 +160,11 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	if s.Webhooks, err = webhooks.New(local.DataDir, local.BaseURL(), manager, s.Outbox, s.Stripe, local.Webhooks); err != nil {
 		return nil, err
 	}
+	if s.Nylas, err = newNylas(local); err != nil {
+		return nil, err
+	}
+	s.Webhooks.Nylas = s.Nylas
+	s.Webhooks.AppEnv = s.appEnv
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
 		return nil, err
@@ -225,6 +246,11 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("stripe", s.Stripe)
 	s.State.Register("hooks", s.Hooks)
 	s.State.Register("replay", s.Replay)
+	s.syncState = stacksync.NewState()
+	s.State.Register("stacksync", s.syncState)
+	s.State.Register("nylas", s.Nylas)
+	s.State.Register("persona", s.Webhooks.Persona)
+	s.State.Register("plaid", s.Webhooks.Plaid)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
 	s.Lambda.History.OnChange = s.State.Notifier("invocations")
@@ -232,6 +258,11 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Stripe.OnChange = s.State.Notifier("stripe")
 	s.Hooks.OnChange = s.State.Notifier("hooks")
 	s.Replay.OnChange = s.State.Notifier("replay")
+	s.syncState.OnChange = s.State.Notifier("stacksync")
+	s.Nylas.OnChange = s.State.Notifier("nylas")
+	s.Nylas.OnUpdate = s.nylasUpdated
+	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
+	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
@@ -281,6 +312,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		})
 	}
 
+	pgURL := ""
 	if (local.Postgres.Enabled == nil || *local.Postgres.Enabled) && !opts.NoPostgres {
 		url := local.Postgres.URL
 		if url == "" {
@@ -300,9 +332,48 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 				Lambda:        manager,
 			}
 			s.Postgres = pgbridge.Redacted(url)
+			pgURL = url
 		}
 	}
+	switch sync := local.HubSpot.Sync; {
+	case sync == nil:
+		s.syncOff = "localaws.json has no hubspot.sync section"
+	case sync.Enabled != nil && !*sync.Enabled:
+		s.syncOff = "hubspot.sync.enabled is false"
+	case pgURL == "":
+		s.syncOff = "the postgres bridge is off, and the sync uses its database"
+	default:
+		s.Sync = stacksync.New(SyncConfig(local, pgURL), s.HubSpot, s.syncState)
+	}
+	s.Scenarios = s.newScenarios(opts)
 	return s, nil
+}
+
+// SyncConfig is the HubSpot sync's config, its tables in name order.
+func SyncConfig(local *config.Local, url string) stacksync.Config {
+	sync := local.HubSpot.Sync
+	cfg := stacksync.Config{URL: url, ChangeLog: sync.ChangeLog, PollInterval: time.Duration(sync.PollIntervalMs) * time.Millisecond}
+	for _, name := range sortedKeys(sync.Objects) {
+		o := sync.Objects[name]
+		cfg.Objects = append(cfg.Objects, stacksync.ObjectTable{Table: name, Type: o.Type, Properties: o.Properties, Skip: o.Skip, Direction: stacksync.Direction(o.Direction)})
+	}
+	for _, name := range sortedKeys(sync.Associations) {
+		a := sync.Associations[name]
+		cfg.Associations = append(cfg.Associations, stacksync.AssociationTable{
+			Table: name, From: a.From, To: a.To, FromColumn: a.FromColumn, ToColumn: a.ToColumn,
+			TypeColumn: a.TypeColumn, LabelColumn: a.LabelColumn, Direction: stacksync.Direction(a.Direction),
+		})
+	}
+	return cfg
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // ErrProduction is why New refuses a function environment that points at
@@ -379,7 +450,11 @@ func hubspotConfig(local *config.Local) hubspot.Config {
 		out.Properties[key] = hubspot.Property{Label: p.Label, Type: p.Type, FieldType: p.FieldType, Options: options}
 	}
 	for key, t := range local.HubSpot.AssociationTypes {
-		out.AssociationTypes[key] = hubspot.PairTypes{DefaultTypeID: t.DefaultTypeID, InverseDefaultTypeID: t.InverseDefaultTypeID}
+		pt := hubspot.PairTypes{DefaultTypeID: t.DefaultTypeID, InverseDefaultTypeID: t.InverseDefaultTypeID}
+		for _, l := range t.Labels {
+			pt.Labels = append(pt.Labels, hubspot.LabelType{TypeID: l.TypeID, InverseTypeID: l.InverseTypeID, Label: l.Label, InverseLabel: l.InverseLabel})
+		}
+		out.AssociationTypes[key] = pt
 	}
 	return out
 }
@@ -458,6 +533,17 @@ func (s *Server) Run(ctx context.Context) error {
 	} else {
 		close(bridgeDone)
 	}
+	syncCtx, stopSync := context.WithCancel(ctx)
+	defer stopSync()
+	syncDone := make(chan struct{})
+	if s.Sync != nil {
+		go func() {
+			defer close(syncDone)
+			s.Sync.Run(syncCtx)
+		}()
+	} else {
+		close(syncDone)
+	}
 	go s.watchCode(ctx)
 	s.banner()
 
@@ -470,6 +556,9 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	stopBridge()
 	<-bridgeDone
+	// Before the state closes, so its last write has the sync's queue.
+	stopSync()
+	<-syncDone
 	s.Lambda.Shutdown()
 	shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -498,6 +587,9 @@ func (s *Server) banner() {
 	}
 	if s.bridge == nil {
 		logx.Printf("localaws", "postgres bridge is off")
+	}
+	if s.Sync != nil {
+		logx.Printf("localaws", "HubSpot is kept in step with the database's mirror tables (`localaws hubspot sync`)")
 	}
 	logx.Printf("localaws", "state is kept in %s", s.Local.DataDir)
 }
@@ -579,10 +671,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.HubSpot.ServeHTTP(w, r)
 	case strings.HasPrefix(path, "/_push/"):
 		s.pushAPI.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_nylas/"):
+		s.Nylas.ServeHTTP(w, r)
 	case strings.HasPrefix(path, "/_hooks/"):
 		s.Hooks.ServeHTTP(w, r)
 	case strings.HasPrefix(path, "/_replay/"):
 		s.Replay.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_persona/"):
+		s.Webhooks.Persona.ServeHTTP(w, r)
+	case strings.HasPrefix(path, "/_plaid/"):
+		s.Webhooks.Plaid.ServeHTTP(w, r)
 	case strings.HasPrefix(path, "/v1/"):
 		s.Stripe.ServeHTTP(w, r)
 	case strings.HasPrefix(path, "/v3/"):

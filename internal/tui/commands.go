@@ -42,6 +42,9 @@ type (
 		jump, jumpFunction string
 		// showTitle and showBody open a detail view (a webhook's answer).
 		showTitle, showBody string
+		// then runs on the UI loop after a success: the next step of a
+		// flow that needed the server's answer first (a picker of results).
+		then func(m *Model) tea.Cmd
 	}
 	flashExpiredMsg int
 )

@@ -170,7 +170,11 @@ func (a *API) Names() []string {
 		seen[name] = true
 	}
 	for _, it := range a.Outbox.List(outbox.Webhook, 0) {
-		seen[it.Meta["hook"]] = true
+		// Webhooks localaws sent (Nylas notifications) are kept as this kind
+		// too, without a hook.
+		if name := it.Meta["hook"]; name != "" {
+			seen[name] = true
+		}
 	}
 	out := make([]string, 0, len(seen))
 	for name := range seen {

@@ -930,3 +930,312 @@ func TestFormNesting(t *testing.T) {
 		}
 	}
 }
+
+// json round-trips an object the way the webhook function reads it.
+func asJSON(v any) map[string]any {
+	raw, _ := json.Marshal(v)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func automatic(token string) url.Values {
+	form := hold(token)
+	form.Set("capture_method", "automatic")
+	return form
+}
+
+func TestExternalActions(t *testing.T) {
+	logx.SetQuiet(true)
+
+	t.Run("a partial refund reports the charge, the refund and its reference number", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		id := intent["id"].(string)
+
+		res, err := api.Refund(id, 2345, "requested_by_customer")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.refunded", "refund.created", "charge.refund.updated", "refund.updated"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		charge := asJSON(res.Events[0].Object)
+		if charge["id"] != intent["latest_charge"] || charge["amount_refunded"] != float64(2345) || charge["refunded"] != false {
+			t.Fatalf("charge.refunded %v", charge)
+		}
+		refund := asJSON(res.Events[1].Object)
+		want := map[string]any{"object": "refund", "amount": float64(2345), "charge": intent["latest_charge"], "payment_intent": id,
+			"currency": "usd", "reason": "requested_by_customer", "status": "succeeded"}
+		for k, v := range want {
+			if refund[k] != v {
+				t.Errorf("refund %s = %v, want %v", k, refund[k], v)
+			}
+		}
+		if at(refund, "destination_details", "card", "reference_status") != "pending" || at(refund, "destination_details", "card", "reference") != nil {
+			t.Fatalf("refund.created destination_details %v", refund["destination_details"])
+		}
+		updated := asJSON(res.Events[2].Object)
+		if updated["id"] != refund["id"] || at(updated, "destination_details", "card", "reference_status") != "available" {
+			t.Fatalf("charge.refund.updated %v", updated)
+		}
+		if at(asJSON(res.Events[2].PreviousAttributes), "destination_details", "card", "reference_status") != "pending" {
+			t.Fatalf("previous_attributes %v", res.Events[2].PreviousAttributes)
+		}
+		if !strings.HasPrefix(res.Events[0].RequestID, "req_") {
+			t.Fatalf("a Dashboard refund names no request: %q", res.Events[0].RequestID)
+		}
+		if left := api.Refundable(id); left != 10000 {
+			t.Fatalf("refundable %d", left)
+		}
+	})
+
+	t.Run("a refund with no amount refunds the rest, and nothing is left after", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		id := intent["id"].(string)
+		if _, err := api.Refund(id, 345, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := api.Refund(id, 0, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if charge := asJSON(res.Events[0].Object); charge["amount_refunded"] != float64(12345) || charge["refunded"] != true {
+			t.Fatalf("charge %v", charge)
+		}
+		if refund := asJSON(res.Object); refund["amount"] != float64(12000) || refund["reason"] != nil {
+			t.Fatalf("refund %v", refund)
+		}
+		if _, err := api.Refund(id, 0, ""); err == nil || !strings.Contains(err.Error(), "has already been refunded") {
+			t.Fatalf("a third refund: %v", err)
+		}
+	})
+
+	refusals := []struct {
+		name   string
+		form   url.Values
+		amount int64
+		reason string
+		want   string
+	}{
+		{"more than was captured", automatic("ctoken_ok"), 12346, "", "Refund amount ($123.46) is greater than unrefunded amount on charge ($123.45)"},
+		{"an uncaptured hold", hold("ctoken_ok"), 0, "", "has no captured charge"},
+		{"an unknown reason", automatic("ctoken_ok"), 0, "changed_mind", `reason "changed_mind" is not one of`},
+	}
+	for _, c := range refusals {
+		t.Run("a refund of "+c.name+" is refused and changes nothing", func(t *testing.T) {
+			api := New()
+			_, intent := post(t, api, "/v1/payment_intents", c.form)
+			_, err := api.Refund(intent["id"].(string), c.amount, c.reason)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+			if got, _ := api.Get(intent["id"].(string)); got["status"] != intent["status"] {
+				t.Fatalf("the intent changed: %v", got)
+			}
+			if raw, _ := json.Marshal(api.Snapshot()); strings.Contains(string(raw), `"object":"refund"`) {
+				t.Fatalf("a refund was kept: %s", raw)
+			}
+		})
+	}
+
+	t.Run("a dispute withdraws the amount and fee, and blocks a refund", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		id := intent["id"].(string)
+
+		res, err := api.Dispute(id, "product_not_received")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.dispute.created", "charge.dispute.funds_withdrawn"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		dispute := asJSON(res.Events[0].Object)
+		want := map[string]any{"object": "dispute", "amount": float64(12345), "charge": intent["latest_charge"], "payment_intent": id,
+			"reason": "product_not_received", "status": "needs_response", "is_charge_refundable": false}
+		for k, v := range want {
+			if dispute[k] != v {
+				t.Errorf("dispute %s = %v, want %v", k, dispute[k], v)
+			}
+		}
+		txns, _ := dispute["balance_transactions"].([]any)
+		if len(txns) != 1 || at(txns[0], "amount") != float64(-12345) || at(txns[0], "fee") != float64(1500) || at(txns[0], "net") != float64(-13845) {
+			t.Fatalf("balance_transactions %v", dispute["balance_transactions"])
+		}
+		if res.Events[0].RequestID != "" {
+			t.Fatalf("a chargeback names request %q", res.Events[0].RequestID)
+		}
+		if _, err := api.Refund(id, 0, ""); err == nil || !strings.Contains(err.Error(), "has been charged back") {
+			t.Fatalf("refund of a disputed charge: %v", err)
+		}
+		if _, err := api.Dispute(id, ""); err == nil {
+			t.Fatal("a second dispute was opened")
+		}
+	})
+
+	t.Run("a won dispute goes under review, closes and reinstates the funds", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		id := intent["id"].(string)
+		_, _ = api.Dispute(id, "")
+
+		res, err := api.CloseDispute(id, "won")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.dispute.updated", "charge.dispute.closed", "charge.dispute.funds_reinstated"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		if s := asJSON(res.Events[0].Object)["status"]; s != "under_review" || res.Events[0].PreviousAttributes["status"] != "needs_response" {
+			t.Fatalf("charge.dispute.updated status %v, previous %v", s, res.Events[0].PreviousAttributes)
+		}
+		if s := asJSON(res.Events[1].Object)["status"]; s != "won" {
+			t.Fatalf("charge.dispute.closed status %v", s)
+		}
+		txns, _ := asJSON(res.Events[2].Object)["balance_transactions"].([]any)
+		if len(txns) != 2 || at(txns[1], "amount") != float64(12345) {
+			t.Fatalf("balance_transactions %v", txns)
+		}
+		if _, err := api.CloseDispute(id, "lost"); err == nil || !strings.Contains(err.Error(), "already closed") {
+			t.Fatalf("closing twice: %v", err)
+		}
+	})
+
+	t.Run("a lost dispute only closes", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		_, _ = api.Dispute(intent["id"].(string), "")
+
+		res, err := api.CloseDispute(intent["id"].(string), "lost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.dispute.closed"}) || asJSON(res.Object)["status"] != "lost" {
+			t.Fatalf("events %v %v", kinds(res.Events), res.Object)
+		}
+	})
+
+	t.Run("a processing debit reports pending, then succeeds when the bank pays", func(t *testing.T) {
+		api, events := New(), &recorder{}
+		api.OnEvent = events.add
+		code, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_processing"))
+		if code != 200 || intent["status"] != "processing" || intent["amount_received"] != float64(0) {
+			t.Fatalf("%d %v", code, intent)
+		}
+		got := events.wait(t, 3)
+		if !reflect.DeepEqual(kinds(got), []string{"payment_intent.created", "charge.pending", "payment_intent.processing"}) {
+			t.Fatalf("events %v", kinds(got))
+		}
+		if c := got[1].Object; c["status"] != "pending" || c["paid"] != false || at(c, "payment_method_details", "type") != "us_bank_account" {
+			t.Fatalf("charge.pending %v", c)
+		}
+
+		res, err := api.Settle(intent["id"].(string), true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.succeeded", "payment_intent.succeeded"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		if c := asJSON(res.Events[0].Object); c["status"] != "succeeded" || c["captured"] != true || c["amount_captured"] != float64(12345) {
+			t.Fatalf("charge.succeeded %v", c)
+		}
+		if pi := asJSON(res.Events[1].Object); pi["status"] != "succeeded" || pi["amount_received"] != float64(12345) {
+			t.Fatalf("payment_intent.succeeded %v", pi)
+		}
+	})
+
+	t.Run("a processing debit with a manual capture is held when the bank pays", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_processing"))
+		res, err := api.Settle(intent["id"].(string), true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.succeeded", "payment_intent.amount_capturable_updated"}) || asJSON(res.Object)["amount_capturable"] != float64(12345) {
+			t.Fatalf("events %v %v", kinds(res.Events), res.Object)
+		}
+	})
+
+	t.Run("a failed debit reports the bank's failure code and needs a new payment method", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_processing"))
+
+		res, err := api.Settle(intent["id"].(string), false, "account_closed")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.failed", "payment_intent.payment_failed"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		if c := asJSON(res.Events[0].Object); c["status"] != "failed" || c["failure_code"] != "account_closed" || c["failure_message"] != "The customer's bank account has been closed." {
+			t.Fatalf("charge.failed %v", c)
+		}
+		pi := asJSON(res.Events[1].Object)
+		if pi["status"] != "requires_payment_method" || pi["payment_method"] != nil || at(pi, "last_payment_error", "code") != "account_closed" {
+			t.Fatalf("payment_intent.payment_failed %v", pi)
+		}
+		if _, err := api.Settle(intent["id"].(string), true, ""); err == nil || !strings.Contains(err.Error(), "not processing") {
+			t.Fatalf("settling twice: %v", err)
+		}
+	})
+
+	t.Run("an expired hold releases the charge and cancels the intent automatically", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", hold("ctoken_ok"))
+
+		res, err := api.ExpireHold(intent["id"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !reflect.DeepEqual(kinds(res.Events), []string{"charge.expired", "payment_intent.canceled"}) {
+			t.Fatalf("events %v", kinds(res.Events))
+		}
+		if c := asJSON(res.Events[0].Object); c["captured"] != false || c["refunded"] != true || c["amount_refunded"] != float64(12345) {
+			t.Fatalf("charge.expired %v", c)
+		}
+		pi := asJSON(res.Events[1].Object)
+		if pi["status"] != "canceled" || pi["cancellation_reason"] != "automatic" || pi["canceled_at"] == nil || pi["amount_capturable"] != float64(0) {
+			t.Fatalf("payment_intent.canceled %v", pi)
+		}
+		code, out := post(t, api, "/v1/payment_intents/"+intent["id"].(string)+"/capture", url.Values{})
+		if code != 400 || at(out, "error", "code") != "payment_intent_unexpected_state" {
+			t.Fatalf("capture after expiry: %d %v", code, out)
+		}
+		if _, err := api.ExpireHold(intent["id"].(string)); err == nil {
+			t.Fatal("expired twice")
+		}
+	})
+
+	t.Run("refunds and disputes survive a restart", func(t *testing.T) {
+		api := New()
+		_, intent := post(t, api, "/v1/payment_intents", automatic("ctoken_ok"))
+		id := intent["id"].(string)
+		_, _ = api.Refund(id, 1000, "")
+		_, _ = api.Dispute(id, "")
+		raw, _ := json.Marshal(api.Snapshot())
+
+		restored := New()
+		if err := restored.Restore(raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := restored.DisputeOf(id); !ok {
+			t.Fatal("the dispute was lost")
+		}
+		if _, err := restored.CloseDispute(id, "lost"); err != nil {
+			t.Fatal(err)
+		}
+		if again, _ := json.Marshal(restored.Snapshot()); !strings.Contains(string(again), `"object":"refund"`) {
+			t.Fatalf("the refund was lost: %s", again)
+		}
+	})
+}

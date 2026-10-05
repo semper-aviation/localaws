@@ -8,6 +8,7 @@
 package hubspot
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -76,10 +77,22 @@ type Config struct {
 }
 
 // PairTypes is the unlabelled association type HubSpot gives every
-// association between two object types, and its id read from the other side.
+// association between two object types, and its id read from the other side,
+// plus the pair's labelled types.
 type PairTypes struct {
 	DefaultTypeID        int
 	InverseDefaultTypeID int
+	Labels               []LabelType
+}
+
+// LabelType is a labelled association type. HubSpot gives each direction its
+// own id (a flight leg's "Operator" company is 253, that company's leg 254),
+// and a paired label may read differently from the other side.
+type LabelType struct {
+	TypeID        int
+	InverseTypeID int
+	Label         string
+	InverseLabel  string // defaults to Label
 }
 
 // API serves /_hubspot/crm/...
@@ -95,18 +108,25 @@ type API struct {
 	pairs        map[int]pair        // type id → the object types it links
 	labels       map[int]string
 	OnChange     func()
+
+	origin    string // tags changes noted while a Writer holds mu
+	observers []func(Change)
+	pending   []Change // noted under mu, delivered by changed
+	deliverMu sync.Mutex
 }
 
 // pair is two object types, in the direction an association is read.
 type pair struct{ from, to string }
 
-// builtInTypes are HubSpot's fixed association types between standard
-// objects: each pair's unlabelled type, and the "Primary" company labels.
-var builtInTypes = []struct {
+type builtInType struct {
 	from, to          string
 	typeID, inverseID int
 	label             string
-}{
+}
+
+// builtInTypes are HubSpot's fixed association types between standard
+// objects: each pair's unlabelled type, and the "Primary" company labels.
+var builtInTypes = []builtInType{
 	{"contacts", "companies", 279, 280, ""},
 	{"deals", "contacts", 3, 4, ""},
 	{"deals", "companies", 341, 342, ""},
@@ -132,7 +152,17 @@ func New(cfg Config) *API {
 	}
 	for k, v := range cfg.AssociationTypes {
 		from, to, _ := strings.Cut(k, "/")
-		a.registerType(pair{normalizeType(from), normalizeType(to)}, v.DefaultTypeID, v.InverseDefaultTypeID, true)
+		p := pair{normalizeType(from), normalizeType(to)}
+		if v.DefaultTypeID > 0 {
+			a.registerType(p, v.DefaultTypeID, v.InverseDefaultTypeID, true)
+		}
+		for _, l := range v.Labels {
+			a.registerType(p, l.TypeID, l.InverseTypeID, false)
+			a.labels[l.TypeID] = l.Label
+			if l.InverseTypeID != 0 {
+				a.labels[l.InverseTypeID] = cmp.Or(l.InverseLabel, l.Label)
+			}
+		}
 	}
 	for id, label := range cfg.AssociationLabels {
 		a.labels[id] = label
@@ -164,6 +194,10 @@ var standardTypes = map[string]string{
 	"0-5": "tickets", "ticket": "tickets", "tickets": "tickets",
 	"0-47": "notes", "note": "notes", "notes": "notes",
 }
+
+// NormalizeType is the name the CRM stores a type under: "deal", "0-3" and
+// "deals" are all "deals"; a custom object's name is kept as given.
+func NormalizeType(t string) string { return normalizeType(t) }
 
 func normalizeType(t string) string {
 	if n, ok := standardTypes[strings.ToLower(t)]; ok {
@@ -453,6 +487,7 @@ func (a *API) createLocked(typ string, in input) *Object {
 	}
 	obj := a.newObjectLocked(typ, id)
 	setProperties(obj, in.Properties)
+	a.noteObjectLocked(ObjectCreated, obj, in.Properties)
 	for _, assoc := range in.Associations {
 		toID := string(assoc.To.ID)
 		a.associateLocked(typ, id, a.targetTypeLocked(typ, toID, assoc.Types), toID, assoc.Types, false)
@@ -516,6 +551,7 @@ func (a *API) updateAll(typ string, inputs []input, idProperty string, upsert bo
 		}
 		setProperties(obj, in.Properties)
 		obj.UpdatedAt = time.Now().UTC()
+		a.noteObjectLocked(ObjectUpdated, obj, in.Properties)
 		objs[i] = obj
 	}
 	a.mu.Unlock()
@@ -535,6 +571,7 @@ func (a *API) update(typ, id, idProperty string, props map[string]any) (*Object,
 	}
 	setProperties(obj, props)
 	obj.UpdatedAt = time.Now().UTC()
+	a.noteObjectLocked(ObjectUpdated, obj, props)
 	a.mu.Unlock()
 	a.changed()
 	return obj, true
@@ -579,24 +616,32 @@ func (a *API) findOrSeedLocked(typ, id, idProperty, verb string) (obj *Object, s
 // both sides.
 func (a *API) archive(typ, id string) {
 	a.mu.Lock()
-	if obj, ok := a.objects[typ][id]; ok && !obj.Archived {
-		t := time.Now().UTC()
-		obj.Archived, obj.ArchivedAt, obj.UpdatedAt = true, &t, t
-		kept := a.associations[:0]
-		for _, assoc := range a.associations {
-			target := assoc.ToType
-			if target == "" {
-				target = a.typeOfLocked(assoc.ToID)
-			}
-			if (assoc.FromType == typ && assoc.FromID == id) || (assoc.ToID == id && target == typ) {
-				continue
-			}
-			kept = append(kept, assoc)
-		}
-		a.associations = kept
-	}
+	a.archiveLocked(typ, id)
 	a.mu.Unlock()
 	a.changed()
+}
+
+func (a *API) archiveLocked(typ, id string) {
+	obj, ok := a.objects[typ][id]
+	if !ok || obj.Archived {
+		return
+	}
+	t := time.Now().UTC()
+	obj.Archived, obj.ArchivedAt, obj.UpdatedAt = true, &t, t
+	a.noteObjectLocked(ObjectArchived, obj, nil)
+	kept := a.associations[:0]
+	for _, assoc := range a.associations {
+		target := assoc.ToType
+		if target == "" {
+			target = a.typeOfLocked(assoc.ToID)
+		}
+		if (assoc.FromType == typ && assoc.FromID == id) || (assoc.ToID == id && target == typ) {
+			a.noteLocked(Change{Kind: AssociationRemoved, ObjectType: assoc.FromType, ObjectID: assoc.FromID, ToType: target, ToID: assoc.ToID})
+			continue
+		}
+		kept = append(kept, assoc)
+	}
+	a.associations = kept
 }
 
 func (a *API) find(typ, id, idProperty string, archived bool) (*Object, bool) {
@@ -968,11 +1013,13 @@ func (a *API) associateLocked(fromType, fromID, toType, toID string, types []Ass
 			kept = nil // withDefaultLocked puts the unlabelled type back
 		}
 		assoc.Types = a.withDefaultLocked(mergeTypes(kept, types), assoc)
+		a.noteAssociationLocked(AssociationCreated, assoc)
 		return
 	}
 	assoc := Association{FromType: fromType, FromID: fromID, ToType: toType, ToID: toID}
 	assoc.Types = a.withDefaultLocked(mergeTypes(nil, types), &assoc)
 	a.associations = append(a.associations, assoc)
+	a.noteAssociationLocked(AssociationCreated, &assoc)
 }
 
 // associateDefaultLocked makes the pair's unlabelled association and answers
@@ -1011,6 +1058,13 @@ func (a *API) unassociateLocked(fromType, fromID, toType, toID string, types []A
 			if p, ok := a.pairLocked(&assoc); ok && hasType(gone, a.defaults[p]) {
 				assoc.Types = nil
 			}
+		}
+		if match {
+			left := assoc
+			if types == nil {
+				left.Types = nil
+			}
+			a.noteAssociationLocked(AssociationRemoved, &left)
 		}
 		if !match || (types != nil && len(assoc.Types) > 0) {
 			kept = append(kept, assoc)
@@ -1750,6 +1804,7 @@ func (a *API) changed() {
 	if a.OnChange != nil {
 		a.OnChange()
 	}
+	a.deliver()
 }
 
 type snapshot struct {

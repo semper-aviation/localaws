@@ -166,10 +166,12 @@ type hubspotAssociation struct {
 	} `json:"types"`
 }
 
-// hubspotRecord is one object with its associations.
+// hubspotRecord is one object with its associations, and the objects they
+// link it to (see tab_hubspot.go).
 type hubspotRecord struct {
 	Object       hubspotObject        `json:"object"`
 	Associations []hubspotAssociation `json:"associations"`
+	Links        []hubspotLink        `json:"links"`
 }
 
 // stripeIntent is a PaymentIntent in the local Stripe. Raw keeps the whole

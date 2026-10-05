@@ -1,7 +1,7 @@
 // localaws runs a project's Lambdas locally with the services they use:
 // Lambda (Invoke + function URLs), SQS, S3, EventBridge schedules and S3
 // events, KMS, a Postgres stand-in for RDS's aws_lambda extension, and fakes
-// for SendGrid, Slack, Twilio, push notifications, Stripe, HubSpot and
+// for SendGrid, Slack, Twilio, push notifications, Stripe, HubSpot, Nylas and
 // outbound webhooks, plus record/replay for partner APIs. See README.md.
 package main
 
@@ -56,15 +56,32 @@ Webhooks into the local webhook functions (signed like the real thing)
   localaws webhook stripe [event] [pi_…|latest] [--body @object.json]
   localaws webhook twilio [status] [SM…|latest]
   localaws webhook sendgrid [event] [message-id|latest]
-  localaws webhook persona|cko|nylas [event] [--body @file]
+  localaws webhook persona|cko|plaid [event] [--body @file]
+  localaws webhook nylas [event] [message-id|latest] [--body @file]
+  localaws webhook ls [provider]                  the external events each provider can simulate (the Events tab)
+  localaws webhook run <provider> <action> [field=value…]
+      e.g. run stripe refund amount=500 · run persona inquiry status=approved referenceId=usr1
   localaws hooks ls | respond <name> <status> [body]   what a catch-all hook answers
 
+Inbound email (the local Nylas: stored, then a signed message.created to the Nylas webhook function)
+  localaws email send --to <inbox> --from <address> [--subject s] [--body text|@file] [--html]
+      [--cc a]… [--attach file]… [--reply-to <message id>] [--folder SENT] [--delay s] [--read-after s] [--truncated]
+  localaws email ls [inbox] | show <id> | grants | read|unread <id> | webhook <id> [event]
+
+Scenarios (localaws.json scenarios: events that reach the project without a webhook)
+  localaws scenario ls | show <name> | runs [name]
+  localaws scenario run <name> [key=value]... [--dry-run] [--json]
+
 Service fakes
-  localaws hubspot ls [type] | show <type> <id> | put <type> <id> key=value…
+  localaws hubspot ls [type [search]] | show <type> <id> | links <type> <id> | schema
+  localaws hubspot new <type> [id] key=value… | set <type> <id> key=value… (key= clears)
+  localaws hubspot archive <type> <id> | put <type> <id> key=value… (seed, unchecked)
+  localaws hubspot associate|unassociate <type> <id> <to-type> <to-id> [association type id or label…]
+  localaws hubspot sync [status] | import | export   HubSpot ↔ the database's mirror tables (hubspot.sync)
   localaws stripe ls
   localaws stripe next [outcome]                  the next confirmation's outcome, whatever its token:
       succeed | decline | insufficient_funds | lost_card | stolen_card |
-      expired_card | incorrect_cvc | processing_error | 3ds
+      expired_card | incorrect_cvc | processing_error | 3ds | processing
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
   localaws replay fail <VAR> <status|off> [count]  next requests answer status (an outage)
   localaws reset [component|all]                  forget saved state
@@ -167,6 +184,10 @@ func run(configPath, command string, args []string) error {
 		return c.webhook(args)
 	case "hooks":
 		return c.hooks(args)
+	case "email":
+		return c.email(args)
+	case "scenario", "scenarios":
+		return c.scenario(args)
 	case "hubspot":
 		return c.hubspot(args)
 	case "stripe":
