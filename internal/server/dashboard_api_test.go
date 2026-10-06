@@ -524,7 +524,9 @@ func syncDatabase(t *testing.T) string {
 func TestDashboardHubSpotEditsReachTheMirrorTables(t *testing.T) {
 	dbURL := syncDatabase(t)
 	logx.SetQuiet(true)
-	local := &config.Local{DataDir: t.TempDir(), Port: 4670, Postgres: config.Postgres{URL: dbURL}, HubSpot: config.HubSpot{
+	// The hosts config.Load allows by default: CI reaches Postgres as localhost.
+	pg := config.Postgres{URL: dbURL, AllowedHosts: []string{"localhost", "127.0.0.1", "::1"}}
+	local := &config.Local{DataDir: t.TempDir(), Port: 4670, Postgres: pg, HubSpot: config.HubSpot{
 		Sync: &config.HubSpotSync{PollIntervalMs: 20, Objects: map[string]config.HubSpotSyncObject{"hs_deals": {Type: "deals"}}},
 	}}
 	s, err := New(local, &config.Manifest{Environment: "sandbox"}, Options{})
