@@ -64,7 +64,7 @@
 <nav id="tabs"></nav>
 <main id="view"></main>
 <script>
-const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Replay', 'S3', 'Egress']
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Fragment', 'Replay', 'S3', 'Egress']
 let kind = ''
 let hsType = ''
 let tab = location.hash.slice(1) || 'Invocations'
@@ -118,7 +118,7 @@ async function refresh() {
     document.getElementById('meta').textContent =
       `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
       (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
-    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Fragment: fragmentTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
     const html = render ? await render() : ''
     if (stale()) return
     // Rewriting unchanged markup would reload iframes and drop scroll and selection.
@@ -542,6 +542,80 @@ async function stripeTab() {
   if (rows.length === 0) html += '<p class="muted">No PaymentIntents yet. Decline with a confirmation token containing "decline"; require 3-D Secure with one containing "3ds".</p>'
   return html
 }
+
+// --- Fragment: invoices with what each party owes, the transactions booked
+// against them, the ledger's entries, and money arriving from outside (what a
+// bank integration records when a wire, ACH or RTP lands).
+const cents = c => c === undefined || c === null || c === '' ? '' : (Number(c) / 100).toFixed(2)
+async function fragmentTab() {
+  const f = await api('/_localaws/api/fragment')
+  let html = `<p class="muted">Fragment's Billing and Ledger APIs, as the code sees them. Amounts in USD; a party's balance is what it still owes the invoice (negative: what the invoice owes it).</p>
+    <div class="toolbar"><button class="act" data-fragpay>Payment arrives…</button></div><div id="fragBox"></div>`
+  html += '<h3>Invoices</h3>'
+  if (!list(f.invoices).length) html += '<p class="muted">No invoices. Banking creates them in the real system; a scenario or <code>localaws fragment</code> can stand in.</p>'
+  else html += `<div class="wrap"><table><tr><th>Invoice</th><th>v</th><th>Payins expected / paid</th><th>Payouts expected / paid</th><th>Held</th><th>Parties</th><th>Tags</th></tr>${list(f.invoices).map(i => `<tr>
+    <td>${esc(i.id)}</td><td>${i.version}</td><td>${cents(i.payinsExpected)} / ${cents(i.payinsActual)}</td><td>${cents(i.payoutsExpected)} / ${cents(i.payoutsActual)}</td><td>${cents(i.netActual)}</td>
+    <td>${list(i.parties).map(p => `${esc(p.externalId)} <b>${cents(p.netRemaining)}</b>`).join('<br>')}</td>
+    <td class="muted">${esc(Object.entries(i.tags || {}).map(([k, v]) => k + '=' + v).join(' '))}</td></tr>`).join('')}</table></div>`
+  html += '<h3>Transactions</h3>'
+  if (!list(f.transactions).length) html += '<p class="muted">No transactions.</p>'
+  else html += `<div class="wrap"><table><tr><th>Posted</th><th>External id</th><th>Account</th><th>Amount</th><th>Unallocated</th><th>Invoices</th><th>Tags</th></tr>${list(f.transactions).map(t => `<tr>
+    <td>${esc(t.posted)}</td><td title="${esc(t.id)}">${esc(t.externalId)}</td><td>${esc(t.account)}</td><td>${cents(t.amount)}</td>
+    <td>${t.unallocated === '0' ? '' : `<b>${cents(t.unallocated)}</b>`}</td><td>${esc(list(t.invoices).join(', '))}</td>
+    <td class="muted">${esc(Object.entries(t.tags || {}).map(([k, v]) => k + '=' + v).join(' '))}</td></tr>`).join('')}</table></div>`
+  html += '<h3>Ledger entries</h3>'
+  if (!list(f.ledgerEntries).length) html += '<p class="muted">No ledger entries.</p>'
+  else html += `<div class="wrap"><table><tr><th>Posted</th><th>Type</th><th>Groups</th><th>Lines</th></tr>${list(f.ledgerEntries).map(e => `<tr>
+    <td>${esc(e.posted)}</td><td>${esc(e.type)}</td><td class="muted">${esc(Object.entries(e.groups || {}).map(([k, v]) => k + '=' + v).join(' '))}</td>
+    <td class="muted">${list(e.lines).map(esc).join('<br>')}</td></tr>`).join('')}</table></div>`
+  return html
+}
+
+async function openFragmentPayment() {
+  const f = await api('/_localaws/api/fragment')
+  paused = true
+  const field = (name, label, value = '', opts = [], help = '') => `<label style="display:block;margin:10px 0 3px;font-weight:600">${esc(label)}</label>
+    <input data-fragfield="${esc(name)}" value="${esc(value)}" list="frag-${esc(name)}" style="width:100%;max-width:560px">
+    <datalist id="frag-${esc(name)}">${opts.map(o => `<option value="${esc(o)}">`).join('')}</datalist>${help ? `<div class="muted" style="font-size:12px">${esc(help)}</div>` : ''}`
+  document.getElementById('fragBox').innerHTML = `<div class="detail"><h3>A payment arrives</h3>
+    <div class="muted">Records the transaction a bank integration would: on the account, tagged with its method, unallocated unless you name an invoice and the party paying it.</div>
+    ${field('account', 'Account', '', list(f.accounts).map(a => a.external_id), 'flyer_sweep_<client>, shared_flyer_sweep_<account number>, operator_refunds_<company>; created if missing')}
+    ${field('amount', 'Amount (USD)', '1000.00')}
+    <label style="display:block;margin:10px 0 3px;font-weight:600">Method</label><select data-fragfield="method"><option>Wire</option><option>ACH</option><option>RTP</option></select>
+    ${field('receivedFrom', 'Received from', '', [], 'the sender name the bank reported; leave empty if none')}
+    ${field('brokerage_id', 'brokerage_id tag', '', [...new Set(list(f.invoices).map(i => (i.tags || {}).brokerage_id).filter(Boolean))], 'how the unrecognized payments list finds it')}
+    ${field('broker_id', 'broker_id tag')}
+    ${field('invoiceId', 'Allocate to invoice', '', list(f.invoices).map(i => i.id), 'empty: it arrives unrecognized')}
+    ${field('user', 'Paid by (party on the invoice)', '', [...new Set(list(f.invoices).flatMap(i => list(i.parties).map(p => p.externalId)))])}
+    <div class="toolbar" style="margin-top:12px"><button class="act" data-fragsend>Record</button> <button class="act" data-close>Close</button></div>
+    <div id="fragResult"></div></div>`
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-fragpay],[data-fragsend]')
+  if (!t) return
+  try {
+    if (t.dataset.fragpay !== undefined) await openFragmentPayment()
+    if (t.dataset.fragsend !== undefined) {
+      const v = {}
+      for (const el of document.querySelectorAll('[data-fragfield]')) v[el.dataset.fragfield] = el.value.trim()
+      const tags = {}
+      for (const k of ['brokerage_id', 'broker_id']) if (v[k]) tags[k] = v[k]
+      const body = { account: v.account, amount: Math.round(Number(v.amount) * 100), method: v.method, receivedFrom: v.receivedFrom, tags, invoiceId: v.invoiceId, user: v.user }
+      const out = document.getElementById('fragResult')
+      try {
+        const tx = await api('/_localaws/api/fragment/payins', { method: 'POST', body: JSON.stringify(body) })
+        out.innerHTML = `<h3 class="ok">Recorded ${esc(tx.external_id)}</h3><pre>${esc(JSON.stringify(tx, null, 2))}</pre>`
+      } catch (err) {
+        out.innerHTML = `<pre class="error">${esc(err.message || String(err))}</pre>`
+      }
+    }
+  } catch (err) {
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
 
 function replayTab() {
   const rows = list(status.replay)

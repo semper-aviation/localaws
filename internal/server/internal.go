@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/semper-aviation/localaws/internal/fragment"
 	"io"
 	"mime"
 	"net/http"
@@ -487,6 +488,61 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/hubspot/"):
 		s.hubspotAPI(w, r, strings.TrimPrefix(path, "/api/hubspot"))
 
+	// --- fragment
+	case path == "/api/fragment":
+		writeJSON(w, http.StatusOK, s.Fragment.Summary())
+
+	case path == "/api/fragment/payins" && r.Method == http.MethodPost:
+		var req fragment.Payin
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		tx, err := s.Fragment.PaymentArrives(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tx)
+
+	case path == "/api/fragment/seed" && r.Method == http.MethodPost:
+		var req fragment.SeedRequest
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		res, err := s.Fragment.Seed(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+
+	case path == "/api/fragment/ledger/entries" && r.Method == http.MethodPost:
+		var req fragment.LedgerEntryRequest
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		entry, err := s.Fragment.PostEntry(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, entry)
+
+	// The Billing API without a token, for scenarios and the CLI.
+	case strings.HasPrefix(path, "/api/fragment/billing/"):
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		status, body := s.Fragment.Billing(r.Method, strings.TrimPrefix(r.URL.EscapedPath(), "/_localaws/api/fragment/billing"), raw)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+
 	// --- stripe
 	case path == "/api/stripe/intents":
 		writeJSON(w, http.StatusOK, s.Stripe.List())
@@ -602,7 +658,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"hooks", "hubspot", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
+var Components = []string{"fragment", "hooks", "hubspot", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/semper-aviation/localaws/internal/fragment"
 	"os"
 	"path"
 	"path/filepath"
@@ -199,7 +200,10 @@ type Local struct {
 	Twilio                      Twilio                      `json:"twilio"`
 	Stripe                      Stripe                      `json:"stripe"`
 	Nylas                       Nylas                       `json:"nylas"`
-	Replay                      map[string]ReplayService    `json:"replay"`
+	// Fragment is what the Fragment workspace holds before the code runs:
+	// users and external accounts it never creates itself.
+	Fragment fragment.Seed            `json:"fragment"`
+	Replay   map[string]ReplayService `json:"replay"`
 	// ScenarioSource is the scenarios section as written; Load fills
 	// Scenarios from it.
 	ScenarioSource ScenarioSource `json:"scenarios"`
@@ -337,6 +341,9 @@ var ServiceFakes = map[string]ServiceFake{
 	"nylas":    {Mount: "/_nylas"},
 	"persona":  {Mount: "/_persona"},
 	"plaid":    {Mount: "/_plaid"},
+	// Fragment's token endpoint, Billing API (/billing) and Ledger API
+	// (/graphql), all hosts in one.
+	"fragment": {Mount: "/_fragment"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.

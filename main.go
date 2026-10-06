@@ -89,6 +89,10 @@ Service fakes
   localaws stripe next [outcome]                  the next confirmation's outcome, whatever its token:
       succeed | decline | insufficient_funds | lost_card | stolen_card |
       expired_card | incorrect_cvc | processing_error | 3ds | processing
+  localaws fragment [ls] | api <METHOD> <path> [json|@file]   Fragment's invoices, transactions, ledger
+  localaws fragment pay <account> <dollars> [--method Wire|ACH|RTP] [--from name] [--invoice id --user party] [--tag k=v]…
+      a payment arrives, as a bank integration records it (unallocated unless --invoice and --user)
+  localaws fragment entry <type> [--version n] [--posted iso] key=value…   post a Fragment ledger entry
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
   localaws replay fail <VAR> <status|off> [count]  next requests answer status (an outage)
   localaws reset [component|all]                  forget saved state
@@ -229,6 +233,8 @@ func run(configPath, command string, args []string) error {
 		return c.hubspot(args)
 	case "stripe":
 		return c.stripe(args)
+	case "fragment":
+		return c.fragment(args)
 	case "replay":
 		return c.replay(args)
 	case "reset":

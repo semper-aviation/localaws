@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/semper-aviation/localaws/internal/fragment"
 	"io/fs"
 	"net"
 	"net/http"
@@ -71,6 +72,7 @@ type Server struct {
 	Replay   *replay.Proxy
 	Webhooks *webhooks.Sender
 	Nylas    *nylas.Store
+	Fragment *fragment.API
 	// Google is the dummy service account the google markers expand to.
 	Google   *googleauth.ServiceAccount
 	Postgres string // redacted URL, empty when the bridge is off
@@ -189,6 +191,9 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.Webhooks.Nylas = s.Nylas
 	s.Webhooks.AppEnv = s.appEnv
+	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
+		return nil, err
+	}
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
 		return nil, err
@@ -275,6 +280,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("nylas", s.Nylas)
 	s.State.Register("persona", s.Webhooks.Persona)
 	s.State.Register("plaid", s.Webhooks.Plaid)
+	s.State.Register("fragment", s.Fragment)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
 	s.Lambda.History.OnChange = s.State.Notifier("invocations")
@@ -287,6 +293,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Nylas.OnUpdate = s.nylasUpdated
 	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
 	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
+	s.Fragment.OnChange = s.State.Notifier("fragment")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
@@ -718,6 +725,8 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "persona", s.Webhooks.Persona.ServeHTTP
 	case strings.HasPrefix(path, "/_plaid/"):
 		return "plaid", s.Webhooks.Plaid.ServeHTTP
+	case strings.HasPrefix(path, fragment.Prefix+"/"):
+		return "fragment", s.Fragment.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
 		return "stripe", s.Stripe.ServeHTTP
 	case strings.HasPrefix(path, "/v3/"):

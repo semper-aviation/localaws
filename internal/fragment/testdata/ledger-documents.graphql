@@ -1,0 +1,192 @@
+# Ledger documents as a real client sends them (graphql print() of the
+# goodwin-ledger 1.8.0 SDK), one per "# ===== <name>" block.
+
+# ===== GetAggregatedLedgerAccountBalance
+query GetAggregatedLedgerAccountBalance($ledgerAccount: LedgerAccountMatchInput!) {
+  ledgerAccount(ledgerAccount: $ledgerAccount) {
+    balance(currency: {code: USD})
+    path
+  }
+}
+
+# ===== GetChildAccountBalances
+query GetChildAccountBalances($ledgerAccount: LedgerAccountMatchInput!, $after: String, $first: Int, $before: String) {
+  ledgerAccount(ledgerAccount: $ledgerAccount) {
+    childLedgerAccounts(after: $after, first: $first, before: $before) {
+      nodes {
+        path
+        ownBalance(consistencyMode: strong, currency: {code: USD})
+        currency {
+          code
+        }
+      }
+      pageInfo {
+        hasNextPage
+        endCursor
+        hasPreviousPage
+        startCursor
+      }
+    }
+  }
+}
+
+# ===== ListLedgerEntryGroupsWithBalances
+query ListLedgerEntryGroupsWithBalances($ledger: LedgerMatchInput!, $filter: LedgerEntryGroupsFilterSet, $balanceFilter: LedgerEntryGroupBalanceFilterSet, $after: String, $first: Int, $before: String) {
+  ledger(ledger: $ledger) {
+    ledgerEntryGroups(
+      filter: $filter
+      after: $after
+      first: $first
+      before: $before
+    ) {
+      nodes {
+        key
+        value
+        balances(filter: $balanceFilter) {
+          nodes {
+            account {
+              path
+            }
+            ownBalance(consistencyMode: strong)
+          }
+        }
+      }
+      pageInfo {
+        endCursor
+        hasNextPage
+        hasPreviousPage
+        startCursor
+      }
+    }
+  }
+}
+
+# ===== ListLedgerEntryGroupsWithLedgerEntries
+query ListLedgerEntryGroupsWithLedgerEntries($ledger: LedgerMatchInput!, $groupFilter: LedgerEntryGroupsFilterSet, $ledgerEntryFilter: LedgerEntriesFilterSet, $after: String, $first: Int, $before: String) {
+  ledger(ledger: $ledger) {
+    ledgerEntryGroups(
+      filter: $groupFilter
+      after: $after
+      first: $first
+      before: $before
+    ) {
+      nodes {
+        key
+        value
+        ledgerEntries(filter: $ledgerEntryFilter) {
+          nodes {
+            type
+            created
+            posted
+            groups {
+              key
+              value
+            }
+            tags {
+              key
+              value
+            }
+            parameters
+          }
+        }
+      }
+      pageInfo {
+        endCursor
+        hasNextPage
+        hasPreviousPage
+        startCursor
+      }
+    }
+  }
+}
+
+# ===== ListLedgerEntries
+query ListLedgerEntries($ledger: LedgerMatchInput!, $ledgerEntryFilter: LedgerEntriesFilterSet, $after: String, $first: Int, $before: String) {
+  ledger(ledger: $ledger) {
+    ledgerEntries(
+      filter: $ledgerEntryFilter
+      after: $after
+      before: $before
+      first: $first
+    ) {
+      nodes {
+        type
+        created
+        posted
+        groups {
+          key
+          value
+        }
+        tags {
+          key
+          value
+        }
+        parameters
+      }
+      pageInfo {
+        endCursor
+        hasNextPage
+        hasPreviousPage
+        startCursor
+      }
+    }
+  }
+}
+
+# ===== ReconcileJitReserveToFlyerSweep_V4
+mutation ReconcileJitReserveToFlyerSweep_v4($ledgerIk: SafeString!, $increase_goodwin_aog_reserve_external_id: String!, $link_id: String!, $increase_flyer_sweep_external_id: String!, $description: String!, $amount: String!, $tx_id: String!, $brokerage_id: String!, $flyer_sweep_id: String!, $tx_id_1: String!, $trip_id: String!, $executor_user_id: String!) {
+  reconcileTx(
+    entry: {ledger: {ik: $ledgerIk}, type: "jit-reserve-to-flyer-sweep", typeVersion: 4, parameters: {increase_goodwin_aog_reserve_external_id: $increase_goodwin_aog_reserve_external_id, link_id: $link_id, increase_flyer_sweep_external_id: $increase_flyer_sweep_external_id, description: $description, amount: $amount, tx_id: $tx_id, brokerage_id: $brokerage_id, flyer_sweep_id: $flyer_sweep_id, tx_id_1: $tx_id_1, trip_id: $trip_id, executor_user_id: $executor_user_id}}
+  ) {
+    __typename
+    ... on ReconcileTxResult {
+      entry {
+        ik
+        id
+        created
+        type
+        posted
+        description
+        ledger {
+          ik
+        }
+        tags {
+          key
+          value
+        }
+        groups {
+          key
+          value
+        }
+      }
+      lines {
+        account {
+          path
+        }
+        amount
+        currency {
+          code
+          customCurrencyId
+        }
+        key
+        tx {
+          externalId
+          externalAccount {
+            externalId
+          }
+        }
+      }
+      isIkReplay
+    }
+    ... on BadRequestError {
+      code
+      message
+      retryable
+    }
+    ... on InternalError {
+      code
+      message
+      retryable
+    }
+  }
+}

@@ -48,6 +48,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 		"GET /_localaws/api/scenarios":                                        `[]`,
 		"GET /_localaws/api/scenarios/runs":                                   `[]`,
 		"GET /_localaws/api/events":                                           eventsJSON,
+		"GET /_localaws/api/fragment":                                         fragmentJSON,
 	}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
@@ -268,6 +269,16 @@ const outboxJSON = `[
   {"id": "sms0001", "kind": "sms", "at": "2026-10-03T09:02:00Z", "from": "+15005550006",
    "to": ["+15555550100"], "subject": "Your code is 1234", "meta": {"sid": "SM0123456789", "accountSid": "AC1"}}
 ]`
+
+const fragmentJSON = `{
+  "invoices": [{"id": "QR-100001", "version": 2, "created": "2026-10-05T12:00:00.000Z", "tags": {"brokerage_id": "cmp1"},
+    "lineItems": 3, "payments": 1, "payinsExpected": "100000", "payinsActual": "60000", "payoutsExpected": "90000",
+    "payoutsActual": "0", "netActual": "60000", "parties": [{"externalId": "usr_client", "netRemaining": "40000"}]}],
+  "transactions": [{"id": "transaction_1", "externalId": "sandbox_inbound_wire_transfer_1", "account": "flyer_sweep_usr_client",
+    "amount": "60000", "unallocated": "0", "posted": "2026-10-05T12:01:00.000Z", "version": 1, "invoices": ["QR-100001"],
+    "tags": {"payment_method": "Wire"}}],
+  "accounts": [{"external_id": "flyer_sweep_usr_client"}]
+}`
 
 const intentsJSON = `[
   {"id": "pi_123", "object": "payment_intent", "amount": 123456, "currency": "usd", "status": "requires_capture",

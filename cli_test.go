@@ -752,3 +752,28 @@ func TestWebhookRunFillsTheFormsDefaults(t *testing.T) {
 		t.Fatalf("sent %v", sent[0])
 	}
 }
+
+func TestFragmentPayRefusesBadInputBeforeSending(t *testing.T) {
+	f := newFakeServer(t, map[string]string{"POST /_localaws/api/fragment/payins": `{"external_id": "sandbox_inbound_wire_transfer_1", "unallocated_amount": "250000"}`})
+	c := &client{base: f.URL}
+	for _, args := range [][]string{
+		{"pay", "flyer_sweep_usr1"},
+		{"pay", "flyer_sweep_usr1", "-5"},
+		{"pay", "flyer_sweep_usr1", "ten"},
+		{"pay", "flyer_sweep_usr1", "10", "--colour", "red"},
+		{"pay", "flyer_sweep_usr1", "10", "--tag", "brokerage_id"},
+	} {
+		if err := c.fragment(args); err == nil {
+			t.Errorf("%v was accepted", args)
+		}
+	}
+	if n := f.count("POST /_localaws/api/fragment/payins"); n != 0 {
+		t.Fatalf("%d payments sent for invalid input", n)
+	}
+	if err := c.fragment([]string{"pay", "shared_flyer_sweep_9", "2500", "--tag", "brokerage_id=cmp1"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count("POST /_localaws/api/fragment/payins"); n != 1 {
+		t.Fatalf("%d payments sent, want 1", n)
+	}
+}

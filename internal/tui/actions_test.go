@@ -590,3 +590,15 @@ func TestHubSpotSyncViewSaysWhyTheSyncIsOff(t *testing.T) {
 	press(t, m, "s")
 	mustShow(t, m, "off: localaws.json has no hubspot.sync section", "Add a hubspot.sync section")
 }
+
+func TestAPaymentArrivesInFragment(t *testing.T) {
+	f := newFakeServer(t)
+	f.answer("POST /_localaws/api/fragment/payins", `{"id": "transaction_2", "external_id": "sandbox_inbound_wire_transfer_2", "unallocated_amount": "250000"}`)
+	m := start(t, f)
+	gotoTab(t, m, "Fragment")
+	press(t, m, "p")
+	mustShow(t, m, "A payment arrives")
+	press(t, m, "shared_flyer_sweep_9", "tab", "backspace", "backspace", "backspace", "backspace", "backspace", "backspace", "backspace", "2500", "enter")
+	onePost(t, f, "/_localaws/api/fragment/payins", `{"account": "shared_flyer_sweep_9", "amount": 250000, "method": "Wire"}`)
+	mustShow(t, m, "recorded sandbox_inbound_wire_transfer_2")
+}

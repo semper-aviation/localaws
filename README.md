@@ -28,11 +28,12 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com, Nylas or Plaid webhook to the local function (or, for Plaid, the local API route) that receives it, so its signature check runs for real. The Events tab simulates what happens outside your code and sends the webhooks it causes: see [External events](#external-events). |
 | **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. A request without a bearer token answers 401. |
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
+| **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
 State survives restarts (queues, captured messages, HubSpot and the sync's
-queue, Stripe, the Nylas mailboxes, Persona, Plaid, invocation history, S3,
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, invocation history, S3,
 recordings) in the data directory. `localaws reset [component]` forgets it,
 whether or not localaws is running; it keeps the real upstreams localaws
 remembered for recorded partner APIs.
@@ -139,7 +140,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -267,6 +268,76 @@ signed like the others. The API behind the three is `GET /_localaws/api/events`
 `POST /_localaws/api/events/send` with `{"provider", "action", "fields"}`; a
 scenario's `webhook` step takes the same request.
 
+### Fragment (invoicing and ledger)
+
+Map Fragment's hosts to the fake (`"*.fragment.dev": "fragment"` in
+`intercept.hosts`) and the code's Fragment clients talk to it unchanged: the
+OAuth token endpoint (`/oauth2/token`, client credentials, Basic auth or a
+form), the Billing API under `/billing` and the Ledger's `/graphql`. Any
+client id and secret get a token; requests without one answer 401
+`{"message":"Unauthorized"}`. The **Fragment** tab (dashboard and TUI) and
+`localaws fragment` list the invoices, what each party still owes, the
+transactions and the ledger entries.
+
+**Billing.** Invoices are created under the caller's `invoice_id`; their
+line items, invoice and line-item tags change through `PATCH` with
+`current_invoice_version`, and every successful update adds a version that
+`/invoices/{id}/history` keeps. Transactions are found by Fragment id or
+`external_id`, carry signed amounts (money in is positive) and are allocated
+to invoices on create or update; `/transactions/allocations/search` is the
+only place allocation ids appear, as in Fragment. Invoices answer with
+`users`, `balances` and `payments` computed from line items (expected) and
+allocations (actual): `net = payins − payouts`, `remaining = expected −
+actual`, USD first, and a party's `id` and `external_id` are both its
+external id while a payment's user carries Fragment's id. Searches implement
+the documented filters (tags with `*` and `?`, users, transaction tags,
+created and modified ranges, `status: open`, `user_tag_and_balance` with
+`not_any`), with cursor paging that `open` and `user_tag_and_balance` turn
+off. What the fake refuses, and how:
+
+| Request | Answer |
+|---|---|
+| An unknown invoice, transaction, user, line item, allocation or external account | 404 |
+| A duplicate `invoice_id`, transaction `external_id` or account | 409; a duplicate user's is `User with external_id <id> already exists` |
+| A stale `current_invoice_version` or `current_transaction_version` | 409 (the SDK retries 409 twice before giving up, as it does against Fragment) |
+| A tag key over 50 characters, a value over 200 or empty, `#`, `/` or `:` in either; `create` of a key that exists, `update` of one that doesn't | 400 |
+| More than 25 line-item operations in one update | 400 `line_items create/update/delete combined may not exceed 25 operations` |
+| More than 10 distinct users on an invoice | 400 `Invoice has too many distinct users. You can have up to 10 distinct users. Found N.` |
+| An allocation for a user with no line item of its type and currency | 400 `No matching line item found on invoice for user <id> with type <type> and currency <code>` |
+| Allocations above the transaction's amount; any allocation update on an invoice where a party has been paid out more than expected | 400 |
+
+Errors use the spec's `{"error", "code"}` body. Ids, timestamps and
+`modified` follow real invoices: versions start at 1, `modified` starts at
+`created` and moves when a payment is allocated (the version does not), and
+`posted` is echoed as it was sent.
+
+**Money arriving.** A bank integration, not your code, records a wire, ACH
+or RTP payment that lands: **Payment arrives** in the Fragment tab (`p` in
+the TUI), `localaws fragment pay <account> <dollars>`, or
+`POST /_localaws/api/fragment/payins`. It books a positive transaction on the
+account (made if missing) tagged with its `payment_method` and any tags you
+give, under a sandbox Increase id (`sandbox_inbound_wire_transfer_…`), and
+allocates it to `--invoice` for `--user` or leaves it unallocated, which is
+how an unrecognised payment looks. `POST /_localaws/api/fragment/seed` creates
+users, accounts, invoices and transactions in the API's own create shapes,
+skipping what already exists, so a scenario can stand in for the system that
+creates invoices and run again; `/_localaws/api/fragment/billing/<path>` is
+the Billing API without a token (`localaws fragment api GET /invoices/…`).
+
+**Ledger.** The fake answers the ledger queries by what they ask for
+(`ledgerAccount` with `balance`, `ownBalance`, `childBalance` and
+`childLedgerAccounts`; `ledgerEntryGroups` with their `balances` and
+`ledgerEntries`; `ledgerEntries`), with the group, balance and entry filters
+(`equalTo`, `in`, path `matches` with `*` for one segment, `ownBalance`
+comparisons, `tag`, `ledgerEntry` by ik, `posted`) and connection paging.
+An account nothing has posted to answers a `Not found` error. `reconcileTx`
+posts the entry type its document names, from `fragment.ledger`'s schema,
+templated from its parameters; reconciling the same transaction again
+returns the first entry with `isIkReplay`, and a missing type or parameter
+is a `BadRequestError`. `localaws fragment entry <type> key=value…` posts the
+entries other systems write (a wire received, a contract signed), so the
+screens that read them have data.
+
 ## Running your app under localaws (no code changes)
 
 ```bash
@@ -313,7 +384,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`),
@@ -459,13 +530,18 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
 | `replay` | none | Variable → `{ "mode", "upstream", "matchBody", "sigv4" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`; anything else is an error. A mode changed at runtime survives restarts until this file changes that variable's mode. The upstream defaults to the variable's value in the env files. `sigv4` names an AWS service to sign for (e.g. `"bedrock"`): the caller's signature is dropped and the request re-signed with the credentials localaws runs with, which only recording needs |
 | `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv", "url", "metadataFields" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header. Plaid's webhooks reach an API route, not a function: `url` is its local URL (or `urlEnv` a variable the env files set to it), and only a URL on this machine is accepted. `metadataFields` (Checkout.com) are the metadata keys the Events form asks for |
 | `secrets` | none | Secret name → value (a string, or JSON that is sent as a string). A `manifest.synth` command reads them too |
+| `fragment.users` | none | `[{ "externalId", "tags": {key: value} }]`: users the Fragment workspace holds before the code runs (the parties it never creates itself). Added at start when missing; a reset keeps them |
+| `fragment.accounts` | none | `[{ "externalId", "name" }]`: external accounts the workspace starts with |
+| `fragment.ledger.schema` | none | A Fragment schema file (JSON, `//` comments allowed), relative to localaws.json: its `ledgerEntries.types` are what `reconcileTx` and `localaws fragment entry` post |
+| `fragment.ledger.entryTypes` | none | Entry types in the same format (`{ "type", "typeVersion", "lines": [{ "key", "account": {"path"}, "amount", "currency": {"code"}, "tx": {"externalId"} }], "groups", "tags" }`), added to the schema file's or replacing one with the same type and version. Paths, amounts and values are `{{parameter}}` templates; an amount may add and subtract |
+| `fragment.ledger.accounts` | none | Ledger account paths that exist before anything posts to them |
 | `slack.channels` | none | `[{ "name", "id", "member", "archived" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel`, `archived: true` answers `is_archived` |
 | `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them. Configured channels keep their flags across restarts |
 | `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
@@ -939,6 +1015,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/scenarios` | Scenario steps, templates and runs |
 | `internal/webhooks` | Signed webhooks into the local webhook functions; the Events catalog (`events.go`) |
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
+| `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
 | `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |
 | `internal/replay` | Partner API recording |
