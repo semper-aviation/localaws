@@ -602,3 +602,16 @@ func TestAPaymentArrivesInFragment(t *testing.T) {
 	onePost(t, f, "/_localaws/api/fragment/payins", `{"account": "shared_flyer_sweep_9", "amount": 250000, "method": "Wire"}`)
 	mustShow(t, m, "recorded sandbox_inbound_wire_transfer_2")
 }
+
+func TestMoneyArrivesAtIncrease(t *testing.T) {
+	f := newFakeServer(t)
+	f.answer("POST /_localaws/api/increase/inbound", `{"transfer": {"id": "sandbox_inbound_wire_transfer_2"}}`)
+	m := start(t, f)
+	gotoTab(t, m, "Increase")
+	press(t, m, "p")
+	mustShow(t, m, "Money arrives at Increase")
+	// The selected account row fills the form.
+	press(t, m, "enter")
+	onePost(t, f, "/_localaws/api/increase/inbound", `{"accountId": "sandbox_account_reserve", "amount": 100000, "method": "wire", "sender": "ACME HOLDINGS LLC"}`)
+	mustShow(t, m, "money arrived at sandbox_account_reserve")
+}

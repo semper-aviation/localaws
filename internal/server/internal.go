@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
+	"github.com/semper-aviation/localaws/internal/increase"
 	"io"
 	"mime"
 	"net/http"
@@ -543,6 +544,61 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 
+	// --- increase
+	case path == "/api/increase":
+		writeJSON(w, http.StatusOK, s.Increase.Summary())
+
+	case path == "/api/increase/seed" && r.Method == http.MethodPost:
+		var req increase.Seed
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		s.Increase.SeedNow(req)
+		writeJSON(w, http.StatusOK, s.Increase.Summary())
+
+	case path == "/api/increase/inbound" && r.Method == http.MethodPost:
+		var req increase.Inbound
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		out, err := s.Increase.Arrive(req)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case path == "/api/increase/fund" && r.Method == http.MethodPost:
+		var req struct {
+			AccountID string `json:"accountId"`
+			Amount    int64  `json:"amount"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		out, err := s.Increase.Fund(req.AccountID, req.Amount)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	// Increase's API without a key (simulations included), for scenarios and
+	// the CLI.
+	case strings.HasPrefix(path, "/api/increase/api/"):
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		status, body := s.Increase.Call(r.Method, strings.TrimPrefix(path, "/api/increase/api"), r.URL.Query(), raw)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+
 	// --- stripe
 	case path == "/api/stripe/intents":
 		writeJSON(w, http.StatusOK, s.Stripe.List())
@@ -658,7 +714,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"fragment", "hooks", "hubspot", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
+var Components = []string{"fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))

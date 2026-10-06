@@ -63,6 +63,7 @@ func tabs() []*tabState {
 		eventsTab{},
 		scenariosTab{},
 		fragmentTab{},
+		increaseTab{},
 		replayTab{},
 		hooksTab{},
 		egressTab{},

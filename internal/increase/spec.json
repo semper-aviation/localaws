@@ -1,0 +1,4424 @@
+{
+ "examples": {
+  "account": {
+   "account_revenue_rate": null,
+   "bank": "increase_bank",
+   "closed_at": null,
+   "created_at": "2020-01-31T23:59:59Z",
+   "currency": "USD",
+   "entity_id": "entity_n8y8tnk2p9339ti393yi",
+   "funding": "deposits",
+   "id": "account_in71c4amph0vgo2qllky",
+   "idempotency_key": null,
+   "informational_entity_id": null,
+   "interest_rate": "0.055",
+   "loan": null,
+   "name": "My first account!",
+   "program_id": "program_i2v2os4mwza1oetokh9i",
+   "status": "open",
+   "type": "account"
+  },
+  "account_number": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number": "987654321",
+   "created_at": "2020-01-31T23:59:59Z",
+   "id": "account_number_v18nkfqm6afpsrvy82b2",
+   "idempotency_key": null,
+   "inbound_ach": {
+    "debit_status": "blocked"
+   },
+   "inbound_checks": {
+    "status": "check_transfers_only"
+   },
+   "name": "ACH",
+   "routing_number": "101050001",
+   "status": "active",
+   "type": "account_number"
+  },
+  "account_transfer": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "amount": 100,
+   "approval": {
+    "approved_at": "2020-01-31T14:05:00Z",
+    "approved_by": null
+   },
+   "cancellation": null,
+   "created_at": "2020-01-31T14:00:00Z",
+   "created_by": {
+    "category": "user",
+    "user": {
+     "email": "user@example.com"
+    }
+   },
+   "currency": "USD",
+   "description": "Move money into savings",
+   "destination_account_id": "account_uf16sut2ct5bevmq3eh",
+   "destination_transaction_id": "transaction_j3itv8dtk5o8pw3p1xj4",
+   "id": "account_transfer_7k9qe1ysdgqztnt63l7n",
+   "idempotency_key": null,
+   "pending_transaction_id": null,
+   "status": "complete",
+   "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+   "type": "account_transfer"
+  },
+  "ach_transfer": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number": "987654321",
+   "acknowledgement": {
+    "acknowledged_at": "2020-01-31T14:15:00Z"
+   },
+   "addenda": null,
+   "amount": 100,
+   "approval": {
+    "approved_at": "2020-01-31T14:05:00Z",
+    "approved_by": null
+   },
+   "cancellation": null,
+   "company_descriptive_date": null,
+   "company_discretionary_data": null,
+   "company_entry_description": null,
+   "company_id": "1234987601",
+   "company_name": "National Phonograph Company",
+   "created_at": "2020-01-31T14:00:00Z",
+   "created_by": {
+    "category": "user",
+    "user": {
+     "email": "user@example.com"
+    }
+   },
+   "currency": "USD",
+   "destination_account_holder": "business",
+   "external_account_id": "external_account_ukk55lr923a3ac0pp7iv",
+   "funding": "checking",
+   "id": "ach_transfer_uoxatyh3lt5evrsdvo7q",
+   "idempotency_key": null,
+   "inbound_funds_hold": null,
+   "individual_id": null,
+   "individual_name": "Ian Crease",
+   "network": "ach",
+   "notifications_of_change": [],
+   "pending_transaction_id": null,
+   "preferred_effective_date": {
+    "date": null,
+    "settlement_schedule": "same_day"
+   },
+   "return": {
+    "addenda_information": null,
+    "created_at": "2020-02-03T11:00:00Z",
+    "raw_return_reason_code": "R01",
+    "return_reason_code": "insufficient_fund",
+    "trace_number": "111122223292834",
+    "transaction_id": "transaction_a4fhzo4hjxckcn1b49px",
+    "transfer_id": "ach_transfer_uoxatyh3lt5evrsdvo7q"
+   },
+   "routing_number": "101050001",
+   "settlement": {
+    "settled_at": "2020-01-31T18:00:00Z"
+   },
+   "standard_entry_class_code": "corporate_credit_or_debit",
+   "statement_descriptor": "Statement descriptor",
+   "status": "returned",
+   "submission": {
+    "administrative_returns_expected_by": "2020-02-04T11:00:00Z",
+    "effective_date": "2020-01-31",
+    "expected_funds_settlement_at": "2020-01-31T18:00:00Z",
+    "expected_settlement_schedule": "same_day",
+    "submitted_at": "2020-01-31T14:10:00Z",
+    "trace_number": "058349238292834"
+   },
+   "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+   "type": "ach_transfer"
+  },
+  "balance_lookup": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "available_balance": 100,
+   "current_balance": 100,
+   "loan": null,
+   "type": "balance_lookup"
+  },
+  "card": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "authorization_controls": {
+    "merchant_acceptor_identifier": null,
+    "merchant_category_code": {
+     "allowed": null,
+     "blocked": [
+      {
+       "code": "5734"
+      }
+     ]
+    },
+    "merchant_country": null,
+    "usage": {
+     "category": "multi_use",
+     "multi_use": {
+      "spending_limits": [
+       {
+        "interval": "per_month",
+        "merchant_category_codes": null,
+        "settlement_amount": 100000
+       }
+      ]
+     },
+     "single_use": null
+    }
+   },
+   "billing_address": {
+    "city": "New York",
+    "line1": "33 Liberty Street",
+    "line2": null,
+    "postal_code": "10045",
+    "state": "NY"
+   },
+   "bin": "42424242",
+   "cardholder_name": {
+    "first": "Ian",
+    "last": "Crease",
+    "middle": null
+   },
+   "created_at": "2020-01-31T23:59:59Z",
+   "description": "Office Expenses",
+   "digital_wallet": {
+    "digital_card_profile_id": "digital_card_profile_s3puplu90f04xhcwkiga",
+    "email": "user@example.com",
+    "phone": "+16505046304"
+   },
+   "entity_id": null,
+   "expiration_month": 11,
+   "expiration_year": 2028,
+   "id": "card_oubs0hwk5rn6knuecxg2",
+   "idempotency_key": null,
+   "last4": "4242",
+   "status": "active",
+   "type": "card"
+  },
+  "card_iframe_url": {
+   "expires_at": "2020-01-31T23:59:59Z",
+   "iframe_url": "https://increase.com/card_details_iframe/index.html?token=0",
+   "type": "card_iframe_url"
+  },
+  "entity": {
+   "corporation": {
+    "address": {
+     "city": "New York",
+     "country": "US",
+     "line1": "33 Liberty Street",
+     "line2": null,
+     "state": "NY",
+     "zip": "10045"
+    },
+    "beneficial_owners": [
+     {
+      "company_title": "CEO",
+      "id": "entity_beneficial_owner_vozma8szzu1sxezp5zq6",
+      "individual": {
+       "address": {
+        "city": "New York",
+        "country": "US",
+        "line1": "33 Liberty Street",
+        "line2": null,
+        "state": "NY",
+        "zip": "10045"
+       },
+       "date_of_birth": "1970-01-31",
+       "identification": {
+        "method": "social_security_number",
+        "number_last4": "1120"
+       },
+       "name": "Ian Crease"
+      },
+      "prongs": [
+       "control",
+       "ownership"
+      ]
+     }
+    ],
+    "beneficial_ownership_exemption_reason": null,
+    "email": null,
+    "incorporation_state": "NY",
+    "industry_code": null,
+    "legal_identifier": {
+     "category": "us_employer_identification_number",
+     "value": "602214076"
+    },
+    "name": "National Phonograph Company",
+    "website": "https://example.com"
+   },
+   "created_at": "2020-01-31T23:59:59Z",
+   "creating_entity_onboarding_session_id": null,
+   "description": null,
+   "details_confirmed_at": null,
+   "government_authority": null,
+   "id": "entity_n8y8tnk2p9339ti393yi",
+   "idempotency_key": null,
+   "joint": null,
+   "natural_person": null,
+   "risk_rating": null,
+   "sole_proprietorship": null,
+   "status": "active",
+   "structure": "corporation",
+   "supplemental_documents": [],
+   "terms_agreements": [],
+   "third_party_verification": null,
+   "trust": null,
+   "type": "entity",
+   "validation": {
+    "issues": [],
+    "status": "valid"
+   }
+  },
+  "external_account": {
+   "account_holder": "business",
+   "account_number": "987654321",
+   "created_at": "2020-01-31T23:59:59Z",
+   "description": "Landlord",
+   "funding": "checking",
+   "id": "external_account_ukk55lr923a3ac0pp7iv",
+   "idempotency_key": null,
+   "routing_number": "101050001",
+   "status": "active",
+   "type": "external_account"
+  },
+  "inbound_ach_transfer": {
+   "acceptance": {
+    "accepted_at": "2020-01-31T13:30:00Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "addenda": null,
+   "amount": 100,
+   "automatically_resolves_at": "2020-01-31T13:30:00Z",
+   "created_at": "2020-01-30T22:30:00Z",
+   "decline": null,
+   "direction": "credit",
+   "effective_date": "2020-01-31",
+   "id": "inbound_ach_transfer_tdrwqr3fq9gnnq49odev",
+   "international_addenda": null,
+   "notification_of_change": null,
+   "originator_company_descriptive_date": "200131",
+   "originator_company_discretionary_data": "WEB AUTOPAY",
+   "originator_company_entry_description": "INVOICE 2468",
+   "originator_company_id": "0987654321",
+   "originator_company_name": "PAYROLL COMPANY",
+   "originator_routing_number": "101050001",
+   "receiver_id_number": null,
+   "receiver_name": "Ian Crease",
+   "settlement": {
+    "settled_at": "2020-01-31T13:30:00Z",
+    "settlement_schedule": "future_dated"
+   },
+   "standard_entry_class_code": "internet_initiated",
+   "status": "accepted",
+   "trace_number": "021000038461022",
+   "transfer_return": null,
+   "type": "inbound_ach_transfer"
+  },
+  "inbound_real_time_payments_transfer": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "amount": 100,
+   "confirmation": {
+    "confirmed_at": "2020-01-31T14:00:01Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "created_at": "2020-01-31T14:00:00Z",
+   "creditor_name": "Ian Crease",
+   "currency": "USD",
+   "debtor_account_number": "987654321",
+   "debtor_name": "National Phonograph Company",
+   "debtor_routing_number": "101050001",
+   "decline": null,
+   "id": "inbound_real_time_payments_transfer_63hlz498vcxg644hcrzr",
+   "status": "confirmed",
+   "transaction_identification": "20220501234567891T1BSLZO01745013025",
+   "type": "inbound_real_time_payments_transfer",
+   "unstructured_remittance_information": "Invoice 29582"
+  },
+  "inbound_wire_transfer": {
+   "acceptance": {
+    "accepted_at": "2020-01-31T14:00:01Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "amount": 100,
+   "created_at": "2020-01-31T14:00:00Z",
+   "creditor_address_line1": "33 Liberty Street",
+   "creditor_address_line2": "New York, NY, 10045",
+   "creditor_address_line3": null,
+   "creditor_name": "National Phonograph Company",
+   "debtor_account_number": "987654321",
+   "debtor_address_line1": "33 Liberty Street",
+   "debtor_address_line2": "New York, NY, 10045",
+   "debtor_address_line3": null,
+   "debtor_name": "Ian Crease",
+   "debtor_routing_number": "101050001",
+   "description": "Inbound wire transfer",
+   "end_to_end_identification": "Invoice 29582",
+   "id": "inbound_wire_transfer_f228m6bmhtcxjco9pwp0",
+   "input_message_accountability_data": "20220118MMQFMP0P000001",
+   "instructing_agent_routing_number": "101050001",
+   "instruction_for_creditor_agent": null,
+   "instruction_identification": "202201180000001",
+   "purpose": "CASH",
+   "reversal": null,
+   "status": "accepted",
+   "type": "inbound_wire_transfer",
+   "unique_end_to_end_transaction_reference": "9a21e10a-7600-4a24-8ff3-2cbc5943c27a",
+   "unstructured_remittance_information": "INVOICE 2468",
+   "wire_drawdown_request_id": null
+  },
+  "pending_transaction": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "amount": -100,
+   "completed_at": null,
+   "created_at": "2020-01-31T23:59:59Z",
+   "currency": "USD",
+   "description": "INVOICE 2468",
+   "held_amount": -100,
+   "id": "pending_transaction_k1sfetcau2qbvjbzgju4",
+   "route_id": null,
+   "route_type": null,
+   "source": {
+    "ach_transfer_instruction": {
+     "amount": 100,
+     "transfer_id": "ach_transfer_uoxatyh3lt5evrsdvo7q"
+    },
+    "category": "ach_transfer_instruction"
+   },
+   "status": "pending",
+   "type": "pending_transaction"
+  },
+  "program": {
+   "bank": "first_internet_bank",
+   "billing_account_id": null,
+   "created_at": "2020-01-31T23:59:59Z",
+   "default_digital_card_profile_id": null,
+   "id": "program_i2v2os4mwza1oetokh9i",
+   "interest_rate": "0.01",
+   "lending": null,
+   "name": "Commercial Banking",
+   "type": "program",
+   "updated_at": "2020-01-31T23:59:59Z"
+  },
+  "real_time_payments_transfer": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number": "987654321",
+   "acknowledgement": {
+    "acknowledged_at": "2020-01-31T14:10:02Z"
+   },
+   "amount": 100,
+   "approval": null,
+   "cancellation": null,
+   "created_at": "2020-01-31T14:00:00Z",
+   "created_by": {
+    "category": "user",
+    "user": {
+     "email": "user@example.com"
+    }
+   },
+   "creditor_name": "Ian Crease",
+   "currency": "USD",
+   "debtor_name": "National Phonograph Company",
+   "external_account_id": null,
+   "id": "real_time_payments_transfer_iyuhl5kdn7ssmup83mvq",
+   "idempotency_key": null,
+   "inbound_real_time_payments_request_for_payment_id": null,
+   "pending_transaction_id": null,
+   "rejection": null,
+   "routing_number": "101050001",
+   "source_account_number_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "status": "complete",
+   "submission": {
+    "submitted_at": "2020-01-31T14:10:00Z",
+    "transaction_identification": "20220501234567891T1BSLZO01745013025"
+   },
+   "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+   "type": "real_time_payments_transfer",
+   "ultimate_creditor_name": null,
+   "ultimate_debtor_name": null,
+   "unstructured_remittance_information": "Invoice 29582"
+  },
+  "routing_number_list": {
+   "data": [
+    {
+     "ach_transfers": "supported",
+     "fednow_transfers": "supported",
+     "name": "First Bank of the United States",
+     "real_time_payments_request_for_payment": "supported",
+     "real_time_payments_transfers": "supported",
+     "routing_number": "021000021",
+     "type": "routing_number",
+     "wire_transfers": "supported"
+    }
+   ],
+   "next_cursor": "v57w5d"
+  },
+  "transaction": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "amount": 100,
+   "created_at": "2020-01-31T23:59:59Z",
+   "currency": "USD",
+   "description": "INVOICE 2468",
+   "id": "transaction_uyrp7fld2ium70oa7oi",
+   "route_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "route_type": "account_number",
+   "source": {
+    "category": "inbound_ach_transfer",
+    "inbound_ach_transfer": {
+     "addenda": null,
+     "amount": 100,
+     "originator_company_descriptive_date": null,
+     "originator_company_discretionary_data": null,
+     "originator_company_entry_description": "RESERVE",
+     "originator_company_id": "0987654321",
+     "originator_company_name": "BIG BANK",
+     "receiver_id_number": "12345678900",
+     "receiver_name": "IAN CREASE",
+     "trace_number": "021000038461022",
+     "transfer_id": "inbound_ach_transfer_tdrwqr3fq9gnnq49odev"
+    }
+   },
+   "type": "transaction"
+  },
+  "wire_transfer": {
+   "account_id": "account_in71c4amph0vgo2qllky",
+   "account_number": "987654321",
+   "amount": 100,
+   "approval": {
+    "approved_at": "2020-01-31T14:05:00Z",
+    "approved_by": null
+   },
+   "cancellation": null,
+   "created_at": "2020-01-31T14:00:00Z",
+   "created_by": {
+    "category": "user",
+    "user": {
+     "email": "user@example.com"
+    }
+   },
+   "creditor": {
+    "address": {
+     "unstructured": {
+      "line1": "1500 Pennsylvania Avenue, NW",
+      "line2": "Washington, DC 20220",
+      "line3": null
+     }
+    },
+    "name": "National Phonograph Company"
+   },
+   "currency": "USD",
+   "debtor": {
+    "address": {
+     "unstructured": {
+      "line1": "33 Liberty Street",
+      "line2": "New York, NY 10045",
+      "line3": null
+     }
+    },
+    "name": "Ian Crease"
+   },
+   "external_account_id": "external_account_ukk55lr923a3ac0pp7iv",
+   "id": "wire_transfer_5akynk7dqsq25qwk9q2u",
+   "idempotency_key": null,
+   "inbound_wire_drawdown_request_id": null,
+   "network": "wire",
+   "pending_transaction_id": null,
+   "remittance": {
+    "category": "unstructured",
+    "unstructured": {
+     "message": "Invoice 29582"
+    }
+   },
+   "reversal": null,
+   "routing_number": "101050001",
+   "source_account_number_id": "account_number_v18nkfqm6afpsrvy82b2",
+   "status": "complete",
+   "submission": {
+    "input_message_accountability_data": "20220118MMQFMP0P000002",
+    "submitted_at": "2020-01-31T14:10:00Z"
+   },
+   "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+   "type": "wire_transfer",
+   "unique_end_to_end_transaction_reference": "9a21e10a-7600-4a24-8ff3-2cbc5943c27a"
+  }
+ },
+ "requests": {
+  "create_a_card_details_iframe_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "physical_card_id": {
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "create_a_card_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_id": {
+     "type": "string"
+    },
+    "authorization_controls": {
+     "additionalProperties": true,
+     "properties": {
+      "merchant_acceptor_identifier": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "identifier": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "identifier"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "identifier": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "identifier"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "merchant_category_code": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "code": {
+            "maxLength": 4,
+            "minLength": 4,
+            "pattern": "^[0-9]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "code"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "code": {
+            "maxLength": 4,
+            "minLength": 4,
+            "pattern": "^[0-9]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "code"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "merchant_country": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "country": {
+            "maxLength": 2,
+            "minLength": 2,
+            "type": "string"
+           }
+          },
+          "required": [
+           "country"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "country": {
+            "maxLength": 2,
+            "minLength": 2,
+            "type": "string"
+           }
+          },
+          "required": [
+           "country"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "usage": {
+       "additionalProperties": false,
+       "properties": {
+        "category": {
+         "enum": [
+          "single_use",
+          "multi_use"
+         ],
+         "type": "string"
+        },
+        "multi_use": {
+         "additionalProperties": false,
+         "properties": {
+          "spending_limits": {
+           "items": {
+            "additionalProperties": false,
+            "properties": {
+             "interval": {
+              "enum": [
+               "all_time",
+               "per_transaction",
+               "per_day",
+               "per_week",
+               "per_month"
+              ],
+              "type": "string"
+             },
+             "merchant_category_codes": {
+              "items": {
+               "additionalProperties": false,
+               "properties": {
+                "code": {
+                 "maxLength": 200,
+                 "minLength": 1,
+                 "type": "string"
+                }
+               },
+               "required": [
+                "code"
+               ],
+               "type": "object"
+              },
+              "type": "array"
+             },
+             "settlement_amount": {
+              "minimum": 0,
+              "type": "integer"
+             }
+            },
+            "required": [
+             "interval",
+             "settlement_amount"
+            ],
+            "type": "object"
+           },
+           "type": "array"
+          }
+         },
+         "type": "object"
+        },
+        "single_use": {
+         "additionalProperties": false,
+         "properties": {
+          "settlement_amount": {
+           "additionalProperties": false,
+           "properties": {
+            "comparison": {
+             "enum": [
+              "equals",
+              "less_than_or_equals"
+             ],
+             "type": "string"
+            },
+            "value": {
+             "minimum": 0,
+             "type": "integer"
+            }
+           },
+           "required": [
+            "value",
+            "comparison"
+           ],
+           "type": "object"
+          }
+         },
+         "required": [
+          "settlement_amount"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "category"
+       ],
+       "type": "object"
+      }
+     },
+     "type": "object"
+    },
+    "billing_address": {
+     "additionalProperties": false,
+     "properties": {
+      "city": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "line1": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "line2": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "postal_code": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "state": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "line1",
+      "city",
+      "state",
+      "postal_code"
+     ],
+     "type": "object"
+    },
+    "cardholder_name": {
+     "additionalProperties": false,
+     "properties": {
+      "first": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "last": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "middle": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "first",
+      "last"
+     ],
+     "type": "object"
+    },
+    "description": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "digital_wallet": {
+     "additionalProperties": false,
+     "properties": {
+      "digital_card_profile_id": {
+       "type": "string"
+      },
+      "email": {
+       "format": "email",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "phone": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "entity_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_id"
+   ],
+   "type": "object"
+  },
+  "create_a_real_time_payments_transfer_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_number": {
+     "maxLength": 34,
+     "minLength": 1,
+     "pattern": "^[a-zA-Z0-9]*$",
+     "type": "string"
+    },
+    "amount": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "creditor_name": {
+     "maxLength": 140,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_name": {
+     "maxLength": 140,
+     "minLength": 1,
+     "pattern": "^[\\ !\"\\#\\$%&'\\(\\)\\*\\+,\\-\\./0123456789:;<=>\\?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\[\\\\\\]\\^_`abcdefghijklmnopqrstuvwxyz\\{\\|\\}~\u00c0\u00c1\u00c2\u00c3\u00c4\u00c5\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb\u00cc\u00cd\u00ce\u00cf\u00d0\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d7\u00d8\u00d9\u00da\u00db\u00dc\u00dd\u00de\u00df\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed\u00ee\u00ef\u00f0\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f7\u00f8\u00f9\u00fa\u00fb\u00fc\u00fd\u00fe\u00ff]*$",
+     "type": "string"
+    },
+    "external_account_id": {
+     "type": "string"
+    },
+    "inbound_real_time_payments_request_for_payment_id": {
+     "type": "string"
+    },
+    "require_approval": {
+     "type": "boolean"
+    },
+    "routing_number": {
+     "maxLength": 9,
+     "minLength": 9,
+     "pattern": "^[0-9]*$",
+     "type": "string"
+    },
+    "source_account_number_id": {
+     "type": "string"
+    },
+    "ultimate_creditor_name": {
+     "maxLength": 140,
+     "minLength": 1,
+     "pattern": "^[\\ !\"\\#\\$%&'\\(\\)\\*\\+,\\-\\./0123456789:;<=>\\?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\[\\\\\\]\\^_`abcdefghijklmnopqrstuvwxyz\\{\\|\\}~\u00c0\u00c1\u00c2\u00c3\u00c4\u00c5\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb\u00cc\u00cd\u00ce\u00cf\u00d0\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d7\u00d8\u00d9\u00da\u00db\u00dc\u00dd\u00de\u00df\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed\u00ee\u00ef\u00f0\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f7\u00f8\u00f9\u00fa\u00fb\u00fc\u00fd\u00fe\u00ff]*$",
+     "type": "string"
+    },
+    "ultimate_debtor_name": {
+     "maxLength": 140,
+     "minLength": 1,
+     "pattern": "^[\\ !\"\\#\\$%&'\\(\\)\\*\\+,\\-\\./0123456789:;<=>\\?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\[\\\\\\]\\^_`abcdefghijklmnopqrstuvwxyz\\{\\|\\}~\u00c0\u00c1\u00c2\u00c3\u00c4\u00c5\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb\u00cc\u00cd\u00ce\u00cf\u00d0\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d7\u00d8\u00d9\u00da\u00db\u00dc\u00dd\u00de\u00df\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed\u00ee\u00ef\u00f0\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f7\u00f8\u00f9\u00fa\u00fb\u00fc\u00fd\u00fe\u00ff]*$",
+     "type": "string"
+    },
+    "unstructured_remittance_information": {
+     "maxLength": 140,
+     "minLength": 1,
+     "pattern": "^[\\ !\"\\#\\$%&'\\(\\)\\*\\+,\\-\\./0123456789:;<=>\\?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\[\\\\\\]\\^_`abcdefghijklmnopqrstuvwxyz\\{\\|\\}~\u00c0\u00c1\u00c2\u00c3\u00c4\u00c5\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb\u00cc\u00cd\u00ce\u00cf\u00d0\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d7\u00d8\u00d9\u00da\u00db\u00dc\u00dd\u00de\u00df\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed\u00ee\u00ef\u00f0\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f7\u00f8\u00f9\u00fa\u00fb\u00fc\u00fd\u00fe\u00ff]*$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "source_account_number_id",
+    "amount",
+    "creditor_name",
+    "unstructured_remittance_information"
+   ],
+   "type": "object"
+  },
+  "create_a_wire_transfer_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_id": {
+     "type": "string"
+    },
+    "account_number": {
+     "maxLength": 34,
+     "minLength": 1,
+     "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+     "type": "string"
+    },
+    "amount": {
+     "maximum": 999999999999,
+     "minimum": 1,
+     "type": "integer"
+    },
+    "creditor": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": true,
+       "properties": {
+        "structured": {
+         "additionalProperties": false,
+         "properties": {
+          "city": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "country": {
+           "maxLength": 2,
+           "minLength": 2,
+           "type": "string"
+          },
+          "line1": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "line2": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "postal_code": {
+           "maxLength": 16,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "state": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          }
+         },
+         "required": [
+          "city",
+          "country"
+         ],
+         "type": "object"
+        }
+       },
+       "type": "object"
+      },
+      "name": {
+       "maxLength": 140,
+       "minLength": 1,
+       "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+       "type": "string"
+      }
+     },
+     "required": [
+      "name"
+     ],
+     "type": "object"
+    },
+    "debtor": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": true,
+       "properties": {
+        "structured": {
+         "additionalProperties": false,
+         "properties": {
+          "city": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "country": {
+           "maxLength": 2,
+           "minLength": 2,
+           "type": "string"
+          },
+          "line1": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "line2": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "postal_code": {
+           "maxLength": 16,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          },
+          "state": {
+           "maxLength": 35,
+           "minLength": 1,
+           "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+           "type": "string"
+          }
+         },
+         "required": [
+          "city",
+          "country"
+         ],
+         "type": "object"
+        }
+       },
+       "type": "object"
+      },
+      "name": {
+       "maxLength": 140,
+       "minLength": 1,
+       "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+       "type": "string"
+      }
+     },
+     "required": [
+      "name"
+     ],
+     "type": "object"
+    },
+    "external_account_id": {
+     "type": "string"
+    },
+    "inbound_wire_drawdown_request_id": {
+     "type": "string"
+    },
+    "remittance": {
+     "additionalProperties": false,
+     "properties": {
+      "category": {
+       "enum": [
+        "unstructured",
+        "tax"
+       ],
+       "type": "string"
+      },
+      "tax": {
+       "additionalProperties": false,
+       "properties": {
+        "date": {
+         "format": "date",
+         "type": "string"
+        },
+        "identification_number": {
+         "maxLength": 9,
+         "minLength": 9,
+         "pattern": "^[0-9]*$",
+         "type": "string"
+        },
+        "type_code": {
+         "maxLength": 5,
+         "minLength": 5,
+         "pattern": "^[a-zA-Z0-9]*$",
+         "type": "string"
+        }
+       },
+       "required": [
+        "date",
+        "type_code",
+        "identification_number"
+       ],
+       "type": "object"
+      },
+      "unstructured": {
+       "additionalProperties": false,
+       "properties": {
+        "message": {
+         "maxLength": 140,
+         "minLength": 1,
+         "pattern": "^[ a-zA-Z0-9.?!,;:_/@\\\\&'\"`~()<>#%+\\-=$]*$",
+         "type": "string"
+        }
+       },
+       "required": [
+        "message"
+       ],
+       "type": "object"
+      }
+     },
+     "required": [
+      "category"
+     ],
+     "type": "object"
+    },
+    "require_approval": {
+     "type": "boolean"
+    },
+    "routing_number": {
+     "maxLength": 9,
+     "minLength": 9,
+     "pattern": "^[0-9]*$",
+     "type": "string"
+    },
+    "source_account_number_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_id",
+    "amount",
+    "remittance",
+    "creditor"
+   ],
+   "type": "object"
+  },
+  "create_an_account_number_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_id": {
+     "type": "string"
+    },
+    "inbound_ach": {
+     "additionalProperties": false,
+     "properties": {
+      "debit_status": {
+       "enum": [
+        "allowed",
+        "blocked"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "debit_status"
+     ],
+     "type": "object"
+    },
+    "inbound_checks": {
+     "additionalProperties": false,
+     "properties": {
+      "status": {
+       "enum": [
+        "allowed",
+        "check_transfers_only"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "status"
+     ],
+     "type": "object"
+    },
+    "name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_id",
+    "name"
+   ],
+   "type": "object"
+  },
+  "create_an_account_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "entity_id": {
+     "type": "string"
+    },
+    "funding": {
+     "enum": [
+      "loan",
+      "deposits"
+     ],
+     "type": "string"
+    },
+    "informational_entity_id": {
+     "type": "string"
+    },
+    "loan": {
+     "additionalProperties": true,
+     "properties": {
+      "credit_limit": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "grace_period_days": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maturity_date": {
+       "format": "date",
+       "type": "string"
+      },
+      "statement_day_of_month": {
+       "maximum": 28,
+       "minimum": 1,
+       "type": "integer"
+      },
+      "statement_payment_type": {
+       "enum": [
+        "balance",
+        "interest_until_maturity"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "credit_limit"
+     ],
+     "type": "object"
+    },
+    "name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "program_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "type": "object"
+  },
+  "create_an_account_transfer_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_id": {
+     "type": "string"
+    },
+    "amount": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "description": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "destination_account_id": {
+     "type": "string"
+    },
+    "require_approval": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "account_id",
+    "amount",
+    "description",
+    "destination_account_id"
+   ],
+   "type": "object"
+  },
+  "create_an_ach_transfer_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_id": {
+     "type": "string"
+    },
+    "account_number": {
+     "maxLength": 17,
+     "minLength": 1,
+     "pattern": "^[a-zA-Z0-9]*$",
+     "type": "string"
+    },
+    "addenda": {
+     "additionalProperties": false,
+     "properties": {
+      "category": {
+       "enum": [
+        "freeform",
+        "payment_order_remittance_advice"
+       ],
+       "type": "string"
+      },
+      "freeform": {
+       "additionalProperties": false,
+       "properties": {
+        "entries": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "payment_related_information": {
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "^[ -~]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "payment_related_information"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "entries"
+       ],
+       "type": "object"
+      },
+      "payment_order_remittance_advice": {
+       "additionalProperties": false,
+       "properties": {
+        "invoices": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "invoice_number": {
+            "maxLength": 50,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9]*$",
+            "type": "string"
+           },
+           "paid_amount": {
+            "type": "integer"
+           }
+          },
+          "required": [
+           "invoice_number",
+           "paid_amount"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "invoices"
+       ],
+       "type": "object"
+      }
+     },
+     "required": [
+      "category"
+     ],
+     "type": "object"
+    },
+    "amount": {
+     "maximum": 9999999999,
+     "minimum": -9999999999,
+     "type": "integer"
+    },
+    "company_descriptive_date": {
+     "maxLength": 6,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_discretionary_data": {
+     "maxLength": 20,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_entry_description": {
+     "maxLength": 10,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_name": {
+     "maxLength": 16,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "destination_account_holder": {
+     "enum": [
+      "business",
+      "individual",
+      "unknown"
+     ],
+     "type": "string"
+    },
+    "external_account_id": {
+     "type": "string"
+    },
+    "funding": {
+     "enum": [
+      "checking",
+      "savings",
+      "loan",
+      "general_ledger"
+     ],
+     "type": "string"
+    },
+    "individual_id": {
+     "maxLength": 15,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "individual_name": {
+     "maxLength": 22,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "preferred_effective_date": {
+     "additionalProperties": false,
+     "properties": {
+      "date": {
+       "format": "date",
+       "type": "string"
+      },
+      "settlement_schedule": {
+       "enum": [
+        "same_day",
+        "future_dated"
+       ],
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "require_approval": {
+     "type": "boolean"
+    },
+    "routing_number": {
+     "maxLength": 9,
+     "minLength": 9,
+     "pattern": "^[0-9]*$",
+     "type": "string"
+    },
+    "standard_entry_class_code": {
+     "enum": [
+      "corporate_credit_or_debit",
+      "corporate_trade_exchange",
+      "prearranged_payments_and_deposit",
+      "internet_initiated"
+     ],
+     "type": "string"
+    },
+    "statement_descriptor": {
+     "maxLength": 200,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_id",
+    "amount",
+    "statement_descriptor"
+   ],
+   "type": "object"
+  },
+  "create_an_entity_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "corporation": {
+     "additionalProperties": true,
+     "properties": {
+      "address": {
+       "additionalProperties": false,
+       "properties": {
+        "city": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "country": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line1": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line2": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "state": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "zip": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "line1",
+        "city",
+        "country"
+       ],
+       "type": "object"
+      },
+      "beneficial_owners": {
+       "items": {
+        "additionalProperties": true,
+        "properties": {
+         "company_title": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         "individual": {
+          "additionalProperties": false,
+          "properties": {
+           "address": {
+            "additionalProperties": false,
+            "properties": {
+             "city": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "country": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "line1": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "line2": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "state": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "zip": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             }
+            },
+            "required": [
+             "line1",
+             "city",
+             "country"
+            ],
+            "type": "object"
+           },
+           "confirmed_no_us_tax_id": {
+            "type": "boolean"
+           },
+           "date_of_birth": {
+            "format": "date",
+            "type": "string"
+           },
+           "identification": {
+            "additionalProperties": true,
+            "properties": {
+             "drivers_license": {
+              "additionalProperties": false,
+              "properties": {
+               "back_file_id": {
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               },
+               "state": {
+                "maxLength": 2,
+                "minLength": 2,
+                "type": "string"
+               }
+              },
+              "required": [
+               "file_id",
+               "expiration_date",
+               "state"
+              ],
+              "type": "object"
+             },
+             "method": {
+              "enum": [
+               "social_security_number",
+               "social_security_number_last4",
+               "individual_taxpayer_identification_number",
+               "passport",
+               "drivers_license",
+               "other"
+              ],
+              "type": "string"
+             },
+             "number": {
+              "maxLength": 200,
+              "minLength": 4,
+              "type": "string"
+             },
+             "other": {
+              "additionalProperties": false,
+              "properties": {
+               "back_file_id": {
+                "type": "string"
+               },
+               "country": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "description": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "country",
+               "description",
+               "file_id"
+              ],
+              "type": "object"
+             },
+             "passport": {
+              "additionalProperties": false,
+              "properties": {
+               "country": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "file_id",
+               "expiration_date",
+               "country"
+              ],
+              "type": "object"
+             }
+            },
+            "required": [
+             "method",
+             "number"
+            ],
+            "type": "object"
+           },
+           "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "name",
+           "date_of_birth",
+           "address",
+           "identification"
+          ],
+          "type": "object"
+         },
+         "prongs": {
+          "items": {
+           "enum": [
+            "ownership",
+            "control"
+           ],
+           "type": "string"
+          },
+          "type": "array"
+         }
+        },
+        "required": [
+         "individual",
+         "prongs"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "beneficial_ownership_exemption_reason": {
+       "enum": [
+        "regulated_financial_institution",
+        "publicly_traded_company",
+        "public_entity",
+        "other"
+       ],
+       "type": "string"
+      },
+      "email": {
+       "format": "email",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "incorporation_state": {
+       "maxLength": 2,
+       "minLength": 2,
+       "type": "string"
+      },
+      "industry_code": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "legal_identifier": {
+       "additionalProperties": false,
+       "properties": {
+        "category": {
+         "enum": [
+          "us_employer_identification_number",
+          "other"
+         ],
+         "type": "string"
+        },
+        "value": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "value"
+       ],
+       "type": "object"
+      },
+      "name": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "website": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "name",
+      "legal_identifier",
+      "address",
+      "beneficial_owners"
+     ],
+     "type": "object"
+    },
+    "description": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "government_authority": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": false,
+       "properties": {
+        "city": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line1": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line2": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "state": {
+         "maxLength": 2,
+         "minLength": 2,
+         "type": "string"
+        },
+        "zip": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "line1",
+        "city",
+        "state",
+        "zip"
+       ],
+       "type": "object"
+      },
+      "authorized_persons": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         }
+        },
+        "required": [
+         "name"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      },
+      "category": {
+       "enum": [
+        "municipality",
+        "state_agency",
+        "state_government",
+        "federal_agency"
+       ],
+       "type": "string"
+      },
+      "name": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "tax_identifier": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "website": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "name",
+      "category",
+      "tax_identifier",
+      "address",
+      "authorized_persons"
+     ],
+     "type": "object"
+    },
+    "joint": {
+     "additionalProperties": false,
+     "properties": {
+      "individuals": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "address": {
+          "additionalProperties": false,
+          "properties": {
+           "city": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           },
+           "country": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           },
+           "line1": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           },
+           "line2": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           },
+           "state": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           },
+           "zip": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "line1",
+           "city",
+           "country"
+          ],
+          "type": "object"
+         },
+         "confirmed_no_us_tax_id": {
+          "type": "boolean"
+         },
+         "date_of_birth": {
+          "format": "date",
+          "type": "string"
+         },
+         "identification": {
+          "additionalProperties": true,
+          "properties": {
+           "drivers_license": {
+            "additionalProperties": false,
+            "properties": {
+             "back_file_id": {
+              "type": "string"
+             },
+             "expiration_date": {
+              "format": "date",
+              "type": "string"
+             },
+             "file_id": {
+              "type": "string"
+             },
+             "state": {
+              "maxLength": 2,
+              "minLength": 2,
+              "type": "string"
+             }
+            },
+            "required": [
+             "file_id",
+             "expiration_date",
+             "state"
+            ],
+            "type": "object"
+           },
+           "method": {
+            "enum": [
+             "social_security_number",
+             "individual_taxpayer_identification_number",
+             "passport",
+             "drivers_license",
+             "other"
+            ],
+            "type": "string"
+           },
+           "number": {
+            "maxLength": 200,
+            "minLength": 4,
+            "type": "string"
+           },
+           "other": {
+            "additionalProperties": false,
+            "properties": {
+             "back_file_id": {
+              "type": "string"
+             },
+             "country": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "description": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "expiration_date": {
+              "format": "date",
+              "type": "string"
+             },
+             "file_id": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "country",
+             "description",
+             "file_id"
+            ],
+            "type": "object"
+           },
+           "passport": {
+            "additionalProperties": false,
+            "properties": {
+             "country": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "expiration_date": {
+              "format": "date",
+              "type": "string"
+             },
+             "file_id": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "file_id",
+             "expiration_date",
+             "country"
+            ],
+            "type": "object"
+           }
+          },
+          "required": [
+           "method",
+           "number"
+          ],
+          "type": "object"
+         },
+         "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         }
+        },
+        "required": [
+         "name",
+         "date_of_birth",
+         "address",
+         "identification"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      }
+     },
+     "required": [
+      "individuals"
+     ],
+     "type": "object"
+    },
+    "natural_person": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": false,
+       "properties": {
+        "city": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "country": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line1": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line2": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "state": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "zip": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "line1",
+        "city",
+        "country"
+       ],
+       "type": "object"
+      },
+      "confirmed_no_us_tax_id": {
+       "type": "boolean"
+      },
+      "date_of_birth": {
+       "format": "date",
+       "type": "string"
+      },
+      "identification": {
+       "additionalProperties": true,
+       "properties": {
+        "drivers_license": {
+         "additionalProperties": false,
+         "properties": {
+          "back_file_id": {
+           "type": "string"
+          },
+          "expiration_date": {
+           "format": "date",
+           "type": "string"
+          },
+          "file_id": {
+           "type": "string"
+          },
+          "state": {
+           "maxLength": 2,
+           "minLength": 2,
+           "type": "string"
+          }
+         },
+         "required": [
+          "file_id",
+          "expiration_date",
+          "state"
+         ],
+         "type": "object"
+        },
+        "method": {
+         "enum": [
+          "social_security_number",
+          "individual_taxpayer_identification_number",
+          "passport",
+          "drivers_license",
+          "other"
+         ],
+         "type": "string"
+        },
+        "number": {
+         "maxLength": 200,
+         "minLength": 4,
+         "type": "string"
+        },
+        "other": {
+         "additionalProperties": false,
+         "properties": {
+          "back_file_id": {
+           "type": "string"
+          },
+          "country": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "description": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "expiration_date": {
+           "format": "date",
+           "type": "string"
+          },
+          "file_id": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "country",
+          "description",
+          "file_id"
+         ],
+         "type": "object"
+        },
+        "passport": {
+         "additionalProperties": false,
+         "properties": {
+          "country": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "expiration_date": {
+           "format": "date",
+           "type": "string"
+          },
+          "file_id": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "file_id",
+          "expiration_date",
+          "country"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "method",
+        "number"
+       ],
+       "type": "object"
+      },
+      "name": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "name",
+      "date_of_birth",
+      "address",
+      "identification"
+     ],
+     "type": "object"
+    },
+    "risk_rating": {
+     "additionalProperties": false,
+     "properties": {
+      "rated_at": {
+       "format": "date-time",
+       "type": "string"
+      },
+      "rating": {
+       "enum": [
+        "low",
+        "medium",
+        "high"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "rating",
+      "rated_at"
+     ],
+     "type": "object"
+    },
+    "sole_proprietorship": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": false,
+       "properties": {
+        "city": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line1": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line2": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "state": {
+         "maxLength": 2,
+         "minLength": 2,
+         "type": "string"
+        },
+        "zip": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "line1",
+        "city",
+        "state",
+        "zip"
+       ],
+       "type": "object"
+      },
+      "doing_business_as_name": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "email": {
+       "format": "email",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "industry_code": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "sole_proprietor": {
+       "additionalProperties": false,
+       "properties": {
+        "address": {
+         "additionalProperties": false,
+         "properties": {
+          "city": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "country": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "line1": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "line2": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "state": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "zip": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "line1",
+          "city",
+          "country"
+         ],
+         "type": "object"
+        },
+        "date_of_birth": {
+         "format": "date",
+         "type": "string"
+        },
+        "identification": {
+         "additionalProperties": false,
+         "properties": {
+          "method": {
+           "enum": [
+            "social_security_number",
+            "individual_taxpayer_identification_number"
+           ],
+           "type": "string"
+          },
+          "number": {
+           "maxLength": 200,
+           "minLength": 4,
+           "type": "string"
+          }
+         },
+         "required": [
+          "method",
+          "number"
+         ],
+         "type": "object"
+        },
+        "name": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "date_of_birth",
+        "address",
+        "identification"
+       ],
+       "type": "object"
+      },
+      "tax_identifier": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "website": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "sole_proprietor",
+      "address"
+     ],
+     "type": "object"
+    },
+    "structure": {
+     "enum": [
+      "corporation",
+      "natural_person",
+      "joint",
+      "trust",
+      "government_authority",
+      "sole_proprietorship"
+     ],
+     "type": "string"
+    },
+    "supplemental_documents": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "file_id": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "file_id"
+      ],
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "terms_agreements": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "agreed_at": {
+        "format": "date-time",
+        "type": "string"
+       },
+       "ip_address": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       "terms_url": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       }
+      },
+      "required": [
+       "terms_url",
+       "ip_address",
+       "agreed_at"
+      ],
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "third_party_verification": {
+     "additionalProperties": false,
+     "properties": {
+      "reference": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "vendor": {
+       "enum": [
+        "alloy",
+        "middesk",
+        "oscilar",
+        "persona",
+        "taktile"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "reference",
+      "vendor"
+     ],
+     "type": "object"
+    },
+    "trust": {
+     "additionalProperties": false,
+     "properties": {
+      "address": {
+       "additionalProperties": false,
+       "properties": {
+        "city": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "country": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line1": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "line2": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "state": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "zip": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "line1",
+        "city",
+        "country"
+       ],
+       "type": "object"
+      },
+      "category": {
+       "enum": [
+        "revocable",
+        "irrevocable"
+       ],
+       "type": "string"
+      },
+      "formation_document_file_id": {
+       "type": "string"
+      },
+      "formation_state": {
+       "maxLength": 2,
+       "minLength": 1,
+       "type": "string"
+      },
+      "grantor": {
+       "additionalProperties": false,
+       "properties": {
+        "address": {
+         "additionalProperties": false,
+         "properties": {
+          "city": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "country": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "line1": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "line2": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "state": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "zip": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          }
+         },
+         "required": [
+          "line1",
+          "city",
+          "country"
+         ],
+         "type": "object"
+        },
+        "confirmed_no_us_tax_id": {
+         "type": "boolean"
+        },
+        "date_of_birth": {
+         "format": "date",
+         "type": "string"
+        },
+        "identification": {
+         "additionalProperties": true,
+         "properties": {
+          "drivers_license": {
+           "additionalProperties": false,
+           "properties": {
+            "back_file_id": {
+             "type": "string"
+            },
+            "expiration_date": {
+             "format": "date",
+             "type": "string"
+            },
+            "file_id": {
+             "type": "string"
+            },
+            "state": {
+             "maxLength": 2,
+             "minLength": 2,
+             "type": "string"
+            }
+           },
+           "required": [
+            "file_id",
+            "expiration_date",
+            "state"
+           ],
+           "type": "object"
+          },
+          "method": {
+           "enum": [
+            "social_security_number",
+            "individual_taxpayer_identification_number",
+            "passport",
+            "drivers_license",
+            "other"
+           ],
+           "type": "string"
+          },
+          "number": {
+           "maxLength": 200,
+           "minLength": 4,
+           "type": "string"
+          },
+          "other": {
+           "additionalProperties": false,
+           "properties": {
+            "back_file_id": {
+             "type": "string"
+            },
+            "country": {
+             "maxLength": 200,
+             "minLength": 1,
+             "type": "string"
+            },
+            "description": {
+             "maxLength": 200,
+             "minLength": 1,
+             "type": "string"
+            },
+            "expiration_date": {
+             "format": "date",
+             "type": "string"
+            },
+            "file_id": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "country",
+            "description",
+            "file_id"
+           ],
+           "type": "object"
+          },
+          "passport": {
+           "additionalProperties": false,
+           "properties": {
+            "country": {
+             "maxLength": 200,
+             "minLength": 1,
+             "type": "string"
+            },
+            "expiration_date": {
+             "format": "date",
+             "type": "string"
+            },
+            "file_id": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "file_id",
+            "expiration_date",
+            "country"
+           ],
+           "type": "object"
+          }
+         },
+         "required": [
+          "method",
+          "number"
+         ],
+         "type": "object"
+        },
+        "name": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "date_of_birth",
+        "address",
+        "identification"
+       ],
+       "type": "object"
+      },
+      "name": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "tax_identifier": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "trustees": {
+       "items": {
+        "additionalProperties": false,
+        "properties": {
+         "individual": {
+          "additionalProperties": false,
+          "properties": {
+           "address": {
+            "additionalProperties": false,
+            "properties": {
+             "city": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "country": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "line1": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "line2": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "state": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             },
+             "zip": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+             }
+            },
+            "required": [
+             "line1",
+             "city",
+             "country"
+            ],
+            "type": "object"
+           },
+           "confirmed_no_us_tax_id": {
+            "type": "boolean"
+           },
+           "date_of_birth": {
+            "format": "date",
+            "type": "string"
+           },
+           "identification": {
+            "additionalProperties": true,
+            "properties": {
+             "drivers_license": {
+              "additionalProperties": false,
+              "properties": {
+               "back_file_id": {
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               },
+               "state": {
+                "maxLength": 2,
+                "minLength": 2,
+                "type": "string"
+               }
+              },
+              "required": [
+               "file_id",
+               "expiration_date",
+               "state"
+              ],
+              "type": "object"
+             },
+             "method": {
+              "enum": [
+               "social_security_number",
+               "individual_taxpayer_identification_number",
+               "passport",
+               "drivers_license",
+               "other"
+              ],
+              "type": "string"
+             },
+             "number": {
+              "maxLength": 200,
+              "minLength": 4,
+              "type": "string"
+             },
+             "other": {
+              "additionalProperties": false,
+              "properties": {
+               "back_file_id": {
+                "type": "string"
+               },
+               "country": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "description": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "country",
+               "description",
+               "file_id"
+              ],
+              "type": "object"
+             },
+             "passport": {
+              "additionalProperties": false,
+              "properties": {
+               "country": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+               },
+               "expiration_date": {
+                "format": "date",
+                "type": "string"
+               },
+               "file_id": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "file_id",
+               "expiration_date",
+               "country"
+              ],
+              "type": "object"
+             }
+            },
+            "required": [
+             "method",
+             "number"
+            ],
+            "type": "object"
+           },
+           "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "name",
+           "date_of_birth",
+           "address",
+           "identification"
+          ],
+          "type": "object"
+         },
+         "structure": {
+          "enum": [
+           "individual"
+          ],
+          "type": "string"
+         }
+        },
+        "required": [
+         "structure"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      }
+     },
+     "required": [
+      "name",
+      "category",
+      "address",
+      "trustees"
+     ],
+     "type": "object"
+    }
+   },
+   "required": [
+    "structure"
+   ],
+   "type": "object"
+  },
+  "create_an_external_account_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_holder": {
+     "enum": [
+      "business",
+      "individual",
+      "unknown"
+     ],
+     "type": "string"
+    },
+    "account_number": {
+     "maxLength": 17,
+     "minLength": 1,
+     "pattern": "^[a-zA-Z0-9]*$",
+     "type": "string"
+    },
+    "description": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "funding": {
+     "enum": [
+      "checking",
+      "savings",
+      "general_ledger",
+      "other"
+     ],
+     "type": "string"
+    },
+    "routing_number": {
+     "maxLength": 9,
+     "minLength": 9,
+     "pattern": "^[0-9]*$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "routing_number",
+    "account_number",
+    "description"
+   ],
+   "type": "object"
+  },
+  "reverse_an_inbound_wire_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "enum": [
+      "duplicate",
+      "creditor_request",
+      "transaction_forbidden"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "reason"
+   ],
+   "type": "object"
+  },
+  "sandbox_complete_a_real_time_payments_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "rejection": {
+     "additionalProperties": false,
+     "properties": {
+      "reject_reason_code": {
+       "enum": [
+        "account_closed",
+        "account_blocked",
+        "invalid_creditor_account_type",
+        "invalid_creditor_account_number",
+        "invalid_creditor_financial_institution_identifier",
+        "end_customer_deceased",
+        "narrative",
+        "transaction_forbidden",
+        "transaction_type_not_supported",
+        "unexpected_amount",
+        "amount_exceeds_bank_limits",
+        "invalid_creditor_address",
+        "unknown_end_customer",
+        "invalid_debtor_address",
+        "timeout",
+        "unsupported_message_for_recipient",
+        "recipient_connection_not_available",
+        "real_time_payments_suspended",
+        "instructed_agent_signed_off",
+        "processing_error",
+        "other"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "reject_reason_code"
+     ],
+     "type": "object"
+    }
+   },
+   "type": "object"
+  },
+  "sandbox_create_an_inbound_ach_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "account_number_id": {
+     "type": "string"
+    },
+    "addenda": {
+     "additionalProperties": false,
+     "properties": {
+      "category": {
+       "enum": [
+        "freeform"
+       ],
+       "type": "string"
+      },
+      "freeform": {
+       "additionalProperties": false,
+       "properties": {
+        "entries": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "payment_related_information": {
+            "maxLength": 80,
+            "minLength": 1,
+            "pattern": "^[ -~]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "payment_related_information"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "entries"
+       ],
+       "type": "object"
+      }
+     },
+     "required": [
+      "category"
+     ],
+     "type": "object"
+    },
+    "amount": {
+     "type": "integer"
+    },
+    "company_descriptive_date": {
+     "maxLength": 6,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_discretionary_data": {
+     "maxLength": 20,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_entry_description": {
+     "maxLength": 10,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_id": {
+     "maxLength": 15,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "company_name": {
+     "maxLength": 16,
+     "minLength": 1,
+     "pattern": "^[ -~]*$",
+     "type": "string"
+    },
+    "receiver_id_number": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "receiver_name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "resolve_at": {
+     "format": "date-time",
+     "type": "string"
+    },
+    "standard_entry_class_code": {
+     "enum": [
+      "corporate_credit_or_debit",
+      "corporate_trade_exchange",
+      "prearranged_payments_and_deposit",
+      "internet_initiated",
+      "point_of_sale",
+      "telephone_initiated",
+      "customer_initiated",
+      "accounts_receivable",
+      "machine_transfer",
+      "shared_network_transaction",
+      "represented_check",
+      "back_office_conversion",
+      "point_of_purchase",
+      "check_truncation",
+      "destroyed_check",
+      "international_ach_transaction"
+     ],
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_number_id",
+    "amount"
+   ],
+   "type": "object"
+  },
+  "sandbox_create_an_inbound_real_time_payments_transfer_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "account_number_id": {
+     "type": "string"
+    },
+    "amount": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "debtor_account_number": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_routing_number": {
+     "maxLength": 9,
+     "minLength": 9,
+     "type": "string"
+    },
+    "request_for_payment_id": {
+     "type": "string"
+    },
+    "unstructured_remittance_information": {
+     "maxLength": 140,
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_number_id",
+    "amount"
+   ],
+   "type": "object"
+  },
+  "sandbox_create_an_inbound_wire_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "account_number_id": {
+     "type": "string"
+    },
+    "amount": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "creditor_address_line1": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "creditor_address_line2": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "creditor_address_line3": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "creditor_name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_address_line1": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_address_line2": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_address_line3": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "debtor_name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "end_to_end_identification": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "instructing_agent_routing_number": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "instruction_identification": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "purpose": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "unique_end_to_end_transaction_reference": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "unstructured_remittance_information": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "wire_drawdown_request_id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "account_number_id",
+    "amount"
+   ],
+   "type": "object"
+  },
+  "sandbox_return_an_ach_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "addenda_information": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "enum": [
+      "insufficient_fund",
+      "no_account",
+      "account_closed",
+      "invalid_account_number_structure",
+      "account_frozen_entry_returned_per_ofac_instruction",
+      "credit_entry_refused_by_receiver",
+      "unauthorized_debit_to_consumer_account_using_corporate_sec_code",
+      "corporate_customer_advised_not_authorized",
+      "payment_stopped",
+      "non_transaction_account",
+      "uncollected_funds",
+      "routing_number_check_digit_error",
+      "customer_advised_unauthorized_improper_ineligible_or_incomplete",
+      "amount_field_error",
+      "authorization_revoked_by_customer",
+      "invalid_ach_routing_number",
+      "file_record_edit_criteria",
+      "enr_invalid_individual_name",
+      "returned_per_odfi_request",
+      "limited_participation_dfi",
+      "incorrectly_coded_outbound_international_payment",
+      "account_sold_to_another_dfi",
+      "addenda_error",
+      "beneficiary_or_account_holder_deceased",
+      "customer_advised_not_within_authorization_terms",
+      "corrected_return",
+      "duplicate_entry",
+      "duplicate_return",
+      "enr_duplicate_enrollment",
+      "enr_invalid_dfi_account_number",
+      "enr_invalid_individual_id_number",
+      "enr_invalid_representative_payee_indicator",
+      "enr_invalid_transaction_code",
+      "enr_return_of_enr_entry",
+      "enr_routing_number_check_digit_error",
+      "entry_not_processed_by_gateway",
+      "field_error",
+      "foreign_receiving_dfi_unable_to_settle",
+      "iat_entry_coding_error",
+      "improper_effective_entry_date",
+      "improper_source_document_source_document_presented",
+      "invalid_company_id",
+      "invalid_foreign_receiving_dfi_identification",
+      "invalid_individual_id_number",
+      "item_and_rck_entry_presented_for_payment",
+      "item_related_to_rck_entry_is_ineligible",
+      "mandatory_field_error",
+      "misrouted_dishonored_return",
+      "misrouted_return",
+      "no_errors_found",
+      "non_acceptance_of_r62_dishonored_return",
+      "non_participant_in_iat_program",
+      "permissible_return_entry",
+      "permissible_return_entry_not_accepted",
+      "rdfi_non_settlement",
+      "rdfi_participant_in_check_truncation_program",
+      "representative_payee_deceased_or_unable_to_continue_in_that_capacity",
+      "return_not_a_duplicate",
+      "return_of_erroneous_or_reversing_debit",
+      "return_of_improper_credit_entry",
+      "return_of_improper_debit_entry",
+      "return_of_xck_entry",
+      "source_document_presented_for_payment",
+      "state_law_affecting_rck_acceptance",
+      "stop_payment_on_item_related_to_rck_entry",
+      "stop_payment_on_source_document",
+      "timely_original_return",
+      "trace_number_error",
+      "untimely_dishonored_return",
+      "untimely_return"
+     ],
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "sandbox_settle_an_ach_transfer_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "inbound_funds_hold_behavior": {
+     "enum": [
+      "release_immediately",
+      "release_on_default_schedule"
+     ],
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "update_a_card_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "authorization_controls": {
+     "additionalProperties": true,
+     "properties": {
+      "merchant_acceptor_identifier": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "identifier": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "identifier"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "identifier": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+           }
+          },
+          "required": [
+           "identifier"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "merchant_category_code": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "code": {
+            "maxLength": 4,
+            "minLength": 4,
+            "pattern": "^[0-9]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "code"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "code": {
+            "maxLength": 4,
+            "minLength": 4,
+            "pattern": "^[0-9]*$",
+            "type": "string"
+           }
+          },
+          "required": [
+           "code"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "merchant_country": {
+       "additionalProperties": false,
+       "properties": {
+        "allowed": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "country": {
+            "maxLength": 2,
+            "minLength": 2,
+            "type": "string"
+           }
+          },
+          "required": [
+           "country"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "blocked": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "country": {
+            "maxLength": 2,
+            "minLength": 2,
+            "type": "string"
+           }
+          },
+          "required": [
+           "country"
+          ],
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "type": "object"
+      },
+      "usage": {
+       "additionalProperties": false,
+       "properties": {
+        "category": {
+         "enum": [
+          "single_use",
+          "multi_use"
+         ],
+         "type": "string"
+        },
+        "multi_use": {
+         "additionalProperties": false,
+         "properties": {
+          "spending_limits": {
+           "items": {
+            "additionalProperties": false,
+            "properties": {
+             "interval": {
+              "enum": [
+               "all_time",
+               "per_transaction",
+               "per_day",
+               "per_week",
+               "per_month"
+              ],
+              "type": "string"
+             },
+             "merchant_category_codes": {
+              "items": {
+               "additionalProperties": false,
+               "properties": {
+                "code": {
+                 "maxLength": 200,
+                 "minLength": 1,
+                 "type": "string"
+                }
+               },
+               "required": [
+                "code"
+               ],
+               "type": "object"
+              },
+              "type": "array"
+             },
+             "settlement_amount": {
+              "minimum": 0,
+              "type": "integer"
+             }
+            },
+            "required": [
+             "interval",
+             "settlement_amount"
+            ],
+            "type": "object"
+           },
+           "type": "array"
+          }
+         },
+         "type": "object"
+        },
+        "single_use": {
+         "additionalProperties": false,
+         "properties": {
+          "settlement_amount": {
+           "additionalProperties": false,
+           "properties": {
+            "comparison": {
+             "enum": [
+              "equals",
+              "less_than_or_equals"
+             ],
+             "type": "string"
+            },
+            "value": {
+             "minimum": 0,
+             "type": "integer"
+            }
+           },
+           "required": [
+            "value",
+            "comparison"
+           ],
+           "type": "object"
+          }
+         },
+         "required": [
+          "settlement_amount"
+         ],
+         "type": "object"
+        }
+       },
+       "required": [
+        "category"
+       ],
+       "type": "object"
+      }
+     },
+     "type": "object"
+    },
+    "billing_address": {
+     "additionalProperties": false,
+     "properties": {
+      "city": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "line1": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "line2": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "postal_code": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "state": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "required": [
+      "line1",
+      "city",
+      "state",
+      "postal_code"
+     ],
+     "type": "object"
+    },
+    "description": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "digital_wallet": {
+     "additionalProperties": false,
+     "properties": {
+      "digital_card_profile_id": {
+       "type": "string"
+      },
+      "email": {
+       "format": "email",
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "phone": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "entity_id": {
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "active",
+      "disabled",
+      "canceled"
+     ],
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "update_an_account_number_parameters": {
+   "additionalProperties": false,
+   "properties": {
+    "inbound_ach": {
+     "additionalProperties": false,
+     "properties": {
+      "debit_status": {
+       "enum": [
+        "allowed",
+        "blocked"
+       ],
+       "type": "string"
+      }
+     },
+     "type": "object"
+    },
+    "inbound_checks": {
+     "additionalProperties": false,
+     "properties": {
+      "status": {
+       "enum": [
+        "allowed",
+        "check_transfers_only"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "status"
+     ],
+     "type": "object"
+    },
+    "name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    },
+    "status": {
+     "enum": [
+      "active",
+      "disabled",
+      "canceled"
+     ],
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "update_an_account_parameters": {
+   "additionalProperties": true,
+   "properties": {
+    "loan": {
+     "additionalProperties": false,
+     "properties": {
+      "credit_limit": {
+       "minimum": 0,
+       "type": "integer"
+      }
+     },
+     "required": [
+      "credit_limit"
+     ],
+     "type": "object"
+    },
+    "name": {
+     "maxLength": 200,
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "type": "object"
+  }
+ },
+ "source": "https://increase.com/openapi.json",
+ "sources": {
+  "pending_transaction": {
+   "account_transfer_instruction": {
+    "amount": 100,
+    "currency": "USD",
+    "transfer_id": "account_transfer_7k9qe1ysdgqztnt63l7n"
+   },
+   "ach_transfer_instruction": {
+    "amount": 100,
+    "transfer_id": "ach_transfer_uoxatyh3lt5evrsdvo7q"
+   },
+   "blockchain_offramp_transfer": {
+    "amount": 10000,
+    "created_at": "2020-01-31T23:59:59Z",
+    "destination_account_id": "account_in71c4amph0vgo2qllky",
+    "id": "blockchain_offramp_transfer_sqd2x3ti6u2sy91v696m",
+    "initiating_transaction_hash": "0xcd7c2ab9e2075a3be3740c3a1f6e6e2c112e37d6b3f4a15e9e3e5a93b82c2c0a",
+    "source_blockchain_address_id": "blockchain_address_tijjpqp9t5d358ehydqi",
+    "status": "settled",
+    "token": "usdc",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "type": "blockchain_offramp_transfer"
+   },
+   "blockchain_onramp_transfer_instruction": {
+    "amount": 10000,
+    "destination_blockchain_address": "0x304a554a310C7e546dfe434669C62820b7D83490",
+    "transfer_id": "blockchain_onramp_transfer_sg8nzy569rk0dnfk28bv"
+   },
+   "card_authorization": {
+    "actioner": "increase",
+    "additional_amounts": {
+     "clinic": null,
+     "dental": null,
+     "original": null,
+     "prescription": null,
+     "surcharge": {
+      "amount": 10,
+      "currency": "USD"
+     },
+     "total_cumulative": null,
+     "total_healthcare": null,
+     "transit": null,
+     "unknown": null,
+     "vision": null
+    },
+    "amount": 100,
+    "card_payment_id": "card_payment_nd3k2kacrqjli8482ave",
+    "currency": "USD",
+    "digital_wallet_token_id": null,
+    "direction": "settlement",
+    "expires_at": "2020-01-31T23:59:59Z",
+    "healthcare": null,
+    "id": "card_authorization_6iqxap6ivd0fo5eu3i8x",
+    "merchant_acceptor_id": "5665270011000168",
+    "merchant_category_code": "5734",
+    "merchant_city": "New York",
+    "merchant_country": "US",
+    "merchant_descriptor": "AMAZON.COM",
+    "merchant_postal_code": "10045",
+    "merchant_state": "NY",
+    "network_details": {
+     "category": "visa",
+     "pulse": null,
+     "visa": {
+      "electronic_commerce_indicator": "secure_electronic_commerce",
+      "point_of_service_entry_mode": "manual",
+      "stand_in_processing_reason": null,
+      "terminal_entry_capability": "magnetic_stripe"
+     }
+    },
+    "network_identifiers": {
+     "authorization_identification_response": null,
+     "retrieval_reference_number": "785867080153",
+     "trace_number": "487941",
+     "transaction_id": "627199945183184"
+    },
+    "network_risk_score": 10,
+    "original_card_payment_id": null,
+    "pending_transaction_id": null,
+    "physical_card_id": null,
+    "presentment_amount": 100,
+    "presentment_currency": "USD",
+    "processing_category": "purchase",
+    "real_time_decision_id": null,
+    "scheme_fees": [
+     {
+      "amount": "0.137465",
+      "created_at": "2020-01-31T23:59:59Z",
+      "currency": "USD",
+      "fee_type": "visa_corporate_acceptance_fee",
+      "fixed_component": null,
+      "variable_rate": "0.0002"
+     }
+    ],
+    "terminal_id": "RCN5VNXS",
+    "type": "card_authorization",
+    "verification": {
+     "card_verification_code": {
+      "result": "match"
+     },
+     "cardholder_address": {
+      "actual_line1": "33 Liberty Street",
+      "actual_postal_code": "94131",
+      "provided_line1": "33 Liberty Street",
+      "provided_postal_code": "94132",
+      "result": "postal_code_no_match_address_match"
+     },
+     "cardholder_name": null
+    }
+   },
+   "card_push_transfer_instruction": {
+    "amount": 100,
+    "transfer_id": "outbound_card_push_transfer_e0z9rdpamraczh4tvwye"
+   },
+   "check_deposit_instruction": {
+    "amount": 100,
+    "back_image_file_id": "file_26khfk98mzfz90a11oqx",
+    "check_deposit_id": "check_deposit_f06n9gpg7sxn8t19lfc1",
+    "currency": "USD",
+    "front_image_file_id": "file_makxrc67oh9l6sg7w9yc"
+   },
+   "check_transfer_instruction": {
+    "amount": 100,
+    "currency": "USD",
+    "transfer_id": "check_transfer_30b43acfu9vw8fyc4f5"
+   },
+   "fednow_transfer_instruction": {
+    "transfer_id": "fednow_transfer_4i0mptrdu1mueg1196bg"
+   },
+   "inbound_funds_hold": {
+    "amount": 100,
+    "automatically_releases_at": "2020-01-31T23:59:59Z",
+    "created_at": "2020-01-31T23:59:59Z",
+    "currency": "USD",
+    "held_transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "pending_transaction_id": "pending_transaction_k1sfetcau2qbvjbzgju4",
+    "released_at": null,
+    "status": "held",
+    "type": "inbound_funds_hold"
+   },
+   "inbound_wire_transfer_reversal": {
+    "inbound_wire_transfer_id": "inbound_wire_transfer_f228m6bmhtcxjco9pwp0"
+   },
+   "real_time_payments_transfer_instruction": {
+    "amount": 100,
+    "transfer_id": "real_time_payments_transfer_iyuhl5kdn7ssmup83mvq"
+   },
+   "sepa_instant_transfer_instruction": {
+    "amount": 4200,
+    "currency": "EUR"
+   },
+   "swift_transfer_instruction": {
+    "transfer_id": "swift_transfer_29h21xkng03788zwd3fh"
+   },
+   "uk_faster_payment_system_transfer_instruction": {
+    "amount": 12500,
+    "currency": "GBP"
+   },
+   "wire_transfer_instruction": {
+    "account_number": "987654321",
+    "amount": 100,
+    "message_to_recipient": "HELLO",
+    "routing_number": "101050001",
+    "transfer_id": "wire_transfer_5akynk7dqsq25qwk9q2u"
+   }
+  },
+  "transaction": {
+   "account_revenue_payment": {
+    "accrued_on_account_id": "account_in71c4amph0vgo2qllky",
+    "period_end": "2025-06-30T23:59:59+00:00",
+    "period_start": "2025-06-01T00:00:00+00:00"
+   },
+   "account_transfer_intention": {
+    "amount": 100,
+    "currency": "USD",
+    "description": "INVOICE 2468",
+    "destination_account_id": "account_uf16sut2ct5bevmq3eh",
+    "source_account_id": "account_in71c4amph0vgo2qllky",
+    "transfer_id": "account_transfer_7k9qe1ysdgqztnt63l7n"
+   },
+   "ach_transfer_intention": {
+    "account_number": "987654321",
+    "amount": 100,
+    "routing_number": "101050001",
+    "statement_descriptor": "INVOICE 2468",
+    "transfer_id": "account_transfer_7k9qe1ysdgqztnt63l7n"
+   },
+   "ach_transfer_rejection": {
+    "transfer_id": "account_transfer_7k9qe1ysdgqztnt63l7n"
+   },
+   "blockchain_offramp_transfer_settlement": {
+    "source_blockchain_address_id": "blockchain_address_tijjpqp9t5d358ehydqi",
+    "transfer_id": "blockchain_offramp_transfer_sqd2x3ti6u2sy91v696m"
+   },
+   "blockchain_onramp_transfer_intention": {
+    "destination_blockchain_address": "0xaabbccdd",
+    "transfer_id": "blockchain_onramp_transfer_sg8nzy569rk0dnfk28bv"
+   },
+   "card_dispute_acceptance": {
+    "accepted_at": "2020-01-31T23:59:59Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "card_dispute_financial": {
+    "amount": 1000,
+    "network": "visa",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "visa": {
+     "event_type": "chargeback_submitted"
+    }
+   },
+   "card_dispute_loss": {
+    "explanation": "The card dispute was lost.",
+    "lost_at": "2020-01-31T23:59:59Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "card_financial": {
+    "actioner": "increase",
+    "additional_amounts": {
+     "clinic": null,
+     "dental": null,
+     "original": null,
+     "prescription": null,
+     "surcharge": {
+      "amount": 10,
+      "currency": "USD"
+     },
+     "total_cumulative": null,
+     "total_healthcare": null,
+     "transit": null,
+     "unknown": null,
+     "vision": null
+    },
+    "amount": 100,
+    "card_payment_id": "card_payment_nd3k2kacrqjli8482ave",
+    "currency": "USD",
+    "digital_wallet_token_id": null,
+    "direction": "settlement",
+    "id": "card_financial_di5b98i72ppomo268zfk",
+    "merchant_acceptor_id": "5665270011000168",
+    "merchant_category_code": "5734",
+    "merchant_city": "New York",
+    "merchant_country": "US",
+    "merchant_descriptor": "AMAZON.COM",
+    "merchant_postal_code": "10045",
+    "merchant_state": "NY",
+    "network_details": {
+     "category": "visa",
+     "pulse": null,
+     "visa": {
+      "electronic_commerce_indicator": "secure_electronic_commerce",
+      "point_of_service_entry_mode": "manual",
+      "stand_in_processing_reason": null,
+      "terminal_entry_capability": "magnetic_stripe"
+     }
+    },
+    "network_identifiers": {
+     "authorization_identification_response": null,
+     "retrieval_reference_number": "785867080153",
+     "trace_number": "487941",
+     "transaction_id": "627199945183184"
+    },
+    "network_risk_score": 10,
+    "physical_card_id": null,
+    "presentment_amount": 100,
+    "presentment_currency": "USD",
+    "processing_category": "purchase",
+    "real_time_decision_id": null,
+    "scheme_fees": [
+     {
+      "amount": "0.137465",
+      "created_at": "2020-01-31T23:59:59Z",
+      "currency": "USD",
+      "fee_type": "visa_corporate_acceptance_fee",
+      "fixed_component": null,
+      "variable_rate": "0.0002"
+     }
+    ],
+    "terminal_id": "RCN5VNXS",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "type": "card_financial",
+    "verification": {
+     "card_verification_code": {
+      "result": "match"
+     },
+     "cardholder_address": {
+      "actual_line1": "33 Liberty Street",
+      "actual_postal_code": "94131",
+      "provided_line1": "33 Liberty Street",
+      "provided_postal_code": "94132",
+      "result": "postal_code_no_match_address_match"
+     },
+     "cardholder_name": null
+    }
+   },
+   "card_push_transfer_acceptance": {
+    "settlement_amount": 100,
+    "transfer_id": "outbound_card_push_transfer_e0z9rdpamraczh4tvwye"
+   },
+   "card_refund": {
+    "amount": 100,
+    "card_payment_id": "card_payment_nd3k2kacrqjli8482ave",
+    "cashback": null,
+    "currency": "USD",
+    "id": "card_refund_imgc2xwplh6t4r3gn16e",
+    "interchange": {
+     "amount": "0.137465",
+     "code": "271",
+     "currency": "USD"
+    },
+    "merchant_acceptor_id": "5665270011000168",
+    "merchant_category_code": "5734",
+    "merchant_city": "New York",
+    "merchant_country": "US",
+    "merchant_name": "AMAZON.COM",
+    "merchant_postal_code": "10045",
+    "merchant_state": "NY",
+    "network": "visa",
+    "network_identifiers": {
+     "acquirer_business_id": "69650702",
+     "acquirer_reference_number": "83163715445437604865089",
+     "authorization_identification_response": "ABC123",
+     "transaction_id": "627199945183184"
+    },
+    "presentment_amount": 100,
+    "presentment_currency": "USD",
+    "purchase_details": {
+     "car_rental": null,
+     "customer_reference_identifier": "51201",
+     "fleet": null,
+     "local_tax_amount": null,
+     "local_tax_currency": "usd",
+     "lodging": {
+      "check_in_date": "2023-07-20",
+      "daily_room_rate_amount": 1000,
+      "daily_room_rate_currency": "usd",
+      "extra_charges": "restaurant",
+      "folio_cash_advances_amount": 0,
+      "folio_cash_advances_currency": "usd",
+      "food_beverage_charges_amount": 0,
+      "food_beverage_charges_currency": "usd",
+      "no_show_indicator": "no_show",
+      "prepaid_expenses_amount": 0,
+      "prepaid_expenses_currency": "usd",
+      "room_nights": 1,
+      "total_room_tax_amount": 100,
+      "total_room_tax_currency": "usd",
+      "total_tax_amount": 100,
+      "total_tax_currency": "usd"
+     },
+     "national_tax_amount": null,
+     "national_tax_currency": "usd",
+     "purchase_identifier": "10203",
+     "purchase_identifier_format": "order_number",
+     "travel": null
+    },
+    "scheme_fees": [
+     {
+      "amount": "0.137465",
+      "created_at": "2020-01-31T23:59:59Z",
+      "currency": "USD",
+      "fee_type": "visa_corporate_acceptance_fee",
+      "fixed_component": null,
+      "variable_rate": "0.0002"
+     }
+    ],
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "type": "card_refund"
+   },
+   "card_revenue_payment": {
+    "amount": 100,
+    "currency": "USD",
+    "period_end": "2025-06-30T23:59:59+00:00",
+    "period_start": "2025-06-01T00:00:00+00:00",
+    "transacted_on_account_id": "account_in71c4amph0vgo2qllky"
+   },
+   "card_settlement": {
+    "amount": 100,
+    "card_authorization": null,
+    "card_payment_id": "card_payment_nd3k2kacrqjli8482ave",
+    "cashback": null,
+    "currency": "USD",
+    "id": "card_settlement_khv5kfeu0vndj291omg6",
+    "interchange": {
+     "amount": "0.137465",
+     "code": "271",
+     "currency": "USD"
+    },
+    "merchant_acceptor_id": "5665270011000168",
+    "merchant_category_code": "5734",
+    "merchant_city": "New York",
+    "merchant_country": "US",
+    "merchant_name": "AMAZON.COM",
+    "merchant_postal_code": "10045",
+    "merchant_state": "NY",
+    "network": "visa",
+    "network_identifiers": {
+     "acquirer_business_id": "69650702",
+     "acquirer_reference_number": "83163715445437604865089",
+     "authorization_identification_response": "ABC123",
+     "transaction_id": "627199945183184"
+    },
+    "pending_transaction_id": null,
+    "presentment_amount": 100,
+    "presentment_currency": "USD",
+    "purchase_details": {
+     "car_rental": null,
+     "customer_reference_identifier": "51201",
+     "fleet": null,
+     "local_tax_amount": null,
+     "local_tax_currency": "usd",
+     "lodging": {
+      "check_in_date": "2023-07-20",
+      "daily_room_rate_amount": 1000,
+      "daily_room_rate_currency": "usd",
+      "extra_charges": "restaurant",
+      "folio_cash_advances_amount": 0,
+      "folio_cash_advances_currency": "usd",
+      "food_beverage_charges_amount": 0,
+      "food_beverage_charges_currency": "usd",
+      "no_show_indicator": "no_show",
+      "prepaid_expenses_amount": 0,
+      "prepaid_expenses_currency": "usd",
+      "room_nights": 1,
+      "total_room_tax_amount": 100,
+      "total_room_tax_currency": "usd",
+      "total_tax_amount": 100,
+      "total_tax_currency": "usd"
+     },
+     "national_tax_amount": null,
+     "national_tax_currency": "usd",
+     "purchase_identifier": "10203",
+     "purchase_identifier_format": "order_number",
+     "travel": null
+    },
+    "scheme_fees": [
+     {
+      "amount": "0.137465",
+      "created_at": "2020-01-31T23:59:59Z",
+      "currency": "USD",
+      "fee_type": "visa_corporate_acceptance_fee",
+      "fixed_component": null,
+      "variable_rate": "0.0002"
+     }
+    ],
+    "surcharge": null,
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "type": "card_settlement"
+   },
+   "cashback_payment": {
+    "accrued_on_card_id": "card_oubs0hwk5rn6knuecxg2",
+    "amount": 100,
+    "currency": "USD",
+    "period_end": "2025-06-30T23:59:59+00:00",
+    "period_start": "2025-06-01T00:00:00+00:00"
+   },
+   "check_deposit_acceptance": {
+    "account_number": "987654321",
+    "amount": 1000,
+    "auxiliary_on_us": "101",
+    "check_deposit_id": "check_deposit_f06n9gpg7sxn8t19lfc1",
+    "currency": "USD",
+    "routing_number": "101050001",
+    "serial_number": null
+   },
+   "check_deposit_return": {
+    "amount": 100,
+    "check_deposit_id": "check_deposit_f06n9gpg7sxn8t19lfc1",
+    "currency": "USD",
+    "return_reason": "insufficient_funds",
+    "returned_at": "2020-01-31T23:59:59Z",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi"
+   },
+   "check_transfer_deposit": {
+    "back_image_file_id": "file_makxrc67oh9l6sg7w9yc",
+    "bank_of_first_deposit_routing_number": null,
+    "deposited_at": "2020-01-31T23:59:59Z",
+    "front_image_file_id": "file_makxrc67oh9l6sg7w9yc",
+    "inbound_check_deposit_id": "inbound_check_deposit_zoshvqybq0cjjm31mra",
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "transfer_id": "check_transfer_30b43acfu9vw8fyc4f5",
+    "type": "check_transfer_deposit"
+   },
+   "fednow_transfer_acknowledgement": {
+    "transfer_id": "fednow_transfer_4i0mptrdu1mueg1196bg"
+   },
+   "fednow_transfer_return": {
+    "amount": 100,
+    "return_reason_additional_information": null,
+    "return_reason_code": "unable_to_apply",
+    "transfer_id": "fednow_transfer_4i0mptrdu1mueg1196bg"
+   },
+   "fee_payment": {
+    "amount": 100,
+    "currency": "USD",
+    "fee_period_start": "2023-05-01",
+    "program_id": "program_i2v2os4mwza1oetokh9i"
+   },
+   "inbound_ach_transfer": {
+    "addenda": null,
+    "amount": 100,
+    "originator_company_descriptive_date": null,
+    "originator_company_discretionary_data": null,
+    "originator_company_entry_description": "RESERVE",
+    "originator_company_id": "0987654321",
+    "originator_company_name": "BIG BANK",
+    "receiver_id_number": "12345678900",
+    "receiver_name": "IAN CREASE",
+    "trace_number": "021000038461022",
+    "transfer_id": "inbound_ach_transfer_tdrwqr3fq9gnnq49odev"
+   },
+   "inbound_ach_transfer_return_intention": {
+    "inbound_ach_transfer_id": "inbound_ach_transfer_tdrwqr3fq9gnnq49odev"
+   },
+   "inbound_check_adjustment": {
+    "adjusted_transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "amount": 1750,
+    "reason": "late_return"
+   },
+   "inbound_check_deposit_return_intention": {
+    "inbound_check_deposit_id": "inbound_check_deposit_zoshvqybq0cjjm31mra",
+    "transfer_id": "check_transfer_30b43acfu9vw8fyc4f5"
+   },
+   "inbound_fednow_transfer_confirmation": {
+    "transfer_id": "inbound_fednow_transfer_ctxxbc07oh5ke5w1hk20"
+   },
+   "inbound_real_time_payments_transfer_confirmation": {
+    "amount": 100,
+    "creditor_name": "Ian Crease",
+    "currency": "USD",
+    "debtor_account_number": "987654321",
+    "debtor_name": "National Phonograph Company",
+    "debtor_routing_number": "101050001",
+    "transaction_identification": "20220501234567891T1BSLZO01745013025",
+    "transfer_id": "inbound_real_time_payments_transfer_63hlz498vcxg644hcrzr",
+    "unstructured_remittance_information": "Invoice 29582"
+   },
+   "inbound_wire_reversal": {
+    "amount": 12345,
+    "created_at": "2020-01-31T23:59:59Z",
+    "debtor_routing_number": "101050001",
+    "description": "Inbound wire reversal 2022021100335128",
+    "input_cycle_date": "2022-02-11",
+    "input_message_accountability_data": "20220211B6B7HU2R011023",
+    "input_sequence_number": "11023",
+    "input_source": "B6B7HU2R",
+    "instruction_identification": null,
+    "return_reason_additional_information": null,
+    "return_reason_code": null,
+    "return_reason_code_description": null,
+    "transaction_id": "transaction_uyrp7fld2ium70oa7oi",
+    "wire_transfer_id": "wire_transfer_5akynk7dqsq25qwk9q2u"
+   },
+   "inbound_wire_transfer": {
+    "amount": 100,
+    "creditor_address_line1": null,
+    "creditor_address_line2": null,
+    "creditor_address_line3": null,
+    "creditor_name": null,
+    "debtor_address_line1": null,
+    "debtor_address_line2": null,
+    "debtor_address_line3": null,
+    "debtor_name": null,
+    "description": "Inbound wire transfer",
+    "end_to_end_identification": null,
+    "input_message_accountability_data": null,
+    "instructing_agent_routing_number": null,
+    "instruction_for_creditor_agent": null,
+    "instruction_identification": null,
+    "purpose": null,
+    "transfer_id": "inbound_wire_transfer_f228m6bmhtcxjco9pwp0",
+    "unique_end_to_end_transaction_reference": null,
+    "unstructured_remittance_information": null
+   },
+   "inbound_wire_transfer_reversal": {
+    "inbound_wire_transfer_id": "inbound_wire_transfer_f228m6bmhtcxjco9pwp0"
+   },
+   "interest_payment": {
+    "accrued_on_account_id": "account_in71c4amph0vgo2qllky",
+    "amount": 100,
+    "currency": "USD",
+    "period_end": "2025-06-30T23:59:59+00:00",
+    "period_start": "2025-06-01T00:00:00+00:00"
+   },
+   "internal_source": {
+    "amount": 100,
+    "currency": "USD",
+    "reason": "sample_funds"
+   },
+   "real_time_payments_transfer_acknowledgement": {
+    "account_number": "987654321",
+    "amount": 100,
+    "routing_number": "101050001",
+    "transfer_id": "real_time_payments_transfer_iyuhl5kdn7ssmup83mvq",
+    "unstructured_remittance_information": "Invoice 29582"
+   },
+   "sample_funds": {
+    "originator": "dashboard"
+   },
+   "swift_transfer_intention": {
+    "transfer_id": "swift_transfer_29h21xkng03788zwd3fh"
+   },
+   "swift_transfer_return": {
+    "transfer_id": "swift_transfer_29h21xkng03788zwd3fh"
+   },
+   "wire_transfer_intention": {
+    "account_number": "987654321",
+    "amount": 100,
+    "message_to_recipient": "HELLO",
+    "routing_number": "101050001",
+    "transfer_id": "wire_transfer_5akynk7dqsq25qwk9q2u"
+   }
+  }
+ },
+ "version": "0.0.1"
+}

@@ -93,6 +93,9 @@ Service fakes
   localaws fragment pay <account> <dollars> [--method Wire|ACH|RTP] [--from name] [--invoice id --user party] [--tag k=v]…
       a payment arrives, as a bank integration records it (unallocated unless --invoice and --user)
   localaws fragment entry <type> [--version n] [--posted iso] key=value…   post a Fragment ledger entry
+  localaws increase [ls] | api <METHOD> <path> [json|@file]   Increase's accounts, balances, transfers
+  localaws increase arrive <account> <dollars> [--rail wire|ach|rtp] [--from name]   money arrives (an inbound transfer)
+  localaws increase fund <account> <dollars> | settle|return <ach id> | complete <rtp id> | submit <wire id>
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
   localaws replay fail <VAR> <status|off> [count]  next requests answer status (an outage)
   localaws reset [component|all]                  forget saved state
@@ -235,6 +238,8 @@ func run(configPath, command string, args []string) error {
 		return c.stripe(args)
 	case "fragment":
 		return c.fragment(args)
+	case "increase":
+		return c.increase(args)
 	case "replay":
 		return c.replay(args)
 	case "reset":

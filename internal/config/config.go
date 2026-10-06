@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
+	"github.com/semper-aviation/localaws/internal/increase"
 	"os"
 	"path"
 	"path/filepath"
@@ -202,7 +203,10 @@ type Local struct {
 	Nylas                       Nylas                       `json:"nylas"`
 	// Fragment is what the Fragment workspace holds before the code runs:
 	// users and external accounts it never creates itself.
-	Fragment fragment.Seed            `json:"fragment"`
+	Fragment fragment.Seed `json:"fragment"`
+	// Increase is what the Increase group holds before the code runs; ids
+	// may name env variables (${VAR}).
+	Increase increase.Seed            `json:"increase"`
 	Replay   map[string]ReplayService `json:"replay"`
 	// ScenarioSource is the scenarios section as written; Load fills
 	// Scenarios from it.
@@ -344,6 +348,8 @@ var ServiceFakes = map[string]ServiceFake{
 	// Fragment's token endpoint, Billing API (/billing) and Ledger API
 	// (/graphql), all hosts in one.
 	"fragment": {Mount: "/_fragment"},
+	// Increase's API (both api. and sandbox.increase.com), simulations included.
+	"increase": {Mount: "/_increase"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.

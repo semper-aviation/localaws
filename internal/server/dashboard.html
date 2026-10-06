@@ -64,7 +64,7 @@
 <nav id="tabs"></nav>
 <main id="view"></main>
 <script>
-const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Fragment', 'Replay', 'S3', 'Egress']
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Fragment', 'Increase', 'Replay', 'S3', 'Egress']
 let kind = ''
 let hsType = ''
 let tab = location.hash.slice(1) || 'Invocations'
@@ -118,7 +118,7 @@ async function refresh() {
     document.getElementById('meta').textContent =
       `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
       (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
-    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Fragment: fragmentTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Fragment: fragmentTab, Increase: increaseTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
     const html = render ? await render() : ''
     if (stale()) return
     // Rewriting unchanged markup would reload iframes and drop scroll and selection.
@@ -606,6 +606,74 @@ document.getElementById('view').addEventListener('click', async e => {
       try {
         const tx = await api('/_localaws/api/fragment/payins', { method: 'POST', body: JSON.stringify(body) })
         out.innerHTML = `<h3 class="ok">Recorded ${esc(tx.external_id)}</h3><pre>${esc(JSON.stringify(tx, null, 2))}</pre>`
+      } catch (err) {
+        out.innerHTML = `<pre class="error">${esc(err.message || String(err))}</pre>`
+      }
+    }
+  } catch (err) {
+    paused = false
+    alert(err.message || String(err))
+    refresh()
+  }
+})
+
+// --- Increase: accounts with their balances, transfers, and money arriving
+// from outside (an inbound wire, ACH or RTP to an account).
+async function increaseTab() {
+  const inc = await api('/_localaws/api/increase')
+  let html = `<p class="muted">Increase's accounts and transfers as the code sees them. Current balance is every transaction; available is current less the holds pending transfers keep.</p>
+    <div class="toolbar"><button class="act" data-incarrive>Money arrives…</button> <button class="act" data-incfund>Add funds…</button></div><div id="incBox"></div>`
+  html += '<h3>Accounts</h3>'
+  if (!list(inc.accounts).length) html += '<p class="muted">No accounts. Seed them under <code>increase</code> in localaws.json, or let the code open them.</p>'
+  else html += `<div class="wrap"><table><tr><th>Account</th><th>Name</th><th>Current</th><th>Available</th><th>Account numbers</th></tr>${list(inc.accounts).map(a => `<tr>
+    <td>${esc(a.id)}</td><td>${esc(a.name)}</td><td>${cents(a.currentBalance)}</td><td>${a.availableBalance === a.currentBalance ? cents(a.availableBalance) : `<b>${cents(a.availableBalance)}</b>`}</td>
+    <td class="muted">${list(a.accountNumbers).map(esc).join('<br>')}</td></tr>`).join('')}</table></div>`
+  html += '<h3>Transfers</h3>'
+  if (!list(inc.transfers).length) html += '<p class="muted">No transfers.</p>'
+  else html += `<div class="wrap"><table><tr><th>Created</th><th>Transfer</th><th>Status</th><th>Amount</th><th>Account</th><th>To / from</th><th></th></tr>${list(inc.transfers).map(t => `<tr>
+    <td>${esc(t.createdAt)}</td><td>${esc(t.id)}</td><td>${esc(t.status)}</td><td>${cents(t.amount)}</td><td class="muted">${esc(t.accountId)}</td><td class="muted">${esc(t.counterparty)}</td>
+    <td>${t.type === 'ach_transfer' && (t.status === 'pending_submission' || t.status === 'submitted') ? `<button class="act" data-incsim="ach_transfers/${esc(t.id)}/settle">Settle</button> <button class="act" data-incsim="ach_transfers/${esc(t.id)}/return">Return</button>` : ''}
+      ${t.type === 'wire_transfer' && t.status === 'pending_creating' ? `<button class="act" data-incsim="wire_transfers/${esc(t.id)}/submit">Submit</button>` : ''}
+      ${t.type === 'real_time_payments_transfer' && t.status === 'pending_submission' ? `<button class="act" data-incsim="real_time_payments_transfers/${esc(t.id)}/complete">Complete</button>` : ''}</td></tr>`).join('')}</table></div>`
+  return html
+}
+
+async function openIncreaseForm(kind) {
+  const inc = await api('/_localaws/api/increase')
+  paused = true
+  const accounts = list(inc.accounts).map(a => `<option value="${esc(a.id)}">${esc(a.name)} · ${esc(a.id)}</option>`).join('')
+  const field = (name, label, value = '', help = '') => `<label style="display:block;margin:10px 0 3px;font-weight:600">${esc(label)}</label>
+    <input data-incfield="${esc(name)}" value="${esc(value)}" style="width:100%;max-width:560px">${help ? `<div class="muted" style="font-size:12px">${esc(help)}</div>` : ''}`
+  document.getElementById('incBox').innerHTML = `<div class="detail" data-inckind="${kind}"><h3>${kind === 'arrive' ? 'Money arrives' : 'Add funds'}</h3>
+    <label style="display:block;margin:10px 0 3px;font-weight:600">Account</label><select data-incfield="accountId" style="width:100%;max-width:560px">${accounts}</select>
+    ${field('amount', 'Amount (USD)', '1000.00', kind === 'fund' ? 'negative takes money away' : '')}
+    ${kind === 'arrive' ? `<label style="display:block;margin:10px 0 3px;font-weight:600">Rail</label><select data-incfield="method"><option value="wire">Wire</option><option value="ach">ACH</option><option value="rtp">Real-Time Payments</option></select>
+      ${field('sender', 'Sender', 'ACME HOLDINGS LLC', 'the originator the bank reports')}` : ''}
+    <div class="toolbar" style="margin-top:12px"><button class="act" data-incsend>${kind === 'arrive' ? 'Send it' : 'Add'}</button> <button class="act" data-close>Close</button></div>
+    <div id="incResult"></div></div>`
+}
+
+document.getElementById('view').addEventListener('click', async e => {
+  const t = e.target.closest('[data-incarrive],[data-incfund],[data-incsend],[data-incsim]')
+  if (!t) return
+  try {
+    if (t.dataset.incarrive !== undefined) await openIncreaseForm('arrive')
+    if (t.dataset.incfund !== undefined) await openIncreaseForm('fund')
+    if (t.dataset.incsim) {
+      await api('/_localaws/api/increase/api/simulations/' + t.dataset.incsim, { method: 'POST', body: '{}' })
+      lastHTML = ''; refresh()
+    }
+    if (t.dataset.incsend !== undefined) {
+      const box = t.closest('[data-inckind]')
+      const v = {}
+      for (const el of box.querySelectorAll('[data-incfield]')) v[el.dataset.incfield] = el.value.trim()
+      const amount = Math.round(Number(v.amount) * 100)
+      const out = document.getElementById('incResult')
+      try {
+        const res = box.dataset.inckind === 'arrive'
+          ? await api('/_localaws/api/increase/inbound', { method: 'POST', body: JSON.stringify({ accountId: v.accountId, amount, method: v.method, sender: v.sender }) })
+          : await api('/_localaws/api/increase/fund', { method: 'POST', body: JSON.stringify({ accountId: v.accountId, amount }) })
+        out.innerHTML = `<h3 class="ok">Done</h3><pre>${esc(JSON.stringify(res, null, 2))}</pre>`
       } catch (err) {
         out.innerHTML = `<pre class="error">${esc(err.message || String(err))}</pre>`
       }

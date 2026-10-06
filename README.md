@@ -29,11 +29,12 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. A request without a bearer token answers 401. |
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
+| **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
 State survives restarts (queues, captured messages, HubSpot and the sync's
-queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, invocation history, S3,
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, invocation history, S3,
 recordings) in the data directory. `localaws reset [component]` forgets it,
 whether or not localaws is running; it keeps the real upstreams localaws
 remembered for recorded partner APIs.
@@ -140,7 +141,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -268,6 +269,46 @@ signed like the others. The API behind the three is `GET /_localaws/api/events`
 `POST /_localaws/api/events/send` with `{"provider", "action", "fields"}`; a
 scenario's `webhook` step takes the same request.
 
+### Increase (banking)
+
+Map Increase's hosts to the fake (`"api.increase.com": "increase"`,
+`"sandbox.increase.com": "increase"`), or name the variable that holds its
+base URL in `serviceUrlEnv`, and the SDK and raw HTTP clients talk to it
+unchanged. Any bearer key works; a request without one answers 401
+`invalid_api_key_error`. The **Increase** tab (dashboard and TUI) and
+`localaws increase` list the accounts with their balances and the transfers.
+
+Every response starts from the example object Increase publishes for its
+type, so each field the SDK types promise is there, and every request is
+checked against Increase's parameter schema (a missing, mistyped,
+out-of-range or unknown-enum field is a 400 `invalid_parameters_error` with
+its `errors` list). Ids look like the sandbox's (`sandbox_account_…`,
+`sandbox_transaction_…`), timestamps are to the second, and lists answer
+`{data, next_cursor}` newest first, filtered by `account_id`,
+`idempotency_key`, `status.in`, `category.in` and `created_at.*` in the
+dotted or bracketed form the SDKs send.
+
+Money moves as Increase's guides describe it:
+
+| | What happens |
+|---|---|
+| Balances | Current is every transaction; available is current less what pending transactions hold. `?at_time=` answers an earlier balance |
+| Account transfer | Complete at once: a negative `account_transfer_intention` transaction on the source and a positive one on the destination. With `require_approval` it waits (`pending_approval`), holding the money, until approved or canceled |
+| ACH | A credit holds its amount (`pending_submission`) until it settles (`simulations/ach_transfers/{id}/settle`): the hold completes and an `ach_transfer_intention` posts; a return gives the money back. A debit pulls money in when it settles |
+| Wire | The money leaves when it is made (`wire_transfer_intention`), then the wire completes |
+| Real-Time Payments | Held, then completes (`real_time_payments_transfer_acknowledgement`) or is rejected, which releases the hold. A destination whose routing number lacks RTP is refused |
+| Inbound wire, ACH, RTP | `simulations/inbound_*` (or the tab's **Money arrives**, `localaws increase arrive`) credits an account through one of its account numbers; an inactive account number, a closed account or a blocked ACH debit declines it. An accepted inbound wire can be reversed |
+| Insufficient funds | A transfer the available balance can't cover is refused when it is made: 409 `invalid_operation_error`, "There's an insufficient balance in the account." |
+| Idempotency-Key | The same key and request answer the first object again with `Idempotent-Replayed: true`, moving nothing; the same key with another request is 409 `idempotency_key_already_used_error` naming its `resource_id`. The key is kept on the object |
+
+Wires and RTP transfers complete on their own after
+`increase.autoCompleteSeconds`; ACH waits for the settle and return
+simulations, as the sandbox's do (the tab has **Settle** and **Return**).
+`/_localaws/api/increase/seed` opens accounts (as `increase.accounts`
+describes them) for a scenario, `/_localaws/api/increase/inbound` makes
+money arrive, `/_localaws/api/increase/fund` adds sample funds, and
+`/_localaws/api/increase/api/<path>` is the API without a key.
+
 ### Fragment (invoicing and ledger)
 
 Map Fragment's hosts to the fake (`"*.fragment.dev": "fragment"` in
@@ -384,7 +425,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`),
@@ -530,7 +571,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
@@ -542,6 +583,11 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `fragment.ledger.schema` | none | A Fragment schema file (JSON, `//` comments allowed), relative to localaws.json: its `ledgerEntries.types` are what `reconcileTx` and `localaws fragment entry` post |
 | `fragment.ledger.entryTypes` | none | Entry types in the same format (`{ "type", "typeVersion", "lines": [{ "key", "account": {"path"}, "amount", "currency": {"code"}, "tx": {"externalId"} }], "groups", "tags" }`), added to the schema file's or replacing one with the same type and version. Paths, amounts and values are `{{parameter}}` templates; an amount may add and subtract |
 | `fragment.ledger.accounts` | none | Ledger account paths that exist before anything posts to them |
+| `increase.programs`, `increase.entities` | none | `[{ "id", "name" }]` (entities also `"structure"`, default `corporation`): what accounts are opened in and for. Every id here may name variables (`"${INCREASE_PROGRAM_ID}"`), read from the env files, `envDefaults` and the shell; an empty or unset one is made up. Without programs one is made |
+| `increase.accounts` | none | `[{ "id", "name", "entityId", "programId", "balance", "accountNumbers": [{ "id", "name", "accountNumber" }] }]`: accounts that exist before the code runs, `balance` cents of sample funds when first opened |
+| `increase.externalAccounts` | none | `[{ "id", "description", "accountNumber", "routingNumber" }]` |
+| `increase.routingNumbers` | none | Routing number → `{ "name", "ach", "rtp", "wire" }` (a rail left out is supported). Other numbers with a valid checksum are "LOCALAWS TEST BANK", supporting every rail; Increase's sandbox `790000051` supports none and `790000064` ACH and wires only |
+| `increase.idPrefix`, `increase.autoCompleteSeconds` | `sandbox_`, `2` | What every made-up id starts with, as Increase's sandbox ids do; how long a wire or RTP transfer takes to complete on its own (0 leaves it to the simulations) |
 | `slack.channels` | none | `[{ "name", "id", "member", "archived" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel`, `archived: true` answers `is_archived` |
 | `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them. Configured channels keep their flags across restarts |
 | `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
@@ -1015,6 +1061,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/scenarios` | Scenario steps, templates and runs |
 | `internal/webhooks` | Signed webhooks into the local webhook functions; the Events catalog (`events.go`) |
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
+| `internal/increase` | Increase's API (`increase.go` routing and lists, `objects.go`, `transfers.go` the money, `console.go` seeds and tools); `spec.json` is cut from Increase's OpenAPI spec by `extract_spec.py` |
 | `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
 | `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |

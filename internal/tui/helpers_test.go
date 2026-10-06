@@ -49,6 +49,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 		"GET /_localaws/api/scenarios/runs":                                   `[]`,
 		"GET /_localaws/api/events":                                           eventsJSON,
 		"GET /_localaws/api/fragment":                                         fragmentJSON,
+		"GET /_localaws/api/increase":                                         increaseJSON,
 	}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
@@ -278,6 +279,11 @@ const fragmentJSON = `{
     "amount": "60000", "unallocated": "0", "posted": "2026-10-05T12:01:00.000Z", "version": 1, "invoices": ["QR-100001"],
     "tags": {"payment_method": "Wire"}}],
   "accounts": [{"external_id": "flyer_sweep_usr_client"}]
+}`
+
+const increaseJSON = `{
+  "accounts": [{"id": "sandbox_account_reserve", "name": "Goodwin Reserve", "currentBalance": 100000000, "availableBalance": 99000000, "accountNumbers": ["sandbox_account_number_r1"]}],
+  "transfers": [{"id": "sandbox_inbound_wire_transfer_1", "type": "inbound_wire_transfer", "status": "accepted", "amount": 250000, "accountId": "sandbox_account_reserve", "createdAt": "2026-10-05T12:00:00Z", "counterparty": "ACME HOLDINGS LLC"}]
 }`
 
 const intentsJSON = `[

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
+	"github.com/semper-aviation/localaws/internal/increase"
 	"io/fs"
 	"net"
 	"net/http"
@@ -73,6 +74,7 @@ type Server struct {
 	Webhooks *webhooks.Sender
 	Nylas    *nylas.Store
 	Fragment *fragment.API
+	Increase *increase.API
 	// Google is the dummy service account the google markers expand to.
 	Google   *googleauth.ServiceAccount
 	Postgres string // redacted URL, empty when the bridge is off
@@ -194,6 +196,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
 		return nil, err
 	}
+	s.Increase = increase.New(s.increaseSeed())
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
 		return nil, err
@@ -281,6 +284,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("persona", s.Webhooks.Persona)
 	s.State.Register("plaid", s.Webhooks.Plaid)
 	s.State.Register("fragment", s.Fragment)
+	s.State.Register("increase", s.Increase)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
 	s.Lambda.History.OnChange = s.State.Notifier("invocations")
@@ -294,6 +298,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
 	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
 	s.Fragment.OnChange = s.State.Notifier("fragment")
+	s.Increase.OnChange = s.State.Notifier("increase")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
@@ -727,6 +732,8 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "plaid", s.Webhooks.Plaid.ServeHTTP
 	case strings.HasPrefix(path, fragment.Prefix+"/"):
 		return "fragment", s.Fragment.ServeHTTP
+	case strings.HasPrefix(path, increase.Prefix+"/"):
+		return "increase", s.Increase.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
 		return "stripe", s.Stripe.ServeHTTP
 	case strings.HasPrefix(path, "/v3/"):
@@ -794,3 +801,51 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 }
 
 var errNotFound = errors.New("not found")
+
+// increaseSeed expands the ${VAR}s in localaws.json's Increase ids from the
+// env files, envDefaults and the shell, so the seeded accounts are the ones
+// the code's environment names. An id naming an unset variable is made up.
+func (s *Server) increaseSeed() increase.Seed {
+	lookup := func(name string) string {
+		if v := s.FileEnv[name]; v != "" {
+			return v
+		}
+		if v := s.Local.EnvDefaults[name]; v != "" {
+			return v
+		}
+		return os.Getenv(name)
+	}
+	expand := func(field string, v *string) {
+		if out, ok := intercept.Expand(*v, lookup); ok {
+			*v = out
+		} else {
+			logx.Warnf("increase", "increase.%s %q names a variable nothing sets; a new id stands in", field, *v)
+			*v = ""
+		}
+	}
+	seed := s.Local.Increase
+	seed.Programs = append([]increase.SeedProgram(nil), seed.Programs...)
+	for i := range seed.Programs {
+		expand("programs.id", &seed.Programs[i].ID)
+	}
+	seed.Entities = append([]increase.SeedEntity(nil), seed.Entities...)
+	for i := range seed.Entities {
+		expand("entities.id", &seed.Entities[i].ID)
+	}
+	seed.Accounts = append([]increase.SeedAccount(nil), seed.Accounts...)
+	for i := range seed.Accounts {
+		acct := &seed.Accounts[i]
+		expand("accounts.id", &acct.ID)
+		expand("accounts.entityId", &acct.EntityID)
+		expand("accounts.programId", &acct.ProgramID)
+		acct.AccountNumbers = append([]increase.SeedAccountNumber(nil), acct.AccountNumbers...)
+		for j := range acct.AccountNumbers {
+			expand("accounts.accountNumbers.id", &acct.AccountNumbers[j].ID)
+		}
+	}
+	seed.ExternalAccounts = append([]increase.SeedExternalAccount(nil), seed.ExternalAccounts...)
+	for i := range seed.ExternalAccounts {
+		expand("externalAccounts.id", &seed.ExternalAccounts[i].ID)
+	}
+	return seed
+}
