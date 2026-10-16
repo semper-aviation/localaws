@@ -96,6 +96,8 @@ Service fakes
   localaws increase [ls] | api <METHOD> <path> [json|@file]   Increase's accounts, balances, transfers
   localaws increase arrive <account> <dollars> [--rail wire|ach|rtp] [--from name]   money arrives (an inbound transfer)
   localaws increase fund <account> <dollars> | settle|return <ach id> | complete <rtp id> | submit <wire id>
+  localaws traces [ls] [--q text] [--service name] [--errors]   the traces the app exported (OTLP), newest first
+  localaws traces show <trace id> [--json]        one trace as a tree of spans, with their attributes
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
   localaws replay fail <VAR> <status|off> [count]  next requests answer status (an outage)
   localaws reset [component|all]                  forget saved state
@@ -240,6 +242,8 @@ func run(configPath, command string, args []string) error {
 		return c.fragment(args)
 	case "increase":
 		return c.increase(args)
+	case "traces":
+		return c.traces(args)
 	case "replay":
 		return c.replay(args)
 	case "reset":

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
 	"github.com/semper-aviation/localaws/internal/increase"
+	"github.com/semper-aviation/localaws/internal/traces"
 	"io"
 	"mime"
 	"net/http"
@@ -544,6 +545,24 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 
+	// --- traces
+	case path == "/api/traces" && r.Method == http.MethodGet:
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		writeJSON(w, http.StatusOK, s.Traces.List(traces.ListOptions{Query: q.Get("q"), Service: q.Get("service"), ErrorsOnly: q.Get("errors") == "1", Limit: limit}))
+
+	case strings.HasPrefix(path, "/api/traces/") && r.Method == http.MethodGet:
+		d, ok := s.Traces.Get(strings.TrimPrefix(path, "/api/traces/"))
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Errorf("no trace %s", strings.TrimPrefix(path, "/api/traces/")))
+			return
+		}
+		if r.URL.Query().Get("format") == "text" {
+			writeJSON(w, http.StatusOK, map[string]string{"text": traces.Text(d)})
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+
 	// --- increase
 	case path == "/api/increase":
 		writeJSON(w, http.StatusOK, s.Increase.Summary())
@@ -714,7 +733,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe"}
+var Components = []string{"fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))

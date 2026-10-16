@@ -52,6 +52,7 @@ func TestKeysSwitchTabs(t *testing.T) {
 		// The tabs after the tenth have no key: tab and the arrows reach them.
 		{"tab", "Fragment", "usr_client $400.00"},
 		{"tab", "Increase", "Goodwin Reserve"},
+		{"tab", "Traces", "GET /api/v1/users/me"},
 		{"tab", "Replay", "aeroapi.flightaware.com"},
 		{"tab", "Hooks", "zapier"},
 		{"tab", "Egress", "api.example.com"},
@@ -59,6 +60,7 @@ func TestKeysSwitchTabs(t *testing.T) {
 		{"shift+tab", "Egress", "api.example.com"},
 		{"left", "Hooks", "zapier"},
 		{"left", "Replay", "aeroapi.flightaware.com"},
+		{"left", "Traces", "goodwin-api"},
 		{"left", "Increase", "ACME HOLDINGS LLC"},
 		{"left", "Fragment", "sandbox_inbound_wire_transfer_1"},
 		{"5", "Outbox", "mail"},

@@ -30,11 +30,12 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
+| **Traces** | OpenTelemetry trace exports over OTLP/HTTP, protobuf or JSON, gzip'd or not, as Better Stack's OpenTelemetry sources take them: each trace is kept as a tree of spans with every attribute and event, in the Traces tab and `localaws traces`. See [Traces](#traces-opentelemetry). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
 State survives restarts (queues, captured messages, HubSpot and the sync's
-queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, invocation history, S3,
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, traces, invocation history, S3,
 recordings) in the data directory. `localaws reset [component]` forgets it,
 whether or not localaws is running; it keeps the real upstreams localaws
 remembered for recorded partner APIs.
@@ -100,7 +101,8 @@ There are three ways in, all backed by the same API:
 - **`localaws tui`:** a terminal UI with invocations and their logs,
   functions, queues, schedules, the outbox, the Nylas inbox, HubSpot (with
   its sync), Stripe, the external events you can simulate, scenarios,
-  recordings, hooks and the hosts intercepted processes reached (Egress). Keys `1`–`9` and `0` pick the first ten tabs (Events
+  Fragment, Increase, the traces the app exported, recordings, hooks and
+  the hosts intercepted processes reached (Egress). Keys `1`–`9` and `0` pick the first ten tabs (Events
   is `9`, Scenarios `0`); tab and the arrow keys reach every tab; `?` lists
   the keys that work where you are.
 - **The dashboard:** <http://127.0.0.1:4566/_localaws/>.
@@ -118,6 +120,8 @@ localaws schedule run <function>                 # fire a scheduled function now
 localaws outbox                                  # everything the code tried to send
 localaws sms                                     # …or mail, slack, push
 localaws show <id>                               # one message in full
+localaws traces [--q text] [--errors]            # the traces the app exported, newest first
+localaws traces show <trace id>                  # one trace as a tree of spans, with their attributes
 
 localaws webhook stripe payment_intent.succeeded pi_…
 localaws webhook twilio delivered SM…
@@ -141,7 +145,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, traces, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -379,6 +383,49 @@ is a `BadRequestError`. `localaws fragment entry <type> key=value…` posts the
 entries other systems write (a wire received, a contract signed), so the
 screens that read them have data.
 
+### Traces (OpenTelemetry)
+
+Map the host the app's trace exporter sends to onto the fake, and the spans
+it exports are kept instead of reaching the vendor. For Better Stack, whose
+ingesting hosts all end in `betterstackdata.com`:
+
+```jsonc
+"intercept": { "hosts": { "*.betterstackdata.com": "traces" } }
+```
+
+An SDK that takes a base URL (`OTEL_EXPORTER_OTLP_ENDPOINT`) can be pointed
+at the fake with `serviceUrlEnv` instead; it appends `/v1/traces` itself.
+
+The fake takes `POST /v1/traces` in both of OTLP/HTTP's encodings
+(`application/x-protobuf` and `application/json`, with or without gzip) and
+answers as Better Stack does: 200 with an empty `ExportTraceServiceResponse`
+for protobuf and `{}` for JSON, and 401 `{"message":"Unauthorized"}` without
+a bearer token (any token is accepted). A request over 10 MiB compressed
+answers 413, a body that does not decode or a span with an invalid trace or
+span id 400, and logs and metrics (`/v1/logs`, `/v1/metrics`) 404: only
+traces are kept. An exporter's retry of a batch replaces the spans it already
+sent rather than doubling them.
+
+The **Traces** tab (dashboard and TUI) lists the traces newest first, with
+the root span's name, the service, the duration, the span count, errors and
+the HTTP status. Opening one shows its spans as a tree on a timeline, and
+each span's attributes, events and resource; it fills in as late spans
+arrive. `localaws traces` lists them (`--q` matches any span's name or the
+trace id, `--service`, `--errors`), and `localaws traces show <trace id>`
+prints one. The newest `traces.maxTraces` traces are kept (500 by default),
+and at most 5,000 spans of each.
+
+An outbound span records the URL the code asked for when the request goes
+through `http` or `https` (OpenTelemetry's instrumentation wraps the
+intercept): `https://api.sendgrid.com/v3/mail/send`, as in production. Two
+kinds show localaws's own address instead: a `fetch` call, because the
+intercept rewrites its URL before undici's instrumentation sees it, and a
+service whose base URL `serviceUrlEnv` or `AWS_ENDPOINT_URL_*` sets.
+
+When the app's logger writes the active span's `trace_id` on each line (as
+OpenTelemetry's pino and winston instrumentations do), a log line leads to
+its trace here as it does in the vendor's UI.
+
 ## Running your app under localaws (no code changes)
 
 ```bash
@@ -425,7 +472,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`),
@@ -571,7 +618,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
@@ -588,6 +635,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `increase.externalAccounts` | none | `[{ "id", "description", "accountNumber", "routingNumber" }]` |
 | `increase.routingNumbers` | none | Routing number → `{ "name", "ach", "rtp", "wire" }` (a rail left out is supported). Other numbers with a valid checksum are "LOCALAWS TEST BANK", supporting every rail; Increase's sandbox `790000051` supports none and `790000064` ACH and wires only |
 | `increase.idPrefix`, `increase.autoCompleteSeconds` | `sandbox_`, `2` | What every made-up id starts with, as Increase's sandbox ids do; how long a wire or RTP transfer takes to complete on its own (0 leaves it to the simulations) |
+| `traces.maxTraces` | `500` | How many traces the Traces tab keeps; the ones added to least recently go first |
 | `slack.channels` | none | `[{ "name", "id", "member", "archived" }]` that `conversations.list` reports up front; `member: false` answers `not_in_channel`, `archived: true` answers `is_archived` |
 | `slack.strict` | `false` | Answer `channel_not_found` for channels not listed, instead of adding them. Configured channels keep their flags across restarts |
 | `hubspot.strict` | `false` | Answer 404 (207 in a batch) for reads and updates of unknown objects instead of creating them empty |
@@ -1063,6 +1111,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
 | `internal/increase` | Increase's API (`increase.go` routing and lists, `objects.go`, `transfers.go` the money, `console.go` seeds and tools); `spec.json` is cut from Increase's OpenAPI spec by `extract_spec.py` |
 | `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
+| `internal/traces` | OTLP/HTTP trace exports (`otlp.go` decodes protobuf and JSON, `traces.go` keeps them, `text.go` the terminal view) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
 | `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |
 | `internal/replay` | Partner API recording |

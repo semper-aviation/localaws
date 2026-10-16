@@ -54,6 +54,12 @@
   .hschip button.act { padding: 0 4px; }
   .hsassoc { border-top: 1px solid var(--line); padding: 6px 0; display: flex; flex-direction: column; gap: 4px; }
   td.hsvalue { word-break: break-word; }
+  /* Traces tab */
+  .bar { position: relative; height: 10px; min-width: 120px; background: var(--code); border-radius: 2px; }
+  .bar span { position: absolute; top: 0; bottom: 0; min-width: 2px; background: var(--accent); border-radius: 2px; }
+  .bar span.err { background: var(--err); }
+  tr.sel { background: var(--code); }
+  td.attrval { white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -64,7 +70,7 @@
 <nav id="tabs"></nav>
 <main id="view"></main>
 <script>
-const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Fragment', 'Increase', 'Replay', 'S3', 'Egress']
+const TABS = ['Invocations', 'Functions', 'Queues', 'Schedules', 'Outbox', 'Inbox', 'HubSpot', 'Stripe', 'Events', 'Scenarios', 'Fragment', 'Increase', 'Traces', 'Replay', 'S3', 'Egress']
 let kind = ''
 let hsType = ''
 let tab = location.hash.slice(1) || 'Invocations'
@@ -118,7 +124,7 @@ async function refresh() {
     document.getElementById('meta').textContent =
       `${status.baseUrl} · ${list(status.functions).length} functions · ${list(status.queues).length} queues · state in ${status.dataDir}` +
       (status.postgres ? ` · postgres ${status.postgres}` : ' · postgres bridge off')
-    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Fragment: fragmentTab, Increase: increaseTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
+    const render = { Invocations: invocations, Functions: functions, Queues: queues, Schedules: schedules, Outbox: outboxTab, Inbox: inboxTab, HubSpot: hubspotTab, Stripe: stripeTab, Fragment: fragmentTab, Increase: increaseTab, Traces: tracesTab, Events: eventsTab, Scenarios: scenariosTab, Replay: replayTab, S3: s3, Egress: egressTab }[tab]
     const html = render ? await render() : ''
     if (stale()) return
     // Rewriting unchanged markup would reload iframes and drop scroll and selection.
@@ -615,6 +621,62 @@ document.getElementById('view').addEventListener('click', async e => {
     alert(err.message || String(err))
     refresh()
   }
+})
+
+// --- Traces: the spans the app exported over OTLP, each trace as a waterfall
+let traceQuery = ''
+let traceSpan = ''
+const msText = v => v >= 1000 ? (v / 1000).toFixed(2) + ' s' : v >= 10 ? v.toFixed(1) + ' ms' : (v || 0).toFixed(2) + ' ms'
+const attrText = a => a.value === null || a.value === undefined ? '(empty)' : typeof a.value === 'string' ? a.value : JSON.stringify(a.value)
+const attrRows = attrs => list(attrs).map(a => `<tr><td><code>${esc(a.key)}</code></td><td class="attrval">${esc(attrText(a))}${a.type === 'bytes' ? ' <span class="muted">(base64)</span>' : ''}</td></tr>`).join('')
+
+async function tracesTab() {
+  const o = await api(`/_localaws/api/traces?limit=200${traceQuery ? '&q=' + encodeURIComponent(traceQuery) : ''}`)
+  const st = o.stats || {}
+  let html = `<div class="toolbar"><input id="traceQuery" placeholder="span name or trace id" value="${esc(traceQuery)}">
+    <span class="muted">${o.kept} kept · ${st.exports || 0} exports · ${st.spans || 0} spans${st.rejected ? ` · <span class="error">${st.rejected} refused, last: ${esc(st.lastError)}</span>` : ''}. A log line's <code>trace_id</code> finds its trace.</span></div>
+    <div class="wrap"><table><tr><th>Start</th><th>Duration</th><th>Spans</th><th>Errors</th><th>HTTP</th><th>Service</th><th>Name</th><th>Trace</th></tr>`
+  for (const t of list(o.traces)) {
+    const http = t.httpStatus ? `<span class="${t.httpStatus >= 500 ? 'error' : t.httpStatus >= 400 ? 'running' : 'ok'}">${t.httpStatus}</span>` : ''
+    html += `<tr class="clickable${t.traceId === selected ? ' sel' : ''}" data-item="${t.traceId}"><td>${time(t.start)}</td><td>${msText(t.durationMs)}</td><td>${t.spanCount}</td>
+      <td class="error">${t.errors || ''}</td><td>${http}</td><td>${esc(t.service)}</td><td>${esc(t.name)}${t.root ? '' : ' <span class="muted">(no root yet)</span>'}</td><td><code>${t.traceId.slice(0, 12)}</code></td></tr>`
+  }
+  html += '</table></div>'
+  if (!list(o.traces).length) html += `<p class="muted">${o.kept ? 'No trace matches.' : 'No traces yet. An app sends them by exporting OTLP to a host <code>intercept.hosts</code> maps to <code>traces</code>.'}</p>`
+  if (selected) {
+    const d = await api(`/_localaws/api/traces/${selected}`).catch(() => null)
+    if (d && d.traceId) html += traceDetail(d)
+  }
+  return html
+}
+
+function traceDetail(d) {
+  const total = Math.max(d.durationMs, 0.001)
+  const spans = list(d.spans)
+  let html = `<div class="detail"><h3>${esc(d.name || '(unnamed)')}</h3><div class="muted">trace <code>${d.traceId}</code> · ${esc(d.service)} · ${msText(d.durationMs)} · ${d.spanCount} spans${d.errors ? ` · <span class="error">${d.errors} with errors</span>` : ''}${d.httpStatus ? ' · HTTP ' + d.httpStatus : ''}${d.root ? '' : ' · no root span yet'}</div>
+    <div class="wrap"><table><tr><th>Span</th><th>Kind</th><th>Duration</th><th style="width:40%">Timeline</th></tr>`
+  for (const s of spans) {
+    const left = Math.min((s.offsetMs / total) * 100, 99.6), width = Math.max(Math.min((s.durationMs / total) * 100, 100 - left), 0.4)
+    html += `<tr class="clickable${s.spanId === traceSpan ? ' sel' : ''}" data-tspan="${s.spanId}"><td style="padding-left:${10 + s.depth * 16}px">${esc(s.name)}${s.status === 'error' ? ` <span class="error">error${s.statusMessage ? ': ' + esc(s.statusMessage) : ''}</span>` : ''}</td>
+      <td class="muted">${esc(s.kind)}</td><td>${msText(s.durationMs)}</td><td><div class="bar"><span class="${s.status === 'error' ? 'err' : ''}" style="left:${left}%;width:${width}%"></span></div></td></tr>`
+  }
+  html += '</table></div>'
+  const s = spans.find(x => x.spanId === traceSpan) || spans[0]
+  if (s) {
+    html += `<h3>${esc(s.name)} <span class="muted">· span <code>${s.spanId}</code>${s.parentSpanId ? ` · parent <code>${s.parentSpanId}</code>` : ''}${s.scope ? ' · ' + esc(s.scope + ' ' + (s.scopeVersion || '')) : ''}</span></h3>
+      <table>${attrRows(s.attributes) || '<tr><td class="muted">No attributes</td></tr>'}</table>`
+    for (const e of list(s.events)) html += `<h3>Event: ${esc(e.name)} <span class="muted">+${msText((e.timeUnixNano - s.startUnixNano) / 1e6)}</span></h3><table>${attrRows(e.attributes) || '<tr><td class="muted">No attributes</td></tr>'}</table>`
+    html += `<h3>Resource</h3><table>${attrRows(s.resource)}</table>`
+  }
+  return html + '</div>'
+}
+
+document.getElementById('view').addEventListener('click', e => {
+  const t = e.target.closest('[data-tspan]')
+  if (t) { traceSpan = t.dataset.tspan; lastHTML = ''; refresh() }
+})
+document.getElementById('view').addEventListener('change', e => {
+  if (e.target.id === 'traceQuery') { traceQuery = e.target.value.trim(); selected = null; refresh() }
 })
 
 // --- Increase: accounts with their balances, transfers, and money arriving

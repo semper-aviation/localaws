@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -151,7 +152,7 @@ func TestResetEmptiesS3(t *testing.T) {
 		t.Errorf("declared still holds %v", keys)
 	}
 
-	if w := serve(t, s, http.MethodPost, "/_localaws/api/reset", `{"component": "bogus"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "have fragment, hooks, hubspot, increase, invocations, nylas, outbox, persona, plaid, replay, s3, sqs, stacksync, stripe") {
+	if w := serve(t, s, http.MethodPost, "/_localaws/api/reset", `{"component": "bogus"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "have fragment, hooks, hubspot, increase, invocations, nylas, outbox, persona, plaid, replay, s3, sqs, stacksync, stripe, traces") {
 		t.Errorf("reset bogus: %d %s, want 400 naming every component", w.Code, w.Body)
 	}
 }
@@ -762,4 +763,44 @@ func TestEventsAPI(t *testing.T) {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
 	})
+}
+
+func TestExportedTracesReachTheTracesTab(t *testing.T) {
+	s := newManifestServer(t, &config.Local{}, &config.Manifest{Environment: "sandbox"})
+	body, err := os.ReadFile("../traces/testdata/export.pb.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the intercept preload sends for https://<host>.betterstackdata.com/v1/traces.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/_traces/v1/traces", bytes.NewReader(body))
+	r.Host = "127.0.0.1:4566"
+	r.Header.Set("Content-Type", "application/x-protobuf")
+	r.Header.Set("Content-Encoding", "gzip")
+	r.Header.Set("Authorization", "Bearer localaws_traces")
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("export: %d %s", w.Code, w.Body)
+	}
+	var o struct {
+		Kept   int
+		Traces []struct{ TraceID, Name string }
+	}
+	compactJSON(t, mustServe(t, s, http.MethodGet, "/_localaws/api/traces", "", http.StatusOK), &o)
+	if o.Kept != 1 || len(o.Traces) != 1 || o.Traces[0].Name != "GET /api/v1/users/me" {
+		t.Fatalf("traces: %+v", o)
+	}
+	var text struct{ Text string }
+	compactJSON(t, mustServe(t, s, http.MethodGet, "/_localaws/api/traces/"+o.Traces[0].TraceID+"?format=text", "", http.StatusOK), &text)
+	for _, want := range []string{"GET /api/v1/users/me", "  pg.query:SELECT goodwin", "ERROR: Service Unavailable", "db.query.text", "service.name=goodwin-api"} {
+		if !strings.Contains(text.Text, want) {
+			t.Errorf("text lacks %q:\n%s", want, text.Text)
+		}
+	}
+	mustServe(t, s, http.MethodGet, "/_localaws/api/traces/00000000000000000000000000000001", "", http.StatusNotFound)
+	mustServe(t, s, http.MethodPost, "/_localaws/api/reset", `{"component": "traces"}`, http.StatusOK)
+	compactJSON(t, mustServe(t, s, http.MethodGet, "/_localaws/api/traces", "", http.StatusOK), &o)
+	if o.Kept != 0 {
+		t.Fatalf("after reset: %+v", o)
+	}
 }

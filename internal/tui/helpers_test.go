@@ -50,6 +50,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 		"GET /_localaws/api/events":                                           eventsJSON,
 		"GET /_localaws/api/fragment":                                         fragmentJSON,
 		"GET /_localaws/api/increase":                                         increaseJSON,
+		"GET /_localaws/api/traces":                                           tracesJSON,
 	}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Close)
@@ -279,6 +280,12 @@ const fragmentJSON = `{
     "amount": "60000", "unallocated": "0", "posted": "2026-10-05T12:01:00.000Z", "version": 1, "invoices": ["QR-100001"],
     "tags": {"payment_method": "Wire"}}],
   "accounts": [{"external_id": "flyer_sweep_usr_client"}]
+}`
+
+const tracesJSON = `{
+  "stats": {"exports": 2, "rejected": 0},
+  "kept": 1,
+  "traces": [{"traceId": "2b23fc37b4c9e7e87431d61a1f62933f", "name": "GET /api/v1/users/me", "service": "goodwin-api", "start": "2026-10-16T13:55:11.674Z", "durationMs": 12.3, "spanCount": 3, "errors": 1, "httpStatus": 200, "root": true}]
 }`
 
 const increaseJSON = `{

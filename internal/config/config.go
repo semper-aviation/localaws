@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
 	"github.com/semper-aviation/localaws/internal/increase"
+	"github.com/semper-aviation/localaws/internal/traces"
 	"os"
 	"path"
 	"path/filepath"
@@ -206,8 +207,10 @@ type Local struct {
 	Fragment fragment.Seed `json:"fragment"`
 	// Increase is what the Increase group holds before the code runs; ids
 	// may name env variables (${VAR}).
-	Increase increase.Seed            `json:"increase"`
-	Replay   map[string]ReplayService `json:"replay"`
+	Increase increase.Seed `json:"increase"`
+	// Traces says how many caught traces are kept.
+	Traces traces.Options           `json:"traces"`
+	Replay map[string]ReplayService `json:"replay"`
 	// ScenarioSource is the scenarios section as written; Load fills
 	// Scenarios from it.
 	ScenarioSource ScenarioSource `json:"scenarios"`
@@ -350,6 +353,10 @@ var ServiceFakes = map[string]ServiceFake{
 	"fragment": {Mount: "/_fragment"},
 	// Increase's API (both api. and sandbox.increase.com), simulations included.
 	"increase": {Mount: "/_increase"},
+	// OpenTelemetry trace exports over OTLP/HTTP (POST /v1/traces): Better
+	// Stack's ingesting hosts, or any OTLP endpoint (serviceUrlEnv gives the
+	// base URL an SDK appends /v1/traces to).
+	"traces": {Mount: "/_traces"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.
