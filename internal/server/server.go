@@ -812,17 +812,18 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 var errNotFound = errors.New("not found")
 
 // increaseSeed expands the ${VAR}s in localaws.json's Increase ids from the
-// env files, envDefaults and the shell, so the seeded accounts are the ones
-// the code's environment names. An id naming an unset variable is made up.
+// env files, the shell and envDefaults, the order the functions see them in,
+// so the seeded accounts are the ones the code's environment names. An id
+// naming an unset variable is made up.
 func (s *Server) increaseSeed() increase.Seed {
 	lookup := func(name string) string {
 		if v := s.FileEnv[name]; v != "" {
 			return v
 		}
-		if v := s.Local.EnvDefaults[name]; v != "" {
+		if v := os.Getenv(name); v != "" {
 			return v
 		}
-		return os.Getenv(name)
+		return s.Local.EnvDefaults[name]
 	}
 	expand := func(field string, v *string) {
 		if out, ok := intercept.Expand(*v, lookup); ok {

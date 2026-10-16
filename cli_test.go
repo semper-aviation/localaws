@@ -777,3 +777,22 @@ func TestFragmentPayRefusesBadInputBeforeSending(t *testing.T) {
 		t.Fatalf("%d payments sent, want 1", n)
 	}
 }
+
+// Under Docker Compose the env files are masked and the variables arrive in
+// the command's environment; envDefaults must not replace them.
+func TestRunEnvKeepsWhatTheEnvironmentSets(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "app.env"), []byte("SLACK_API_KEY=\n"), 0o644)
+	local := &config.Local{
+		Port: 4566, AccountID: "000000000000", Region: "us-east-2", RepoRoot: dir, DataDir: t.TempDir(),
+		AppEnvFile:  "app.env",
+		EnvDefaults: map[string]string{"STRIPE_API_KEY": "sk_test_localaws", "SLACK_API_KEY": "xoxb-localaws"},
+	}
+	env, err := runEnv(local, []string{"STRIPE_API_KEY=sk_test_from_compose"}, "", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(env, "STRIPE_API_KEY=sk_test_from_compose") || !slices.Contains(env, "SLACK_API_KEY=xoxb-localaws") {
+		t.Fatalf("env %v", env)
+	}
+}
