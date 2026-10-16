@@ -118,10 +118,7 @@ func (s *Sender) describeTarget(provider string) (string, string) {
 		return t.Function, fmt.Sprintf("localaws cannot sign %s webhooks (it signs %s)", provider, strings.Join(Providers, ", "))
 	}
 	if provider == "plaid" {
-		dest := t.URL
-		if dest == "" && t.URLEnv != "" && s.AppEnv != nil {
-			dest = s.AppEnv(t.URLEnv)
-		}
+		dest := s.destination(t)
 		if dest == "" {
 			return "", "set webhooks.plaid.url to the local route that receives Plaid webhooks"
 		}

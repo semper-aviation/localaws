@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -195,6 +196,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.Webhooks.Nylas = s.Nylas
 	s.Webhooks.AppEnv = s.appEnv
+	s.Webhooks.LocalHosts = local.LocalHosts
 	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
 		return nil, err
 	}
@@ -544,7 +546,7 @@ func targetsAny(r *events.Rule, only []string, m *lambda.Manager) bool {
 
 // Run serves until ctx is done.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.Local.Port))
+	ln, err := net.Listen("tcp", net.JoinHostPort(s.Local.Listen, strconv.Itoa(s.Local.Port)))
 	if err != nil {
 		return fmt.Errorf("listening on %d (is localaws already running?): %w", s.Local.Port, err)
 	}

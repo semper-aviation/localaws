@@ -663,6 +663,33 @@ func TestPlaidWebhooks(t *testing.T) {
 			t.Fatalf("posted to %s", (*got)[0].path)
 		}
 	})
+
+	t.Run("prefers urlEnv over url when the environment sets it, so a container can redirect them", func(t *testing.T) {
+		s, _, got := newTestSender(t, map[string]config.WebhookTarget{"plaid": {URL: "http://127.0.0.1:1/unused", URLEnv: "PLAID_WEBHOOK_URL"}}, nil)
+		s.AppEnv = func(k string) string {
+			if k == "PLAID_WEBHOOK_URL" {
+				return s.BaseURL + "/from-env"
+			}
+			return ""
+		}
+		send(t, s, Request{Provider: "plaid"})
+		if (*got)[0].path != "/from-env" {
+			t.Fatalf("posted to %s", (*got)[0].path)
+		}
+	})
+
+	t.Run("posts to a host named in LocalHosts, such as a Compose service", func(t *testing.T) {
+		s, _, _ := newTestSender(t, map[string]config.WebhookTarget{"plaid": {URL: "http://api:1/plaid"}}, nil)
+		_, err := s.Act(context.Background(), ActRequest{Provider: "plaid", Action: "raw"})
+		if err == nil || !strings.Contains(err.Error(), "not on this machine") {
+			t.Fatalf("without LocalHosts: error %v", err)
+		}
+		s.LocalHosts = []string{"api"}
+		_, err = s.Act(context.Background(), ActRequest{Provider: "plaid", Action: "raw"})
+		if err != nil && strings.Contains(err.Error(), "not on this machine") {
+			t.Fatalf("with LocalHosts: error %v", err)
+		}
+	})
 }
 
 func TestSendGridEvents(t *testing.T) {

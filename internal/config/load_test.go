@@ -243,3 +243,49 @@ func TestLoadScenarioFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadContainerSettings(t *testing.T) {
+	write := func(t *testing.T, config string) string {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "localaws.json"), []byte(config), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "m.json"), []byte(`{"schemaVersion": 1, "environment": "dev", "functions": []}`), 0o644)
+		return filepath.Join(dir, "localaws.json")
+	}
+
+	t.Run("on the host, binds and is reached at 127.0.0.1", func(t *testing.T) {
+		local, _, err := Load(write(t, `{"manifest": "m.json"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if local.Listen != "127.0.0.1" || local.BaseURL() != "http://127.0.0.1:4566" || local.QueueURL("q") != "http://127.0.0.1:4566/000000000000/q" {
+			t.Fatalf("listen %q, base %q, queue %q", local.Listen, local.BaseURL(), local.QueueURL("q"))
+		}
+	})
+
+	t.Run("the environment overrides the config for a container", func(t *testing.T) {
+		t.Setenv("LOCALAWS_LISTEN", "0.0.0.0")
+		t.Setenv("LOCALAWS_URL", "http://localaws:4566/")
+		t.Setenv("LOCALAWS_POSTGRES_URL", "postgres://goodwin@postgres:5432/db")
+		t.Setenv("LOCALAWS_LOCAL_HOSTS", " API , web")
+		local, _, err := Load(write(t, `{"manifest": "m.json", "listen": "127.0.0.1", "url": "http://127.0.0.1:4566", "localHosts": ["worker"], "postgres": {"url": "postgres://localhost/db"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if local.Listen != "0.0.0.0" || local.BaseURL() != "http://localaws:4566" || local.QueueURL("q") != "http://localaws:4566/000000000000/q" {
+			t.Fatalf("listen %q, base %q, queue %q", local.Listen, local.BaseURL(), local.QueueURL("q"))
+		}
+		if local.Postgres.URL != "postgres://goodwin@postgres:5432/db" || !reflect.DeepEqual(local.LocalHosts, []string{"worker", "api", "web"}) {
+			t.Fatalf("postgres %q, local hosts %v", local.Postgres.URL, local.LocalHosts)
+		}
+	})
+
+	for _, bad := range []string{"localaws:4566", "https://localaws:4566", "http://localaws:4566/base"} {
+		t.Run("refuses url "+bad, func(t *testing.T) {
+			t.Setenv("LOCALAWS_URL", bad)
+			_, _, err := Load(write(t, `{"manifest": "m.json"}`))
+			if err == nil || !strings.Contains(err.Error(), "must be http://<host>:<port>") {
+				t.Fatalf("error %v", err)
+			}
+		})
+	}
+}

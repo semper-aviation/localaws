@@ -90,7 +90,10 @@ type Sender struct {
 	Targets map[string]config.WebhookTarget
 	// AppEnv looks up a variable the way the app sees it (the env files,
 	// then the shell), for a urlEnv that names no function's variable.
-	AppEnv      func(string) string
+	AppEnv func(string) string
+	// LocalHosts are other host names that count as this machine, such as
+	// Docker Compose service names localaws shares a network with.
+	LocalHosts  []string
 	sendgridKey *ecdsa.PrivateKey
 	client      *http.Client
 
@@ -288,13 +291,22 @@ func (s *Sender) invocationOf(fn, marker string, since time.Time) string {
 	return fallback
 }
 
+// destination is the URL a target's webhooks are posted to: urlEnv's value
+// when the env files or the environment set it (so a container can point
+// them elsewhere), else url.
+func (s *Sender) destination(t config.WebhookTarget) string {
+	if t.URLEnv != "" && s.AppEnv != nil {
+		if v := s.AppEnv(t.URLEnv); v != "" {
+			return v
+		}
+	}
+	return t.URL
+}
+
 // sendPlaid posts a Plaid webhook to the local API route that receives it,
 // with the Plaid-Verification JWT Plaid signs it with.
 func (s *Sender) sendPlaid(ctx context.Context, req Request, target config.WebhookTarget, configured bool) (Result, error) {
-	dest := target.URL
-	if dest == "" && target.URLEnv != "" && s.AppEnv != nil {
-		dest = s.AppEnv(target.URLEnv)
-	}
+	dest := s.destination(target)
 	if !configured || dest == "" {
 		return Result{}, errors.New("localaws.json has no webhooks.plaid.url (or a urlEnv the env files set): the local URL of the route that receives Plaid webhooks")
 	}
@@ -303,7 +315,7 @@ func (s *Sender) sendPlaid(ctx context.Context, req Request, target config.Webho
 		return Result{}, fmt.Errorf("webhooks.plaid: %q is not a URL", dest)
 	}
 	// Nothing leaves this machine.
-	if base, _ := url.Parse(s.BaseURL); !isLoopback(u.Hostname()) && (base == nil || u.Host != base.Host) {
+	if base, _ := url.Parse(s.BaseURL); !s.isLocal(u.Hostname()) && (base == nil || u.Host != base.Host) {
 		return Result{}, fmt.Errorf("webhooks.plaid: %s is not on this machine; localaws only posts to local URLs", u.Host)
 	}
 	event := orDefault(req.Event, "TRANSFER_EVENTS_UPDATE")
@@ -337,7 +349,7 @@ func (s *Sender) localCallback(fn, callbackURL string) string {
 	if err != nil || u.Host == "" {
 		return s.BaseURL + "/lambda-url/" + fn + "/"
 	}
-	if base, err := url.Parse(s.BaseURL); (err == nil && u.Host == base.Host) || isLoopback(u.Hostname()) {
+	if base, err := url.Parse(s.BaseURL); (err == nil && u.Host == base.Host) || s.isLocal(u.Hostname()) {
 		return callbackURL
 	}
 	local := s.BaseURL + "/lambda-url/" + fn + "/" + strings.TrimPrefix(u.EscapedPath(), "/")
@@ -347,8 +359,8 @@ func (s *Sender) localCallback(fn, callbackURL string) string {
 	return local
 }
 
-func isLoopback(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+func (s *Sender) isLocal(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1" || slices.Contains(s.LocalHosts, strings.ToLower(host))
 }
 
 func (s *Sender) post(ctx context.Context, dest string, body []byte, headers map[string]string, event string) (Result, error) {
