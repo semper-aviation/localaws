@@ -609,6 +609,9 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | Key | Default | |
 |---|---|---|
 | `port` | `4566` | Listens on `127.0.0.1` only, HTTP/1.1 and HTTP/2 without TLS (prior knowledge) on the same port |
+| `listen` | `127.0.0.1` | The address it binds. `0.0.0.0` lets other containers reach it: see [In Docker Compose](#in-docker-compose). `LOCALAWS_LISTEN` overrides it |
+| `url` | `http://127.0.0.1:<port>` | How code and the CLI reach it: AWS endpoints, queue URLs, the intercept preload. Its host is accepted as a local name. `LOCALAWS_URL` overrides it |
+| `localHosts` | none | Other host names that count as this machine when posting webhooks (a Compose service such as `api`). `LOCALAWS_LOCAL_HOSTS`, comma-separated, adds to them |
 | `manifest` | (required) | A manifest file ([MANIFEST.md](MANIFEST.md)), or `{ "synth": {...} }` to build it from the CDK synth: see [The manifest from a CDK synth](#the-manifest-from-a-cdk-synth) |
 | `repoRoot` | `../..` | Handler paths in the manifest are relative to it |
 | `dataDir` | `.data` | Saved state; keep it out of version control |
@@ -623,7 +626,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
 | `replay` | none | Variable → `{ "mode", "upstream", "matchBody", "sigv4" }`. Modes: `auto` (play back, record what is missing), `replay`, `record`, `passthrough`; anything else is an error. A mode changed at runtime survives restarts until this file changes that variable's mode. The upstream defaults to the variable's value in the env files. `sigv4` names an AWS service to sign for (e.g. `"bedrock"`): the caller's signature is dropped and the request re-signed with the credentials localaws runs with, which only recording needs |
-| `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv", "url", "metadataFields" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header. Plaid's webhooks reach an API route, not a function: `url` is its local URL (or `urlEnv` a variable the env files set to it), and only a URL on this machine is accepted. `metadataFields` (Checkout.com) are the metadata keys the Events form asks for |
+| `webhooks` | none | Provider → `{ "function", "secretEnv", "urlEnv", "authorizationEnv", "url", "metadataFields" }`: the function that receives that provider's webhooks and the variables in its environment `localaws webhook` signs with. `urlEnv` (Twilio) holds the URL Twilio signs, for messages without their own `StatusCallback`; `authorizationEnv` (Checkout.com) the `Authorization` header. Plaid's webhooks reach an API route, not a function: `url` is its local URL, or `urlEnv` a variable the env files or the environment set to it (it wins over `url` when set), and only a URL on this machine (or a `localHosts` name) is accepted. `metadataFields` (Checkout.com) are the metadata keys the Events form asks for |
 | `secrets` | none | Secret name → value (a string, or JSON that is sent as a string). A `manifest.synth` command reads them too |
 | `fragment.users` | none | `[{ "externalId", "tags": {key: value} }]`: users the Fragment workspace holds before the code runs (the parties it never creates itself). Added at start when missing; a reset keeps them |
 | `fragment.accounts` | none | `[{ "externalId", "name" }]`: external accounts the workspace starts with |
@@ -654,7 +657,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `asyncRetryDelaysSeconds` | `[5, 10]` | Lambda waits about 1 and 2 minutes |
 | `sqsFailureVisibilitySeconds` | the queue's | How long a failed batch stays invisible; AWS uses the queue's visibility timeout |
 | `functionConcurrency` | `1` | Environments per function, unless the manifest reserves fewer |
-| `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes", "externalFunctions", "immediate" }`. Without `url`, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
+| `postgres` | on, local hosts | `{ "enabled", "url", "allowedHosts", "pendingMaxAgeMinutes", "externalFunctions", "immediate" }`. `LOCALAWS_POSTGRES_URL` overrides `url`. Without either, connects with `POSTGRES_HOST`, `_PORT`, `_USERNAME`, `_PASSWORD`, `_DATABASE_NAME` and `_SSL` from the env files |
 | `postgres.externalFunctions` | none | Functions that triggers call but another project deploys. Their invocations are recorded as `unrouted` instead of raising `ResourceNotFoundException` |
 | `postgres.immediate` | `false` | Invoke inside the writing transaction, as RDS does, through `dblink` (see [Postgres triggers](#postgres-triggers)) |
 | `scenarios` | none | Named, parameterised sequences of steps run from the TUI, the dashboard or `localaws scenario run` (see [Scenarios](#scenarios)): an object of scenarios by name, or a directory or glob of JSON files with one scenario each; checked when the file is loaded |
@@ -1047,9 +1050,9 @@ The API: `GET /_localaws/api/scenarios`, `GET /_localaws/api/scenarios/<name>`
 
 ## Safety
 
-- It listens on `127.0.0.1` only, and answers only requests addressed to a
-  local name (a loopback address, `localhost`, `*.localhost` or
-  `host.docker.internal`) whose `Origin`, if any, is local too, so a web page
+- It listens on `127.0.0.1` only (unless `listen` says otherwise), and
+  answers only requests addressed to a local name (a loopback address,
+  `localhost`, `*.localhost`, `host.docker.internal` or the host in `url`) whose `Origin`, if any, is local too, so a web page
   can't drive it or read it through DNS rebinding. POSTs to the internal API
   (`/_localaws/api`) must be `application/json`, and `reset` and
   `replay clear` need a component or `all`.
@@ -1070,6 +1073,26 @@ The API: `GET /_localaws/api/scenarios`, `GET /_localaws/api/scenarios/<name>`
   running are skipped if they are older than `postgres.pendingMaxAgeMinutes`
   (15), even when Postgres comes up after localaws. An interrupted
   invocation is never run again.
+
+## In Docker Compose
+
+To run localaws as a Compose service the other containers call, set these in
+its environment, so one `localaws.json` serves both the host and Compose:
+
+```yaml
+environment:
+  LOCALAWS_LISTEN: 0.0.0.0                 # reachable from the other containers
+  LOCALAWS_URL: http://localaws:4566       # what it hands out: endpoints, queue URLs
+  LOCALAWS_POSTGRES_URL: postgres://user:pass@postgres:5432/db
+  LOCALAWS_LOCAL_HOSTS: api                # webhooks may post to http://api:...
+ports: ['4566:4566']                       # the dashboard and host CLI at 127.0.0.1:4566
+```
+
+Add the database's service name to `postgres.allowedHosts`. A container
+running `localaws run -- <command>` needs only `LOCALAWS_URL`. Because the
+env files win over the environment, mount an empty file over any env file
+that holds host-only values (`localhost`) and pass its variables through
+Compose instead.
 
 ## Developing
 

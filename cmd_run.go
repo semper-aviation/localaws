@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -109,6 +110,7 @@ func runEnv(local *config.Local, parent []string, preload, process string) ([]st
 			env[k] = v
 		}
 	}
+	parentEnv := maps.Clone(env)
 	fileEnv := server.LoadEnvFiles(local, false)
 	services := server.ReplayServices(local, fileEnv, replay.LoadUpstreams(server.UpstreamsFile(local)))
 	var keys []string
@@ -119,9 +121,16 @@ func runEnv(local *config.Local, parent []string, preload, process string) ([]st
 	for _, v := range server.ServiceEnv(local, services, false) {
 		set(v.Key, v.Value)
 	}
-	appEnv := fileEnv
+	appEnv := maps.Clone(fileEnv)
 	if app, ok := readEnvFile(local, local.AppEnvFile); ok {
 		appEnv = app
+	}
+	// A key the command's own environment sets (Docker Compose's, say) is not
+	// missing either, as for the functions.
+	for k, v := range parentEnv {
+		if appEnv[k] == "" {
+			appEnv[k] = v
+		}
 	}
 	for _, v := range server.MissingDefaults(local, appEnv) {
 		set(v.Key, v.Value)

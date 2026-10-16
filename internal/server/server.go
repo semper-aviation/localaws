@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -195,6 +196,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.Webhooks.Nylas = s.Nylas
 	s.Webhooks.AppEnv = s.appEnv
+	s.Webhooks.LocalHosts = local.LocalHosts
 	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
 		return nil, err
 	}
@@ -544,7 +546,7 @@ func targetsAny(r *events.Rule, only []string, m *lambda.Manager) bool {
 
 // Run serves until ctx is done.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", s.Local.Port))
+	ln, err := net.Listen("tcp", net.JoinHostPort(s.Local.Listen, strconv.Itoa(s.Local.Port)))
 	if err != nil {
 		return fmt.Errorf("listening on %d (is localaws already running?): %w", s.Local.Port, err)
 	}
@@ -810,17 +812,18 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 var errNotFound = errors.New("not found")
 
 // increaseSeed expands the ${VAR}s in localaws.json's Increase ids from the
-// env files, envDefaults and the shell, so the seeded accounts are the ones
-// the code's environment names. An id naming an unset variable is made up.
+// env files, the shell and envDefaults, the order the functions see them in,
+// so the seeded accounts are the ones the code's environment names. An id
+// naming an unset variable is made up.
 func (s *Server) increaseSeed() increase.Seed {
 	lookup := func(name string) string {
 		if v := s.FileEnv[name]; v != "" {
 			return v
 		}
-		if v := s.Local.EnvDefaults[name]; v != "" {
+		if v := os.Getenv(name); v != "" {
 			return v
 		}
-		return os.Getenv(name)
+		return s.Local.EnvDefaults[name]
 	}
 	expand := func(field string, v *string) {
 		if out, ok := intercept.Expand(*v, lookup); ok {

@@ -11,6 +11,7 @@ import (
 	"github.com/semper-aviation/localaws/internal/fragment"
 	"github.com/semper-aviation/localaws/internal/increase"
 	"github.com/semper-aviation/localaws/internal/traces"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -164,7 +165,18 @@ func (s *Synth) check(manifestCommand string) error {
 // Local is localaws.json. Relative paths resolve against the file's directory
 // (manifest, repoRoot, dataDir) or the repository root (envFiles, watch).
 type Local struct {
-	Port                        int                         `json:"port"`
+	Port int `json:"port"`
+	// Listen is the address the server binds (default 127.0.0.1); 0.0.0.0
+	// lets other containers reach it. LOCALAWS_LISTEN overrides it.
+	Listen string `json:"listen"`
+	// URL is how code and the CLI reach the server, for endpoints, queue URLs
+	// and the intercept preload (default http://127.0.0.1:<port>), e.g.
+	// http://localaws:4566 under Docker Compose. LOCALAWS_URL overrides it.
+	URL string `json:"url"`
+	// LocalHosts are other host names that count as this machine when
+	// localaws posts webhooks, such as the API's Compose service name.
+	// LOCALAWS_LOCAL_HOSTS (comma-separated) adds to them.
+	LocalHosts                  []string                    `json:"localHosts"`
 	Manifest                    ManifestSource              `json:"manifest"`
 	RepoRoot                    string                      `json:"repoRoot"`
 	DataDir                     string                      `json:"dataDir"`
@@ -296,7 +308,7 @@ func (src ScenarioSource) load(dir string) (scenarios.Set, error) {
 // WebhookTarget is the function that receives a provider's webhooks and
 // the variables in its environment that hold what signing needs. A provider
 // whose webhooks reach an API route (Plaid) has a URL instead, or a urlEnv
-// the env files set.
+// the env files or the environment set, which wins over url when set.
 type WebhookTarget struct {
 	Function         string `json:"function"`
 	SecretEnv        string `json:"secretEnv"`
@@ -681,6 +693,9 @@ func load(path string, withManifest bool) (*Local, *Manifest, error) {
 		return nil, nil, fmt.Errorf("%s: %w", abs, err)
 	}
 	local.Path = abs
+	if err := local.applyEnv(os.LookupEnv); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", abs, err)
+	}
 	local.applyDefaults()
 	dir := filepath.Dir(abs)
 	local.Manifest.Path = resolveFrom(dir, local.Manifest.Path)
@@ -919,9 +934,44 @@ func (l *Local) checkIntercept() error {
 	return nil
 }
 
+// applyEnv lets the environment override the settings that differ when
+// localaws runs in a container rather than on the host.
+func (l *Local) applyEnv(lookup func(string) (string, bool)) error {
+	if v, ok := lookup("LOCALAWS_LISTEN"); ok && v != "" {
+		l.Listen = v
+	}
+	if v, ok := lookup("LOCALAWS_URL"); ok && v != "" {
+		l.URL = v
+	}
+	if v, ok := lookup("LOCALAWS_POSTGRES_URL"); ok && v != "" {
+		l.Postgres.URL = v
+	}
+	if v, ok := lookup("LOCALAWS_LOCAL_HOSTS"); ok {
+		for _, h := range strings.Split(v, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				l.LocalHosts = append(l.LocalHosts, h)
+			}
+		}
+	}
+	for i, h := range l.LocalHosts {
+		l.LocalHosts[i] = strings.ToLower(h)
+	}
+	if l.URL != "" {
+		u, err := url.Parse(l.URL)
+		if err != nil || u.Scheme != "http" || u.Host == "" || (u.Path != "" && u.Path != "/") {
+			return fmt.Errorf("url %q must be http://<host>:<port>", l.URL)
+		}
+		l.URL = strings.TrimSuffix(l.URL, "/")
+	}
+	return nil
+}
+
 func (l *Local) applyDefaults() {
 	if l.Port == 0 {
 		l.Port = 4566
+	}
+	if l.Listen == "" {
+		l.Listen = "127.0.0.1"
 	}
 	if l.AccountID == "" {
 		l.AccountID = "000000000000"
@@ -976,6 +1026,9 @@ func (l *Local) SecretValues() map[string]string {
 
 // BaseURL is what SDK clients and the CLI use to reach the server.
 func (l *Local) BaseURL() string {
+	if l.URL != "" {
+		return l.URL
+	}
 	return fmt.Sprintf("http://127.0.0.1:%d", l.Port)
 }
 
