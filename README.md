@@ -691,7 +691,7 @@ localaws build it from the synthesized CloudFormation:
 |---|---|---|
 | `command` | none | Run with `sh -c` in `repoRoot`; `{out}` becomes a fresh directory under `dataDir` (quoted). It must write a cloud assembly (or `*.template.json` files) there, or one per app in subdirectories (`cdk synth --app a.ts -o {out}/a && cdk synth --app b.ts -o {out}/b`); a stack two apps share is read once. Leave it out to read templates something else writes to `dir` |
 | `dir` | `{out}` | Where the templates are, relative to `repoRoot` |
-| `handlerEnv` | none | A variable holding the handler (`<file>.<export>` relative to `repoRoot`), for functions whose `Handler` is a wrapper's, such as Datadog's. Without it (or for a function that lacks it) the handler is the function's `Handler` (or, for an image, `ImageConfig.Command`) inside its code asset's directory |
+| `handlerEnv` | none | A variable holding the handler (`<file>.<export>` relative to `repoRoot`), for functions whose `Handler` is a wrapper's, such as Datadog's. Without it (or for a function that lacks it) the handler is the function's `Handler` (or, for an image, `ImageConfig.Command`) inside its code asset's directory; an image's command whose module is not in that directory is taken relative to `repoRoot` |
 | `dropEnv` | none | A regular expression for variables only a deployed function needs; they are left out |
 | `environment` | none | The manifest's `environment` |
 | `stacks` | every stack | A glob on stack names |

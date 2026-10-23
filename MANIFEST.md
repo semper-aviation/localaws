@@ -107,7 +107,10 @@ environment-agnostic one.
   helper functions have generated names and are left out). `stack` is the
   stack's name. The handler comes from `handlerEnv`, else `Handler` (or an
   image's `ImageConfig.Command`) inside the code asset's directory, found
-  from the asset metadata or the stack's `*.assets.json`. `timeoutSeconds`,
+  from the asset metadata or the stack's `*.assets.json`. An image's command
+  is relative to its task root, so when the asset's directory does not hold
+  the command's module (a bundle its Dockerfile copies under the command's
+  directory), the command is taken relative to `repoRoot`. `timeoutSeconds`,
   `memoryMB` and `reservedConcurrency` default as Lambda does (3, 128,
   none). `functionUrl` is set by an `AWS::Lambda::Url`.
 - **Environment**: every variable must resolve (an `Fn::ImportValue`, say,
