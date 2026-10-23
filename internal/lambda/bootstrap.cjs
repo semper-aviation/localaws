@@ -54,8 +54,22 @@ const flushEgress = () => {
   return typeof flush === 'function' ? flush() : Promise.resolve()
 }
 
+// Before answering an invocation, a mark on stdout and stderr tells localaws
+// that the lines ahead of it belong to this invocation. The writes taken here,
+// before the handler loads, reach the pipes whatever the handler does to
+// process.stdout.
+const writeOut = process.stdout.write.bind(process.stdout)
+const writeErr = process.stderr.write.bind(process.stderr)
+const markLogs = suffix => {
+  const id = /^\/invocation\/([^/]+)\//.exec(suffix)?.[1]
+  if (!id) return Promise.resolve()
+  const line = `\x1elocalaws:logged ${id}\n`
+  const write = w => new Promise(resolve => w(line, () => resolve()))
+  return Promise.all([write(writeOut), write(writeErr)])
+}
+
 const post = (suffix, body, headers = {}) =>
-  flushEgress().then(() => call('POST', suffix, body, {
+  flushEgress().then(() => markLogs(suffix)).then(() => call('POST', suffix, body, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(body),
     ...headers,

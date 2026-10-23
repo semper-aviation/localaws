@@ -759,8 +759,10 @@ func (w *worker) handleResponse(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > MaxSyncPayloadBytes {
+		w.awaitLogs(inv)
 		inv.finish(errorResult("Function.ResponseSizeTooLarge", "Response payload size exceeded maximum allowed payload size (6291556 bytes)."))
 	} else {
+		w.awaitLogs(inv)
 		inv.finish(&Result{Payload: body})
 	}
 	rw.WriteHeader(http.StatusAccepted)
@@ -774,6 +776,7 @@ func (w *worker) handleError(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, `{"errorMessage":"unknown request id","errorType":"InvalidRequestID"}`, http.StatusBadRequest)
 		return
 	}
+	w.awaitLogs(inv)
 	inv.finish(functionError(body, r.Header.Get("Lambda-Runtime-Function-Error-Type")))
 	rw.WriteHeader(http.StatusAccepted)
 	_, _ = rw.Write([]byte(`{"status":"OK"}`))
@@ -797,6 +800,26 @@ func (w *worker) handleInitError(rw http.ResponseWriter, r *http.Request) {
 	_, _ = rw.Write([]byte(`{"status":"OK"}`))
 }
 
+// logMark starts the line bootstrap.cjs writes to stdout and stderr, followed
+// by the request id, before it answers an invocation. The answer and the
+// handler's log lines arrive on different connections, so without it the
+// answer can overtake log lines still in the pipes.
+const logMark = "\x1elocalaws:logged "
+
+// logWait bounds the wait for the mark, should the handler have closed or
+// replaced stdout.
+const logWait = time.Second
+
+// awaitLogs waits until both pumps have read up to the runtime's mark for inv,
+// so its logs are complete when finish takes them.
+func (w *worker) awaitLogs(inv *invocation) {
+	select {
+	case <-inv.logged:
+	case <-w.exited:
+	case <-time.After(logWait):
+	}
+}
+
 // maxLogLineBytes is what a log line keeps; Lambda truncates log events at
 // 256 KB.
 const maxLogLineBytes = 256 * 1024
@@ -812,6 +835,12 @@ func (w *worker) pump(r io.Reader) {
 		w.mu.Lock()
 		inv := w.current
 		w.mu.Unlock()
+		if id, ok := strings.CutPrefix(line, logMark); ok {
+			if inv != nil && inv.id == id {
+				inv.markLogged()
+			}
+			continue
+		}
 		if inv != nil {
 			inv.appendLog(line)
 		}
