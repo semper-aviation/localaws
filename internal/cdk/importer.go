@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -409,12 +410,19 @@ func (st *stack) function(r *resource, name string, opts Options, coll *collate.
 
 // handler is a function's handler relative to the repository: Lambda's
 // Handler (or, for an image, the command) inside the code's asset directory.
+// An image's command is relative to its task root, where the Dockerfile may
+// copy the asset directory anywhere: a per-function bundle often goes under
+// the command's own directory. When the asset directory does not hold the
+// command's module, the command is taken relative to the repository, which
+// localaws runs as the task root and whose build mirrors the image's layout.
 func (st *stack) handler(r *resource, opts Options) (string, error) {
 	handler, _ := r.props["Handler"].(string)
+	image := false
 	if handler == "" {
-		if image, ok := r.props["ImageConfig"].(map[string]any); ok {
-			if command, ok := image["Command"].([]any); ok && len(command) > 0 {
+		if config, ok := r.props["ImageConfig"].(map[string]any); ok {
+			if command, ok := config["Command"].([]any); ok && len(command) > 0 {
 				handler, _ = command[0].(string)
+				image = true
 			}
 		}
 	}
@@ -435,10 +443,28 @@ func (st *stack) handler(r *resource, opts Options) (string, error) {
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(st.dir, dir)
 	}
+	if image && opts.RepoRoot != "" && !moduleExists(dir, handler) {
+		return handler, nil
+	}
 	if opts.RepoRoot != "" {
 		dir = rel(opts.RepoRoot, dir)
 	}
 	return path.Join(filepath.ToSlash(dir), handler), nil
+}
+
+// moduleExists reports whether dir holds the handler's module, with any of
+// the extensions the runtime loads.
+func moduleExists(dir, handler string) bool {
+	module := handler
+	if i := strings.LastIndex(module, "."); i >= 0 {
+		module = module[:i]
+	}
+	for _, extension := range []string{".js", ".mjs", ".cjs"} {
+		if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(module)+extension)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 func rel(base, target string) string {

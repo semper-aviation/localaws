@@ -194,11 +194,27 @@ func TestReadsHandlersFromCodeAssets(t *testing.T) {
 		"Staged": {"Type": "AWS::Lambda::Function", "Properties": {"FunctionName": "staged", "Handler": "index.handler", "Code": {"S3Bucket": "b", "S3Key": "fff.zip"}},
 			"Metadata": {"aws:asset:path": "asset.fff"}},
 		"Image": {"Type": "AWS::Lambda::Function", "Properties": {"FunctionName": "image", "PackageType": "Image",
-			"Code": {"ImageUri": {"Fn::Sub": "1.dkr.ecr.r.${AWS::URLSuffix}/repo:999"}}, "ImageConfig": {"Command": ["dist/img.handler"]}}}
+			"Code": {"ImageUri": {"Fn::Sub": "1.dkr.ecr.r.${AWS::URLSuffix}/repo:999"}}, "ImageConfig": {"Command": ["dist/img.handler"]}}},
+		"Context": {"Type": "AWS::Lambda::Function", "Properties": {"FunctionName": "context", "PackageType": "Image",
+			"Code": {"ImageUri": {"Fn::Sub": "1.dkr.ecr.r.${AWS::URLSuffix}/repo:888"}}, "ImageConfig": {"Command": ["index.handler"]}}},
+		"Bundle": {"Type": "AWS::Lambda::Function", "Properties": {"FunctionName": "bundle", "PackageType": "Image",
+			"Code": {"ImageUri": {"Fn::Sub": "1.dkr.ecr.r.${AWS::URLSuffix}/repo:777"}}, "ImageConfig": {"Command": ["dist/stacks/fn/handler/index.handler"]}}}
 	}}`), 0o644)
+	// An image built from its own directory, copied to the task root.
+	context := filepath.Join(repo, "services", "img")
+	_ = os.MkdirAll(context, 0o755)
+	_ = os.WriteFile(filepath.Join(context, "index.js"), nil, 0o644)
+	// A bundle copied under the command's directory in its image
+	// (COPY . ${LAMBDA_TASK_ROOT}/dist/stacks/fn/handler/), which the
+	// repository's own build lays out the same way.
+	bundle := filepath.Join(repo, "cdk.out", "bundles", "fn")
+	_ = os.MkdirAll(bundle, 0o755)
+	_ = os.WriteFile(filepath.Join(bundle, "index.js"), nil, 0o644)
 	_ = os.WriteFile(filepath.Join(out, "app.assets.json"), []byte(`{
 		"files": {"abc": {"source": {"path": "`+filepath.Join(repo, "services", "zip")+`", "packaging": "zip"}}},
-		"dockerImages": {"999": {"source": {"directory": "`+repo+`"}}}}`), 0o644)
+		"dockerImages": {"999": {"source": {"directory": "`+repo+`"}},
+			"888": {"source": {"directory": "`+context+`"}},
+			"777": {"source": {"directory": "`+bundle+`"}}}}`), 0o644)
 	read := t.TempDir()
 	_ = os.CopyFS(read, os.DirFS(out))
 
@@ -213,10 +229,12 @@ func TestReadsHandlersFromCodeAssets(t *testing.T) {
 		got[fn.Name] = fn.Handler
 	}
 	want := map[string]string{
-		"zip":    "services/zip/index.handler",
-		"meta":   "services/meta/main.run",
-		"staged": ".localaws/cdk.out/asset.fff/index.handler",
-		"image":  "dist/img.handler",
+		"zip":     "services/zip/index.handler",
+		"meta":    "services/meta/main.run",
+		"staged":  ".localaws/cdk.out/asset.fff/index.handler",
+		"image":   "dist/img.handler",
+		"context": "services/img/index.handler",
+		"bundle":  "dist/stacks/fn/handler/index.handler",
 	}
 	for k, v := range want {
 		if got[k] != v {
