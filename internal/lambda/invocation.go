@@ -31,6 +31,8 @@ type invocation struct {
 	timer    *time.Timer
 	logs     []string
 	dropped  int
+	marks    int
+	logged   chan struct{} // closed once both pumps read the runtime's log mark
 }
 
 func newInvocation(function string, payload []byte, source string) *invocation {
@@ -44,6 +46,7 @@ func newInvocation(function string, payload []byte, source string) *invocation {
 		source:   source,
 		enqueued: time.Now(),
 		done:     make(chan struct{}),
+		logged:   make(chan struct{}),
 	}
 }
 
@@ -80,6 +83,16 @@ func (inv *invocation) finish(res *Result) bool {
 		}
 	})
 	return first
+}
+
+// markLogged counts the runtime's log mark on one of stdout and stderr.
+func (inv *invocation) markLogged() {
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	inv.marks++
+	if inv.marks == 2 {
+		close(inv.logged)
+	}
 }
 
 func (inv *invocation) appendLog(line string) {
