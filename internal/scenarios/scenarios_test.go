@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -538,6 +539,47 @@ func TestHTTPStepsReachOnlyThisMachine(t *testing.T) {
 	}
 	if len(got) != before+2 { // the redirect and the failure reach the server; the remote host does not
 		t.Errorf("%d more requests, want 2: %q", len(got)-before, got[before:])
+	}
+}
+
+// In a Compose stack localaws's base URL is http://localaws:4566, a name
+// that is not localhost; its own API must still be reachable.
+func TestHTTPStepsReachLocalawsByItsBaseHost(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.Host+r.URL.RequestURI())
+		mu.Unlock()
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "http://localaws:4566/_localaws/api/status", http.StatusFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok": true}`)
+	}))
+	defer srv.Close()
+	config := `{
+	  "seed": {"steps": [{"http": "POST", "url": "/_localaws/api/increase/seed", "body": {"company": "c"}}]},
+	  "redirect": {"steps": [{"http": "GET", "url": "/redirect"}]},
+	  "other-host": {"params": {"host": {"default": "api.example.com"}}, "steps": [{"http": "GET", "url": "http://{{params.host}}:4566/x"}]}
+	}`
+	r := New(mustSet(t, config), Deps{BaseURL: "http://localaws:4566"})
+	// Every host dials the test server; the URL keeps the name.
+	r.deps.HTTPClient.Transport = &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}}
+	if run := runToEnd(t, r, "seed", nil, false); run.Status != StatusSucceeded {
+		t.Fatalf("seed: %s", run.Error)
+	}
+	if run := runToEnd(t, r, "redirect", nil, false); run.Status != StatusSucceeded {
+		t.Fatalf("redirect: %s", run.Error)
+	}
+	if run := runToEnd(t, r, "other-host", nil, false); run.Status != StatusFailed || !strings.Contains(run.Error, "refusing a host that is not this machine") {
+		t.Fatalf("other-host: %s %s", run.Status, run.Error)
+	}
+	want := []string{"POST localaws:4566/_localaws/api/increase/seed", "GET localaws:4566/redirect", "GET localaws:4566/_localaws/api/status"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("requests %q, want %q", got, want)
 	}
 }
 
