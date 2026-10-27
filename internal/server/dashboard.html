@@ -942,6 +942,8 @@ function mailDetail(m) {
       <button class="act" data-mailresend="${esc(m.id)}">Resend message.created</button></div>
     <h3>Body</h3><iframe sandbox srcdoc="${esc(m.body)}" style="height:260px"></iframe>
     ${list(m.attachments).length ? `<h3>Attachments</h3><pre>${list(m.attachments).map(a => `${esc(a.filename)}  ${esc(a.content_type)}  ${a.size} B`).join('\n')}</pre>` : ''}
+    ${m.metadata && Object.keys(m.metadata).length ? `<h3>Metadata</h3><pre>${esc(Object.entries(m.metadata).map(([k, v]) => `${k}: ${v}`).join('\n'))}</pre>` : ''}
+    ${list(m.headers).length ? `<h3>Headers</h3><pre>${esc(list(m.headers).map(h => `${h.name}: ${h.value}`).join('\n'))}</pre>` : ''}
     <h3>Webhooks</h3>${sends ? `<div class="wrap"><table>${sends}</table></div>` : '<p class="muted">None sent.</p>'}
     ${last && last.response ? `<h3>Last answer</h3><pre>${esc(pretty(last.response))}</pre>` : ''}</div>`
 }

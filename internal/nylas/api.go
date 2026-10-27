@@ -68,6 +68,12 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rest := parts[2:]
+	if len(rest) > 0 && grant.GrantStatus != "valid" {
+		// The grant itself still reads (with its status); its mailbox does
+		// not, as Nylas can no longer reach the provider for it.
+		writeError(w, http.StatusUnauthorized, errAuthentication, "Unauthorized")
+		return
+	}
 	switch {
 	case len(rest) == 0 && r.Method == http.MethodGet:
 		writeData(w, grantJSON(grant))
@@ -75,6 +81,8 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.serveFolders(w, r, grant, rest[1:])
 	case len(rest) == 1 && rest[0] == "messages" && r.Method == http.MethodGet:
 		s.listMessages(w, r, grant)
+	case len(rest) == 2 && rest[0] == "messages" && rest[1] == "send":
+		s.serveSend(w, r, grant)
 	case len(rest) == 2 && rest[0] == "messages":
 		s.serveMessage(w, r, grant, rest[1])
 	case len(rest) >= 1 && rest[0] == "threads" && r.Method == http.MethodGet:
@@ -87,12 +95,16 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func grantJSON(g Grant) map[string]any {
+	scope := g.Scope
+	if scope == nil {
+		scope = []string{}
+	}
 	out := map[string]any{
 		"id":           g.ID,
 		"provider":     g.Provider,
-		"grant_status": "valid",
+		"grant_status": g.GrantStatus,
 		"email":        g.Email,
-		"scope":        []string{},
+		"scope":        scope,
 		"settings":     map[string]any{},
 		"created_at":   g.CreatedAt,
 		"updated_at":   g.CreatedAt,
@@ -176,7 +188,7 @@ func page(w http.ResponseWriter, q url.Values, n int) (start, end int, next stri
 
 func (s *Store) listMessages(w http.ResponseWriter, r *http.Request, g Grant) {
 	q := r.URL.Query()
-	keep, ok := messageFilter(w, q)
+	keep, ok := messageFilter(w, q, g)
 	if !ok {
 		return
 	}
@@ -192,14 +204,16 @@ func (s *Store) listMessages(w http.ResponseWriter, r *http.Request, g Grant) {
 	}
 	data := []any{}
 	for _, m := range matched[start:end] {
-		data = append(data, m)
+		data = append(data, m.view(q.Get("fields")))
 	}
 	writePage(w, data, next)
 }
 
 // messageFilter builds the list query's filters
 // (https://developer.nylas.com/docs/reference/api/messages/get-messages/).
-func messageFilter(w http.ResponseWriter, q url.Values) (func(Message) bool, bool) {
+// The subject filter answers nothing on a Microsoft grant, as it did live
+// even for an exact subject.
+func messageFilter(w http.ResponseWriter, q url.Values, g Grant) (func(Message) bool, bool) {
 	var tests []func(Message) bool
 	has := func(list []Participant, emails string) bool {
 		for _, e := range strings.Split(emails, ",") {
@@ -231,7 +245,7 @@ func messageFilter(w http.ResponseWriter, q url.Values) (func(Message) bool, boo
 		})
 	}
 	if v := q.Get("subject"); v != "" {
-		tests = append(tests, func(m Message) bool { return m.Subject == v })
+		tests = append(tests, func(m Message) bool { return g.Provider != "microsoft" && m.Subject == v })
 	}
 	if v := q.Get("thread_id"); v != "" {
 		tests = append(tests, func(m Message) bool { return m.ThreadID == v })
@@ -290,7 +304,7 @@ func (s *Store) serveMessage(w http.ResponseWriter, r *http.Request, g Grant, id
 	}
 	switch r.Method {
 	case http.MethodGet:
-		writeData(w, m)
+		writeData(w, m.view(r.URL.Query().Get("fields")))
 	case http.MethodPut:
 		var p Patch
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -361,7 +375,7 @@ func thread(g Grant, messages []Message) map[string]any {
 		"id": latest.ThreadID, "grant_id": g.ID, "object": "thread", "subject": earliest.Subject,
 		"participants": participants, "message_ids": ids, "draft_ids": []string{}, "folders": folders,
 		"snippet": latest.Snippet, "unread": unread, "starred": starred, "has_attachments": attachments,
-		"has_drafts": false, "earliest_message_date": earliest.Date, "latest_draft_or_message": latest,
+		"has_drafts": false, "earliest_message_date": earliest.Date, "latest_draft_or_message": latest.view(""),
 	}
 	if lastReceived > 0 {
 		out["latest_message_received_date"] = lastReceived
@@ -473,9 +487,11 @@ type NotificationData struct {
 	Object        map[string]any `json:"object"`
 }
 
-// Notify builds the notification of type event about m.
+// Notify builds the notification of type event about m. Its object is the
+// message as the API returns it by default: with its metadata, without
+// headers.
 func (s *Store) Notify(event string, m Message, at time.Time) Notification {
-	raw, _ := json.Marshal(m)
+	raw, _ := json.Marshal(m.view(""))
 	var object map[string]any
 	_ = json.Unmarshal(raw, &object)
 	if strings.HasSuffix(event, ".truncated") {
@@ -485,6 +501,33 @@ func (s *Store) Notify(event string, m Message, at time.Time) Notification {
 		SpecVersion:            "1.0",
 		Type:                   event,
 		Source:                 s.Source(m.GrantID),
+		ID:                     newID(10),
+		Time:                   at.Unix(),
+		WebhookDeliveryAttempt: 1,
+		Data:                   NotificationData{ApplicationID: s.ApplicationID, Object: object},
+	}
+}
+
+// grantNotificationCodes are the codes of Nylas's grant notifications.
+var grantNotificationCodes = map[string]int{"grant.expired": 25009, "grant.deleted": 25013, "grant.updated": 25014}
+
+// NotifyGrant builds the notification of type event (grant.expired,
+// grant.deleted or grant.updated) about g, from Nylas's system source.
+func (s *Store) NotifyGrant(event string, g Grant, at time.Time) Notification {
+	object := map[string]any{
+		"code":           grantNotificationCodes[event],
+		"grant_id":       g.ID,
+		"integration_id": "localaws-" + g.Provider,
+		"provider":       g.Provider,
+		"email":          g.Email,
+	}
+	if event == "grant.expired" {
+		object["grant_updated_at"] = g.CreatedAt
+	}
+	return Notification{
+		SpecVersion:            "1.0",
+		Type:                   event,
+		Source:                 "/nylas/system",
 		ID:                     newID(10),
 		Time:                   at.Unix(),
 		WebhookDeliveryAttempt: 1,

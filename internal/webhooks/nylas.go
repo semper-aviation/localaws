@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,7 +15,9 @@ import (
 )
 
 // nylasEvent is the notification to send: the body given, else one about
-// the local Nylas's message req.Ref names (the newest for "" or "latest").
+// the local Nylas's message req.Ref names (the newest for "" or "latest"),
+// or, for grant.expired, grant.deleted and grant.updated, about the grant
+// req.Ref names (by id or email; a deleted one is still known).
 func (s *Sender) nylasEvent(req Request) ([]byte, string, error) {
 	event := orDefault(req.Event, "message.created")
 	if len(req.Body) > 0 {
@@ -22,6 +25,23 @@ func (s *Sender) nylasEvent(req Request) ([]byte, string, error) {
 	}
 	if s.Nylas == nil {
 		return nil, "", errors.New("no local Nylas to report on; pass --body with the notification")
+	}
+	if strings.HasPrefix(event, "grant.") {
+		if !slices.Contains([]string{"grant.expired", "grant.deleted", "grant.updated"}, event) {
+			return nil, "", fmt.Errorf("the local Nylas builds grant.expired, grant.deleted and grant.updated, not %s; pass --body", event)
+		}
+		if req.Ref == "" {
+			return nil, "", fmt.Errorf("%s needs the grant's id or email", event)
+		}
+		g, ok := s.Nylas.Grant(req.Ref)
+		if !ok {
+			g, ok = s.Nylas.DeletedGrant(req.Ref)
+		}
+		if !ok {
+			return nil, "", fmt.Errorf("no grant %s in the local Nylas", req.Ref)
+		}
+		raw, err := json.Marshal(s.Nylas.NotifyGrant(event, g, time.Now()))
+		return raw, event, err
 	}
 	m, ok := s.Nylas.Find(req.Ref)
 	if !ok {
@@ -75,18 +95,26 @@ func (s *Sender) recordNylas(body []byte, res Result) {
 }
 
 // nylasActions are the Events tab's Nylas actions: an email arriving, as
-// the Inbox tab composes it, and a notification about a stored message.
+// the Inbox tab composes it, a notification about a stored message, a grant
+// expiring or being deleted, and what the code's own sends meet.
 func (s *Sender) nylasActions() []Action {
 	if s.Nylas == nil {
 		return nil
 	}
 	mailbox := Field{Name: "to", Label: "To (the inbox)", Help: "Comma-separated; the first with a grant is the mailbox (one is made for a new address). Empty in a follow-up."}
+	grant := Field{Name: "grant", Label: "Grant (the mailbox)", Strict: true}
 	for _, g := range s.Nylas.Grants() {
 		mailbox.Options = append(mailbox.Options, Option{Value: g.Email, Label: g.Name})
+		grant.Options = append(grant.Options, Option{Value: g.ID, Label: g.Email + " · " + g.Provider + " · " + g.GrantStatus})
 	}
 	if len(mailbox.Options) > 0 {
 		mailbox.Value = mailbox.Options[0].Value
+		grant.Value = grant.Options[0].Value
+	} else {
+		grant.Help = "No grant yet: list one in localaws.json nylas.grants, or receive an email."
 	}
+	sending := s.Nylas.Sending()
+	num := func(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 	recent := s.Nylas.Messages("")
 	if len(recent) > 20 {
 		recent = recent[:20]
@@ -113,6 +141,22 @@ func (s *Sender) nylasActions() []Action {
 				thread}},
 		{Name: "notify", Label: "Notify about a stored message", Help: "Sends a notification about mail already in the local Nylas.",
 			Fields: []Field{message, {Name: "event", Label: "Event type", Value: "message.created", Options: options("message.created", "message.updated", "message.created.truncated"), Strict: true}}},
+		{Name: "expire-grant", Label: "A grant expires", Help: "Marks the grant invalid, as a changed password or a revoked consent does, and sends grant.expired. GET /v3/grants/{id} still answers, with grant_status invalid; the mailbox's routes answer 401 until `localaws email grant <id> valid`.",
+			Fields: []Field{grant}},
+		{Name: "delete-grant", Label: "A grant is deleted", Help: "Removes the grant and its mail, as deleting it in Nylas does, and sends grant.deleted; the API then answers grant.not_found. `localaws email grant <id> valid` (or `localaws reset nylas`) brings a configured one back.",
+			Fields: []Field{grant}},
+		{Name: "send-fault", Label: "Fail the next sends", Help: "What POST …/messages/send meets instead of sending: 429 with Retry-After (Microsoft allows 30 sends a minute and 4 at once per mailbox), a 500, 502 or 504 that sends nothing and is cached against the Idempotency-Key, as Nylas caches a settled 5xx, a hang past the client's 150 s timeout that still sends the mail, or a connection dropped after the mail went out. Sends no webhook.",
+			Fields: []Field{
+				{Name: "fault", Label: "Fault", Value: "429", Options: options(append([]string{"none"}, nylas.FaultKinds...)...), Strict: true},
+				{Name: "count", Label: "How many sends", Value: "1"},
+				{Name: "retryAfter", Label: "Retry-After (seconds, with 429)", Value: "30"},
+				{Name: "hang", Label: "Hang (seconds)", Value: "160"}}},
+		{Name: "send-timing", Label: "Send timing", Help: "How long a send takes to answer (live: 1.5 s, 6 s with an attachment), how long after it the Sent copy's message.created follows (live: about 2 s), and whether a message.updated follows that, as the copy moving from the Outbox to Sent produces. Sends no webhook.",
+			Fields: []Field{
+				{Name: "latency", Label: "Latency (seconds)", Value: num(sending.LatencySeconds)},
+				{Name: "attachmentLatency", Label: "Latency with an attachment (seconds)", Value: num(sending.AttachmentLatencySeconds)},
+				{Name: "copyDelay", Label: "Sent copy's webhook after (seconds)", Value: num(sending.CopyDelaySeconds)},
+				{Name: "copyUpdated", Label: "message.updated after the copy", Value: strconv.FormatBool(sending.CopyUpdated), Options: options("false", "true"), Strict: true}}},
 	}
 }
 
@@ -129,6 +173,15 @@ func participants(ps []nylas.Participant) string {
 func (s *Sender) actNylas(ctx context.Context, action string, f map[string]string) (ActResult, error) {
 	if s.Nylas == nil {
 		return ActResult{}, errors.New("no local Nylas")
+	}
+	switch action {
+	case "expire-grant", "delete-grant":
+		return s.actNylasGrant(ctx, action, f["grant"])
+	case "send-fault", "send-timing":
+		return s.actNylasSending(action, f)
+	case "receive", "notify":
+	default:
+		return ActResult{}, unknownAction("nylas", action)
 	}
 	id, event := f["message"], orDefault(f["event"], "message.created")
 	var out ActResult
@@ -157,4 +210,93 @@ func (s *Sender) actNylas(ctx context.Context, action string, f map[string]strin
 	}
 	out.Results = []Result{res}
 	return out, nil
+}
+
+// actNylasGrant expires or deletes a grant and sends the notification Nylas
+// sends about it; the grant's change stands even when that fails.
+func (s *Sender) actNylasGrant(ctx context.Context, action, ref string) (ActResult, error) {
+	if ref == "" {
+		return ActResult{}, errors.New("pick a grant")
+	}
+	var (
+		g     nylas.Grant
+		err   error
+		event string
+		state string
+	)
+	if action == "expire-grant" {
+		g, err = s.Nylas.SetGrantStatus(ref, "invalid")
+		event, state = "grant.expired", "invalid"
+	} else {
+		g, err = s.Nylas.DeleteGrant(ref)
+		event, state = "grant.deleted", "deleted"
+	}
+	if err != nil {
+		return ActResult{}, err
+	}
+	out := ActResult{Object: g}
+	res, err := s.Send(ctx, Request{Provider: "nylas", Event: event, Ref: g.ID})
+	if err != nil {
+		out.Summary = fmt.Sprintf("grant %s (%s) is %s, but no notification went out: %v", g.ID, g.Email, state, err)
+		return out, nil
+	}
+	out.Results = []Result{res}
+	return out, nil
+}
+
+// actNylasSending sets the send knobs.
+func (s *Sender) actNylasSending(action string, f map[string]string) (ActResult, error) {
+	seconds := func(name string) (time.Duration, error) {
+		v := strings.TrimSpace(f[name])
+		if v == "" {
+			return 0, nil
+		}
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("%s takes a number of seconds, not %q", name, v)
+		}
+		return time.Duration(n * float64(time.Second)), nil
+	}
+	if action == "send-fault" {
+		fault := nylas.Fault{Kind: f["fault"], Remaining: 1}
+		if fault.Kind == "none" {
+			fault.Kind = ""
+		}
+		if v := strings.TrimSpace(f["count"]); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return ActResult{}, fmt.Errorf("count takes a whole number of sends, not %q", v)
+			}
+			fault.Remaining = n
+		}
+		var err error
+		if fault.RetryAfter, err = seconds("retryAfter"); err != nil {
+			return ActResult{}, err
+		}
+		if fault.Hang, err = seconds("hang"); err != nil {
+			return ActResult{}, err
+		}
+		if err := s.Nylas.SetFault(fault); err != nil {
+			return ActResult{}, err
+		}
+	} else {
+		t := s.Nylas.Timing()
+		var err error
+		for name, d := range map[string]*time.Duration{"latency": &t.Latency, "attachmentLatency": &t.AttachmentLatency, "copyDelay": &t.CopyDelay} {
+			if strings.TrimSpace(f[name]) == "" {
+				continue
+			}
+			if *d, err = seconds(name); err != nil {
+				return ActResult{}, err
+			}
+		}
+		if v := strings.TrimSpace(f["copyUpdated"]); v != "" {
+			if t.CopyUpdated, err = strconv.ParseBool(v); err != nil {
+				return ActResult{}, fmt.Errorf("copyUpdated is true or false, not %q", v)
+			}
+		}
+		s.Nylas.SetTiming(t)
+	}
+	sending := s.Nylas.Sending()
+	return ActResult{Summary: sending.Describe(), Object: sending}, nil
 }

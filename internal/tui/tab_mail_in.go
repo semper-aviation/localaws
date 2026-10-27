@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,8 +44,13 @@ type inboxMessage struct {
 		ContentType string `json:"content_type"`
 		Size        int    `json:"size"`
 	} `json:"attachments"`
-	Unread     bool            `json:"unread"`
-	Starred    bool            `json:"starred"`
+	Unread   bool              `json:"unread"`
+	Starred  bool              `json:"starred"`
+	Metadata map[string]string `json:"metadata"`
+	Headers  []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"headers"`
 	Deliveries []inboxDelivery `json:"deliveries"`
 }
 
@@ -216,6 +223,16 @@ func renderInbox(m inboxMessage) string {
 		files = append(files, fmt.Sprintf("%s  %s  %d B  %s", a.Filename, a.ContentType, a.Size, styleMuted.Render(a.ID)))
 	}
 	d.section("Attachments", strings.Join(files, "\n"))
+	var meta []string
+	for _, k := range slices.Sorted(maps.Keys(m.Metadata)) {
+		meta = append(meta, k+": "+m.Metadata[k])
+	}
+	d.section("Metadata", strings.Join(meta, "\n"))
+	var headers []string
+	for _, h := range m.Headers {
+		headers = append(headers, h.Name+": "+h.Value)
+	}
+	d.section("Headers", strings.Join(headers, "\n"))
 	var sends []string
 	for _, x := range m.Deliveries {
 		line := clock(x.At) + "  " + x.Event + "  "

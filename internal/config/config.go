@@ -584,20 +584,39 @@ type Stripe struct {
 }
 
 // Nylas configures the Nylas fake: the mailboxes (grants) it starts with,
-// and the application id its notifications carry. Composing mail to an
-// address with no grant creates one.
+// the application id its notifications carry, and how a send behaves.
+// Composing mail to an address with no grant creates one.
 type Nylas struct {
 	ApplicationID string       `json:"applicationId"`
 	Grants        []NylasGrant `json:"grants"`
+	Send          NylasSend    `json:"send"`
 }
 
 // NylasGrant is a connected mailbox. Provider is google (the default),
-// microsoft or imap, which decides the folder ids.
+// microsoft or imap, which decides the folder ids. Scope is what the
+// mailbox consented to, as Nylas lists it (bare names are given the
+// provider's prefix); left out, the grant gets the scopes an operator
+// sign-in asks for, and [] gives it none. GrantStatus is valid (the
+// default) or invalid, an expired grant.
 type NylasGrant struct {
-	GrantID  string `json:"grantId"`
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Provider string `json:"provider"`
+	GrantID     string   `json:"grantId"`
+	Email       string   `json:"email"`
+	Name        string   `json:"name"`
+	Provider    string   `json:"provider"`
+	Scope       []string `json:"scope"`
+	GrantStatus string   `json:"grantStatus"`
+}
+
+// NylasSend is how POST /v3/grants/{grant}/messages/send behaves: how
+// long it takes (what Nylas took live: 1.5 s, 6 s with an attachment), how
+// long after it the Sent copy's message.created arrives (about 2 s live),
+// and whether a message.updated follows it, as the copy moving from the
+// Outbox to Sent produces. A nil duration takes the default.
+type NylasSend struct {
+	LatencySeconds           *float64 `json:"latencySeconds"`
+	AttachmentLatencySeconds *float64 `json:"attachmentLatencySeconds"`
+	CopyDelaySeconds         *float64 `json:"copyDelaySeconds"`
+	CopyUpdated              bool     `json:"copyUpdated"`
 }
 
 // ReplayService configures one recorded partner API, keyed by the env var
@@ -732,11 +751,19 @@ func load(path string, withManifest bool) (*Local, *Manifest, error) {
 		if p := g.Provider; p != "" && p != "google" && p != "microsoft" && p != "imap" {
 			return nil, nil, fmt.Errorf("%s: nylas.grants[%d].provider must be google, microsoft or imap", abs, i)
 		}
+		if st := g.GrantStatus; st != "" && st != "valid" && st != "invalid" {
+			return nil, nil, fmt.Errorf("%s: nylas.grants[%d].grantStatus must be valid or invalid", abs, i)
+		}
 		for _, key := range []string{g.GrantID, strings.ToLower(g.Email)} {
 			if seenGrants[key] {
 				return nil, nil, fmt.Errorf("%s: nylas.grants lists %s twice", abs, key)
 			}
 			seenGrants[key] = true
+		}
+	}
+	for name, v := range map[string]*float64{"latencySeconds": local.Nylas.Send.LatencySeconds, "attachmentLatencySeconds": local.Nylas.Send.AttachmentLatencySeconds, "copyDelaySeconds": local.Nylas.Send.CopyDelaySeconds} {
+		if v != nil && *v < 0 {
+			return nil, nil, fmt.Errorf("%s: nylas.send.%s cannot be negative", abs, name)
 		}
 	}
 	for pair, t := range local.HubSpot.AssociationTypes {

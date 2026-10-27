@@ -2,12 +2,15 @@
 // messages, threads and attachments, answered with Nylas's response
 // envelopes and error shapes. Messages arrive through Compose (the inbound
 // email simulator) rather than from a mailbox; the server then sends the
-// message.created notification a real arrival would.
+// message.created notification a real arrival would. The code's own sends
+// (send.go) are stored in the grant's Sent folder and answered as Nylas
+// answers them, idempotency and all.
 package nylas
 
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,13 +27,102 @@ import (
 	"time"
 )
 
-// Grant is a connected mailbox.
+// Grant is a connected mailbox. Scope is what it consented to, as Nylas
+// lists it (Google's scopes as https://www.googleapis.com/auth/… URLs,
+// Microsoft's prefixed https://graph.microsoft.com/); GrantStatus is valid,
+// or invalid once its credentials expired.
 type Grant struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	Name      string `json:"name,omitempty"`
-	Provider  string `json:"provider"`
-	CreatedAt int64  `json:"created_at"`
+	ID          string   `json:"id"`
+	Email       string   `json:"email"`
+	Name        string   `json:"name,omitempty"`
+	Provider    string   `json:"provider"`
+	GrantStatus string   `json:"grant_status"`
+	Scope       []string `json:"scope"`
+	CreatedAt   int64    `json:"created_at"`
+}
+
+const (
+	googleScopePrefix = "https://www.googleapis.com/auth/"
+	graphScopePrefix  = "https://graph.microsoft.com/"
+)
+
+// DefaultScopes are the scopes an operator sign-in asks for: Gmail's
+// readonly, modify, send, compose and labels; Microsoft's Mail.Read,
+// Mail.ReadWrite and Mail.Send. IMAP grants have none.
+func DefaultScopes(provider string) []string {
+	switch provider {
+	case "google":
+		return NormalizeScopes(provider, []string{"gmail.readonly", "gmail.modify", "gmail.send", "gmail.compose", "gmail.labels"})
+	case "microsoft":
+		return NormalizeScopes(provider, []string{"Mail.Read", "Mail.ReadWrite", "Mail.Send"})
+	}
+	return []string{}
+}
+
+// NormalizeScopes writes scopes as Nylas returns them for the provider: a
+// bare Gmail scope gets its https://www.googleapis.com/auth/ prefix and a
+// bare Graph permission https://graph.microsoft.com/, while URLs and the
+// OpenID scopes (openid, email, profile, offline_access) stay as they are.
+func NormalizeScopes(provider string, scopes []string) []string {
+	out := []string{}
+	for _, sc := range scopes {
+		sc = strings.TrimSpace(sc)
+		if sc == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(sc, "://"), slices.Contains([]string{"openid", "email", "profile", "offline_access"}, strings.ToLower(sc)):
+		case provider == "google":
+			sc = googleScopePrefix + sc
+		case provider == "microsoft":
+			sc = graphScopePrefix + sc
+		}
+		if !slices.Contains(out, sc) {
+			out = append(out, sc)
+		}
+	}
+	return out
+}
+
+// scopeKey is a scope without its provider prefix, lower-cased, for
+// comparing what a grant holds against Nylas's scope table.
+func scopeKey(scope string) string {
+	k := strings.ToLower(strings.TrimSpace(scope))
+	k = strings.TrimPrefix(k, strings.ToLower(googleScopePrefix))
+	return strings.TrimPrefix(k, strings.ToLower(graphScopePrefix))
+}
+
+func (g Grant) holds(scopes ...string) bool {
+	held := map[string]bool{}
+	for _, sc := range g.Scope {
+		held[scopeKey(sc)] = true
+	}
+	for _, sc := range scopes {
+		if !held[scopeKey(sc)] {
+			return false
+		}
+	}
+	return true
+}
+
+// MaySend reports whether the grant's scopes let it send, by Nylas's scope
+// table: Google with gmail.send, gmail.compose or gmail.modify (or the full
+// mail.google.com scope), Microsoft with Mail.Send and Mail.ReadWrite (or
+// Mail.ReadWrite.Shared). IMAP grants have no scopes to check.
+func (g Grant) MaySend() bool {
+	switch g.Provider {
+	case "google":
+		return g.holds("gmail.send") || g.holds("gmail.compose") || g.holds("gmail.modify") || g.holds("https://mail.google.com/")
+	case "microsoft":
+		return g.holds("Mail.Send", "Mail.ReadWrite") || g.holds("Mail.Send", "Mail.ReadWrite.Shared")
+	}
+	return true
+}
+
+// Header is one RFC 822 header of a message.
+type Header struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 // Participant is a sender or recipient.
@@ -53,24 +145,61 @@ type Attachment struct {
 }
 
 // Message is an email as GET /v3/grants/{grant}/messages/{id} returns it.
+// Metadata is what a send attached; Headers are the message's Message-ID,
+// In-Reply-To and References and any custom headers a send set, which the
+// API returns only when asked with ?fields= (see view) and a notification
+// leaves out, as Nylas's do.
 type Message struct {
-	Object      string        `json:"object"`
-	ID          string        `json:"id"`
-	GrantID     string        `json:"grant_id"`
-	ThreadID    string        `json:"thread_id"`
-	Subject     string        `json:"subject"`
-	From        []Participant `json:"from"`
-	To          []Participant `json:"to"`
-	Cc          []Participant `json:"cc"`
-	Bcc         []Participant `json:"bcc"`
-	ReplyTo     []Participant `json:"reply_to"`
-	Date        int64         `json:"date"`
-	Folders     []string      `json:"folders"`
-	Snippet     string        `json:"snippet"`
-	Body        string        `json:"body"`
-	Attachments []Attachment  `json:"attachments"`
-	Unread      bool          `json:"unread"`
-	Starred     bool          `json:"starred"`
+	Object      string            `json:"object"`
+	ID          string            `json:"id"`
+	GrantID     string            `json:"grant_id"`
+	ThreadID    string            `json:"thread_id"`
+	Subject     string            `json:"subject"`
+	From        []Participant     `json:"from"`
+	To          []Participant     `json:"to"`
+	Cc          []Participant     `json:"cc"`
+	Bcc         []Participant     `json:"bcc"`
+	ReplyTo     []Participant     `json:"reply_to"`
+	Date        int64             `json:"date"`
+	Folders     []string          `json:"folders"`
+	Snippet     string            `json:"snippet"`
+	Body        string            `json:"body"`
+	Attachments []Attachment      `json:"attachments"`
+	Unread      bool              `json:"unread"`
+	Starred     bool              `json:"starred"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+	Headers     []Header          `json:"headers,omitempty"`
+}
+
+// HeaderValue is a header's value, by name ignoring case; "" when unset.
+func (m Message) HeaderValue(name string) string {
+	for _, h := range m.Headers {
+		if strings.EqualFold(h.Name, name) {
+			return h.Value
+		}
+	}
+	return ""
+}
+
+// view is the message as the API returns it for a fields parameter: without
+// headers (standard, the default), with Message-ID, In-Reply-To and
+// References (include_basic_headers), or with every header (include_headers).
+func (m Message) view(fields string) Message {
+	out := m.clone()
+	switch fields {
+	case "include_headers":
+	case "include_basic_headers":
+		var basic []Header
+		for _, h := range out.Headers {
+			if slices.Contains([]string{"message-id", "in-reply-to", "references"}, strings.ToLower(h.Name)) {
+				basic = append(basic, h)
+			}
+		}
+		out.Headers = basic
+	default:
+		out.Headers = nil
+	}
+	return out
 }
 
 // Folder is a system folder of a grant.
@@ -146,23 +275,34 @@ type Store struct {
 	// OnUpdate is called (unlocked) after the API changes a message, so the
 	// message.updated notification Nylas would send can go out.
 	OnUpdate func(Message)
+	// OnSent is called (unlocked) once the send endpoint stored a message in
+	// the grant's Sent folder, so the copy's message.created can follow.
+	OnSent func(Message)
 
 	mu         sync.Mutex
 	dir        string
 	configured []Grant
 	grants     []Grant
+	// deleted holds grants deleted since the last reset: a configured one
+	// stays gone across restarts until it is made valid again.
+	deleted    []Grant
 	messages   []*Message
 	deliveries map[string][]Delivery
 	now        func() time.Time
+
+	timing Timing
+	fault  Fault
+	idem   map[string]*idempotent
 }
 
 // New keeps attachment bytes under dir and starts with the configured
-// grants (a provider defaults to google).
+// grants (a provider defaults to google, a status to valid, and nil scopes
+// to the provider's defaults).
 func New(dir string, grants []Grant) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{ApplicationID: "localaws", dir: dir, deliveries: map[string][]Delivery{}, now: time.Now}
+	s := &Store{ApplicationID: "localaws", dir: dir, deliveries: map[string][]Delivery{}, now: time.Now, timing: DefaultTiming, idem: map[string]*idempotent{}}
 	for _, g := range grants {
 		if g.ID == "" || g.Email == "" {
 			return nil, fmt.Errorf("a Nylas grant needs a grantId and an email (got %+v)", g)
@@ -170,14 +310,34 @@ func New(dir string, grants []Grant) (*Store, error) {
 		if g.Provider == "" {
 			g.Provider = "google"
 		}
+		if g.GrantStatus == "" {
+			g.GrantStatus = "valid"
+		}
+		if g.GrantStatus != "valid" && g.GrantStatus != "invalid" {
+			return nil, fmt.Errorf("a Nylas grant's status is valid or invalid (got %q for %s)", g.GrantStatus, g.ID)
+		}
+		if g.Scope == nil {
+			g.Scope = DefaultScopes(g.Provider)
+		} else {
+			g.Scope = NormalizeScopes(g.Provider, g.Scope)
+		}
 		g.Email = strings.ToLower(g.Email)
 		if g.CreatedAt == 0 {
 			g.CreatedAt = s.now().Unix()
 		}
 		s.configured = append(s.configured, g)
 	}
-	s.grants = slices.Clone(s.configured)
+	s.grants = cloneGrants(s.configured)
 	return s, nil
+}
+
+func cloneGrants(in []Grant) []Grant {
+	out := make([]Grant, len(in))
+	for i, g := range in {
+		g.Scope = slices.Clone(g.Scope)
+		out[i] = g
+	}
+	return out
 }
 
 func (s *Store) changed() {
@@ -190,7 +350,78 @@ func (s *Store) changed() {
 func (s *Store) Grants() []Grant {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.grants)
+	return cloneGrants(s.grants)
+}
+
+// DeletedGrant finds a grant deleted since the last reset, for the
+// grant.deleted notification about it.
+func (s *Store) DeletedGrant(ref string) (Grant, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, g := range s.deleted {
+		if g.ID == ref || strings.EqualFold(g.Email, ref) {
+			return g, true
+		}
+	}
+	return Grant{}, false
+}
+
+// SetGrantStatus marks a grant valid or invalid (its credentials expired).
+// Making a deleted configured grant valid again brings it back.
+func (s *Store) SetGrantStatus(ref, status string) (Grant, error) {
+	if status != "valid" && status != "invalid" {
+		return Grant{}, fmt.Errorf("a grant's status is valid or invalid, not %q", status)
+	}
+	s.mu.Lock()
+	g := s.grantLocked(ref)
+	if g == nil && status == "valid" {
+		for i, c := range s.configured {
+			if c.ID == ref || strings.EqualFold(c.Email, ref) {
+				s.deleted = slices.DeleteFunc(s.deleted, func(d Grant) bool { return d.ID == c.ID })
+				s.grants = append(s.grants, cloneGrants(s.configured[i : i+1])[0])
+				g = &s.grants[len(s.grants)-1]
+				break
+			}
+		}
+	}
+	if g == nil {
+		s.mu.Unlock()
+		return Grant{}, fmt.Errorf("no grant %s", ref)
+	}
+	g.GrantStatus = status
+	out := *g
+	s.mu.Unlock()
+	s.changed()
+	return out, nil
+}
+
+// DeleteGrant forgets a grant and its mail, as deleting it in Nylas does;
+// the API then answers grant.not_found for it.
+func (s *Store) DeleteGrant(ref string) (Grant, error) {
+	s.mu.Lock()
+	g := s.grantLocked(ref)
+	if g == nil {
+		s.mu.Unlock()
+		return Grant{}, fmt.Errorf("no grant %s", ref)
+	}
+	gone := *g
+	s.grants = slices.DeleteFunc(s.grants, func(x Grant) bool { return x.ID == gone.ID })
+	s.deleted = append(s.deleted, gone)
+	kept := s.messages[:0]
+	for _, m := range s.messages {
+		if m.GrantID != gone.ID {
+			kept = append(kept, m)
+			continue
+		}
+		delete(s.deliveries, m.ID)
+		for _, a := range m.Attachments {
+			_ = os.Remove(filepath.Join(s.dir, a.ID))
+		}
+	}
+	s.messages = kept
+	s.mu.Unlock()
+	s.changed()
+	return gone, nil
 }
 
 // Grant finds a grant by id or email.
@@ -219,7 +450,7 @@ func (s *Store) ensureGrantLocked(p Participant) *Grant {
 	if g := s.grantLocked(p.Email); g != nil {
 		return g
 	}
-	s.grants = append(s.grants, Grant{ID: newUUID(), Email: strings.ToLower(p.Email), Name: p.Name, Provider: "google", CreatedAt: s.now().Unix()})
+	s.grants = append(s.grants, Grant{ID: newUUID(), Email: strings.ToLower(p.Email), Name: p.Name, Provider: "google", GrantStatus: "valid", Scope: DefaultScopes("google"), CreatedAt: s.now().Unix()})
 	return &s.grants[len(s.grants)-1]
 }
 
@@ -386,6 +617,14 @@ func (s *Store) Compose(c Compose) (Message, error) {
 	}
 	if parent != nil {
 		m.ThreadID = parent.ThreadID
+	}
+	if outgoing(folder) {
+		m.Headers = []Header{{Name: "Message-ID", Value: messageID(*grant)}}
+	} else {
+		m.Headers = []Header{{Name: "Message-ID", Value: "<" + newID(16) + "@" + domainOf(from[0].Email) + ">"}}
+	}
+	if parent != nil {
+		m.Headers = append(m.Headers, replyHeaders(*parent)...)
 	}
 	if c.Unread != nil {
 		m.Unread = *c.Unread
@@ -620,6 +859,13 @@ func (m *Message) clone() Message {
 	out.ReplyTo = slices.Clone(m.ReplyTo)
 	out.Folders = slices.Clone(m.Folders)
 	out.Attachments = slices.Clone(m.Attachments)
+	out.Headers = slices.Clone(m.Headers)
+	if m.Metadata != nil {
+		out.Metadata = make(map[string]string, len(m.Metadata))
+		for k, v := range m.Metadata {
+			out.Metadata[k] = v
+		}
+	}
 	for _, p := range []*[]Participant{&out.From, &out.To, &out.Cc, &out.Bcc, &out.ReplyTo} {
 		if *p == nil {
 			*p = []Participant{}
@@ -636,6 +882,7 @@ func (m *Message) clone() Message {
 
 type snapshot struct {
 	Grants     []Grant               `json:"grants"`
+	Deleted    []Grant               `json:"deleted,omitempty"`
 	Messages   []*Message            `json:"messages"`
 	Deliveries map[string][]Delivery `json:"deliveries"`
 }
@@ -653,11 +900,12 @@ func (s *Store) Snapshot() any {
 	for k, v := range s.deliveries {
 		deliveries[k] = slices.Clone(v)
 	}
-	return snapshot{Grants: slices.Clone(s.grants), Messages: messages, Deliveries: deliveries}
+	return snapshot{Grants: cloneGrants(s.grants), Deleted: cloneGrants(s.deleted), Messages: messages, Deliveries: deliveries}
 }
 
 // Restore loads a snapshot. The configured grants keep what localaws.json
-// says; grants made on first use come back.
+// says, apart from a status changed or a deletion made since; grants made
+// on first use come back.
 func (s *Store) Restore(raw []byte) error {
 	var snap snapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
@@ -666,9 +914,25 @@ func (s *Store) Restore(raw []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, g := range snap.Grants {
-		if s.grantLocked(g.ID) == nil && s.grantLocked(g.Email) == nil {
+		if have := s.grantLocked(g.ID); have != nil {
+			if g.GrantStatus == "invalid" {
+				have.GrantStatus = g.GrantStatus
+			}
+			continue
+		}
+		if s.grantLocked(g.Email) == nil {
+			if g.GrantStatus == "" {
+				g.GrantStatus = "valid"
+			}
+			if g.Scope == nil {
+				g.Scope = DefaultScopes(g.Provider)
+			}
 			s.grants = append(s.grants, g)
 		}
+	}
+	for _, g := range snap.Deleted {
+		s.grants = slices.DeleteFunc(s.grants, func(x Grant) bool { return x.ID == g.ID })
+		s.deleted = append(s.deleted, g)
 	}
 	s.messages = append(snap.Messages, s.messages...)
 	for k, v := range snap.Deliveries {
@@ -677,12 +941,16 @@ func (s *Store) Restore(raw []byte) error {
 	return nil
 }
 
-// Reset forgets the mail and the grants made on first use.
+// Reset forgets the mail, the grants made on first use, what happened to
+// the configured ones, and the send knobs.
 func (s *Store) Reset() {
 	s.mu.Lock()
-	s.grants = slices.Clone(s.configured)
+	s.grants = cloneGrants(s.configured)
+	s.deleted = nil
 	s.messages = nil
 	s.deliveries = map[string][]Delivery{}
+	s.fault = Fault{}
+	s.idem = map[string]*idempotent{}
 	entries, _ := os.ReadDir(s.dir)
 	for _, e := range entries {
 		_ = os.RemoveAll(filepath.Join(s.dir, e.Name()))
@@ -710,6 +978,42 @@ func addresses(entries ...string) ([]Participant, error) {
 		}
 	}
 	return out, nil
+}
+
+// domainOf is the domain of an address, for a Message-ID.
+func domainOf(email string) string {
+	if _, domain, ok := strings.Cut(email, "@"); ok && domain != "" {
+		return strings.ToLower(domain)
+	}
+	return "localaws"
+}
+
+// messageID makes the Message-ID a provider gives a message it sends:
+// Gmail's <…@mail.gmail.com>, Exchange Online's
+// <…@….namprd00.prod.outlook.com>, else one on the mailbox's domain.
+func messageID(g Grant) string {
+	switch g.Provider {
+	case "google":
+		return "<CA+" + base64.RawURLEncoding.EncodeToString(randBytes(36)) + "@mail.gmail.com>"
+	case "microsoft":
+		server := "SJ0PR00MB0000"
+		return "<" + server + strings.ToUpper(newID(16)) + "@" + server + ".namprd00.prod.outlook.com>"
+	}
+	return "<" + newID(16) + "@" + domainOf(g.Email) + ">"
+}
+
+// replyHeaders are the threading headers of a reply to parent: In-Reply-To
+// names its Message-ID, References its References followed by it.
+func replyHeaders(parent Message) []Header {
+	id := parent.HeaderValue("Message-ID")
+	if id == "" {
+		return nil
+	}
+	refs := id
+	if r := parent.HeaderValue("References"); r != "" {
+		refs = r + " " + id
+	}
+	return []Header{{Name: "In-Reply-To", Value: id}, {Name: "References", Value: refs}}
 }
 
 // textHTML is the simple HTML a mail client makes of plain text.
@@ -764,10 +1068,14 @@ func snippet(text string) string {
 	return words
 }
 
-func newID(n int) string {
+func randBytes(n int) []byte {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	return b
+}
+
+func newID(n int) string {
+	return hex.EncodeToString(randBytes(n))
 }
 
 func newUUID() string {

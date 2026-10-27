@@ -21,7 +21,7 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Twilio** | SMS is caught: a Messaging Service send with no `From` starts `accepted` (otherwise `queued`), a `To` Twilio can't route fails with 21211, and a body over 1,600 characters with 21617. Twilio's test `To` numbers fail as documented: +15005550001 (21211), +15005550002 (21612), +15005550003 (21408), +15005550004 (21610, unsubscribed) and +15005550009 (21614). Each message gets the status callbacks Twilio sends: `queued` (Messaging Service sends only), `sent`, `delivered`. Lookup v2 normalises and validates numbers for the US and Canada (and the rest of +1), GB, IE, FR, DE, ES, IT, NL, CH, AU, NZ, MX, BR, JP, IN, ZA and AE, national (with `CountryCode`) or E.164; other countries answer `INVALID_COUNTRY_CODE`. Status callbacks go to a message's own `StatusCallback` when it has one. |
 | **Push notifications** | Firebase Cloud Messaging sends are caught, one outbox item per message. FCM's HTTP v1 API (`POST /_push/v1/projects/{project}/messages:send`, over HTTP/1.1 or HTTP/2) is what firebase-admin calls, with a Bearer token from the Google OAuth fake below: it sends to a `token`, `topic` or `condition` and answers `{name}`, or FCM's error envelope with its `FcmError` detail, which the SDK turns into its own error codes. As FCM does, it refuses (400 `INVALID_ARGUMENT`) a message with no target or more than one, a field the API doesn't have, a data value that is not a string, or a reserved data key (`from`, `message_type`, `google.*`, `gcm.notification.*`); `validate_only` checks a message without catching it. A token starting with `invalid` fails like an expired one (404 `UNREGISTERED`); `invalid-argument`, `mismatched`, `internal-error`, `unavailable` or `quota-exceeded` give `INVALID_ARGUMENT`, `SENDER_ID_MISMATCH`, `INTERNAL`, `UNAVAILABLE` (which the Admin SDK retries) or `QUOTA_EXCEEDED`. `POST /_push/send-multicast` still takes a whole MulticastMessage and answers what `sendEachForMulticast` returns: more than 500 tokens or a data value that is not a string fails the whole call, as the Admin SDK does, and a reserved data key fails every token. |
 | **Google OAuth** | Google's token endpoint (`POST /_google-oauth/token`, also at `/o/oauth2/token` and `/oauth2/v4/token`, the paths the SDKs use on `accounts.google.com` and `www.googleapis.com`). A JWT bearer grant signed by localaws's dummy service account (see the `localaws:google-*` [markers](#function-environments)) gets an access token (`expires_in` 3599), or an ID token for a `target_audience`; the assertion is checked as Google checks it (RS256 signature, `aud`, `iat` and `exp` within an hour) and refused with `invalid_grant` or `invalid_scope`. Any other request, such as a real service account's assertion or a user's refresh token, is passed on unchanged to Google's own endpoint, so real credentials keep working. |
-| **Nylas** | The Nylas v3 Email API for mail you compose: grants, folders, messages, threads and attachments, in Nylas's `{request_id, data, next_cursor}` envelopes, with its `{request_id, error: {type, message}}` errors (401 without a Bearer key, `grant.not_found`, `api.not_found_error`). Composing an email stores it and sends the signed `message.created` a real arrival would; see [Inbound email](#inbound-email-nylas). |
+| **Nylas** | The Nylas v3 Email API: grants (with their scopes and status), folders, messages, threads and attachments, in Nylas's `{request_id, data, next_cursor}` envelopes, with its `{request_id, error: {type, message}}` errors (401 without a Bearer key, `grant.not_found`, `api.not_found_error`). Composing an email stores it and sends the signed `message.created` a real arrival would; the code's own sends (`POST …/messages/send`, idempotent) land in the Sent folder and are announced the same way, as the live service does it; see [Inbound email](#inbound-email-nylas) and [Outbound email](#outbound-email-nylas). |
 | **Stripe** | PaymentIntents: create, update (the fields Stripe documents; an unknown parameter fails), confirm, capture (in full or in part), cancel, refusing what Stripe refuses (empty parameters; an amount that is fractional, under $0.50 or over eight digits; a value outside an enumeration; `return_url` without `confirm=true` or not a URL; confirming with no payment method; capturing more than is held) and replaying requests that repeat an `Idempotency-Key` (a repeat while the first still runs gets 409). With no `capture_method` an intent captures asynchronously, Stripe's default. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then and the request that caused it; canceling a hold refunds its charge. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error, as do Stripe's own test payment methods such as `pm_card_visa_chargeDeclined`; one containing `3ds` requires authentication, and one containing `processing` stays `processing` (a bank debit, with a pending charge) until the Events tab settles it. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. Refunds, disputes, a bank's answer and an expired hold come from the Events tab. |
 | **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. Records can be edited by hand ([Editing HubSpot by hand](#editing-hubspot-by-hand)), and `hubspot.sync` keeps the fake and the database's mirror tables in step both ways, as StackSync does ([HubSpot and the database](#hubspot-and-the-database)). |
 | **Outbound webhooks** | Any URL configured as a hook (`/_hooks/<name>`) is caught. You choose what each one answers, to test failure handling; `hooks respond <name> 0` goes back to the configured answer. |
@@ -213,6 +213,8 @@ localaws email ls [inbox] | show <id> | grants
 localaws email read <id>                       # mark it read and send message.updated
 localaws email webhook <id> [message.created]  # send its notification again
 localaws webhook nylas message.updated <id>    # the same, through the generic command
+localaws email grant <id|email> invalid|valid|delete   # a grant expires, is re-authenticated or deleted
+localaws email fail 429 2                      # what the code's next sends meet; see Outbound email
 ```
 
 Each message is stored under its mailbox's grant, then a `message.created`
@@ -231,7 +233,18 @@ the stored message: `GET /v3/grants/{grant}` (by id or email), its
 `threads`, and `attachments/{id}` and `attachments/{id}/download?message_id=`.
 
 - A mailbox not in `nylas.grants` gets a grant the first time mail is sent
-  to it (or, for SENT and DRAFT, from it).
+  to it (or, for SENT and DRAFT, from it), with a Google grant's default
+  scopes.
+- `--folder SPAM` (Gmail's name; `Junk` finds the folder on any provider)
+  is mail the provider filed as junk, as a new outlook.com mailbox did with
+  its first message from Gmail. The notification's `folders` says so, so a
+  whitelist of monitored folders can be tested.
+- The `subject` filter of `messages` answers nothing on a Microsoft grant,
+  as the live service did even for an exact subject; list by
+  `received_after` and match the subject in code.
+- A folder move (`PUT … {"folders"}`) keeps the message id, as Gmail and
+  Microsoft Graph do (only an `exchange` grant re-ids, and the fake has
+  none).
 - A Google mailbox (the default) has Gmail's folder ids, `INBOX`, `SENT`,
   `DRAFT`, `TRASH` and `SPAM`, each with its attribute (`\Inbox`, `\Sent`,
   `\Drafts`, `\Trash`, `\Junk`). Microsoft and IMAP mailboxes get opaque
@@ -244,6 +257,88 @@ the stored message: `GET /v3/grants/{grant}` (by id or email), its
   `--no-webhook` only stores the message.
 - Without `webhooks.nylas`, mail is stored and the reason no notification
   went out is shown on the message.
+
+### Outbound email (Nylas)
+
+The code's own sends go through the same fake. `POST
+/v3/grants/{grant}/messages/send` takes JSON (up to 3 MB) or
+`multipart/form-data` (a `message` part holding the JSON and a part per
+file, up to 25 MB) and answers `{request_id, data}` with the message as
+stored in the grant's Sent folder: the `id` and `thread_id` the mailbox then
+shows, `folders` naming Sent, the `metadata` the send carried, and, with
+`?fields=include_basic_headers`, the `Message-ID`, `In-Reply-To` and
+`References` headers (`include_headers` adds the custom ones;
+`GET messages/{id}` takes the same parameter). The `Message-ID` is shaped
+like the provider's (`<…@mail.gmail.com>`, `<…@….prod.outlook.com>`). What
+Nylas, Gmail and Microsoft Graph did on 2026-10-26 against a Gmail and an
+outlook.com grant (the table in
+[issue #4](https://github.com/semper-aviation/localaws/issues/4)) is what
+the fake does:
+
+- `reply_to_message_id` puts the message in the target's thread and sets
+  `In-Reply-To` and `References` to its `Message-ID`. On a Microsoft grant a
+  reply whose subject differs from the target's, ignoring `Re:`, is accepted
+  but starts a new conversation (a new `thread_id`), as Outlook does; on
+  Google it stays in the thread. An id that cannot be a message id is
+  `400 api.provider_error` in the provider's words (`Invalid id value` on
+  Google, `Id is malformed.` on Microsoft); a well-formed id the grant does
+  not hold is `404 api.not_found_error`.
+- A grant without a send scope answers `403 api.insufficient_scopes`
+  (Google sends with `gmail.send`, `gmail.compose` or `gmail.modify`;
+  Microsoft needs `Mail.Send` and `Mail.ReadWrite`, or `.Shared`), an
+  invalid one `401`. `tracking_options` is refused with `400`, as a trial
+  application refuses it; `to` is required; `send_at` is not supported.
+- `Idempotency-Key` is kept for an hour per grant. The same key with the
+  same message (compared once parsed, so a re-encoded multipart body is the
+  same message) replays the first answer, status and body alike, with
+  `Idempotent-Response: true` and no second message; a different message is
+  `409 api.invalid_idempotent_request`; while the first request is still
+  running it is `409 api.concurrent_idempotent_request`. A 429 or a 5xx is
+  cached against the key too, as Nylas caches a settled answer. A key over
+  256 characters is `400 api.invalid_idempotency_key`.
+- About 2 s after the send (`nylas.send.copyDelaySeconds`) the Sent copy's
+  `message.created` is signed and posted as inbound mail is, with the copy's
+  `folders` and `metadata` (a notification carries no headers), then a
+  `message.updated` when `nylas.send.copyUpdated` is on, as the copy moving
+  from the Outbox to Sent sometimes produces. A send takes
+  `nylas.send.latencySeconds` to answer (1.5 s, what the live service took;
+  6 s with an attachment), so the UI's timing is realistic; set both to 0
+  in tests.
+- The copy, its metadata, headers and deliveries show in the Inbox tab and
+  `localaws email show`.
+
+What the code's next sends meet is a knob, from the Events tab (**Fail the
+next sends**, **Send timing**) or the CLI:
+
+```bash
+localaws email fail 429 2 --retry-after 30   # the next two sends: 429 with Retry-After, nothing sent
+localaws email fail 504                      # a 504 (or 500, 502) that sends nothing and is cached against the key
+localaws email fail hang --hang 160          # the mail goes out and its copy is announced; the answer waits 160 s
+localaws email fail drop                     # the mail goes out, then the connection closes without an answer
+localaws email fail off                      # back to normal; `localaws email fail` alone shows the knobs
+```
+
+A dropped connection reaches a Node client as a socket error, not
+`ECONNREFUSED`: only nothing listening refuses a connection, so point
+`NYLAS_API_URI` at a closed port for that case.
+
+Grants carry the scopes they consented to (`nylas.grants[].scope`, by
+default what an operator sign-in asks for) and a `grant_status`. A grant can
+expire or be deleted, from the Events tab (**A grant expires**, **A grant is
+deleted**) or the CLI, which also sends the `grant.expired`, `grant.updated`
+or `grant.deleted` notification Nylas sends:
+
+```bash
+localaws email grant grant_localaws_operator invalid   # GET /v3/grants/{id} says invalid; its mailbox answers 401
+localaws email grant grant_localaws_operator valid     # re-authenticated; also brings a deleted configured grant back
+localaws email grant grant_localaws_operator delete    # grant.not_found from then on, its mail gone
+```
+
+Not confirmed live, and worth a run of Goodwin's `nylas-send-spike.ts`
+when it matters: the `error.message` wording of the two 409s and of the
+`401 api.authentication_error` an invalid grant's mailbox answers, the 404
+for a well-formed unknown `reply_to_message_id`, the 413 for an oversized
+body, and the bodies of the 502 and 504 knobs.
 
 ### External events
 
@@ -264,7 +359,7 @@ outbox's `t` and `e`) still work.
 | SendGrid | Any Event Webhook type (`processed`, `delivered`, `deferred`, `bounce`, `dropped`, `open`, `click`, `spamreport`, `unsubscribe`, `group_unsubscribe`) for a caught mail, for every recipient or one, with that type's fields (a bounce's `type` and `bounce_classification`, a click's `url`, a group unsubscribe's `asm_group_id`). Each recipient has its own `sg_message_id`, the same on every event about it, as SendGrid sends each recipient its own message. |
 | Persona | An inquiry (KYC) or case (KYB) reaching a status: `inquiry.created`, `.started`, `.completed`, `.approved`, `.declined`, `.expired`, `.failed`, `.marked-for-review`; `case.created` or `case.status-updated`. The body has camelCase keys by default (the inflection a webhook can be set to; kebab and snake are options), the reference id your app gave Persona, and `updatedAt` (now unless given). A case's webhook includes the business's inquiry, carrying the reference id, and its control person's. The person's and business's details (name, birthdate, address, SSN, EIN…) take fake-but-valid defaults, and the Persona fake serves the same record to `GET /inquiries/{id}` and `/cases/{id}`. Moving a known inquiry or case on keeps its values. |
 | Checkout.com | A payment event (`payment_approved`, `payment_pending`, `payment_declined`, `payment_captured`, `payment_capture_declined`, `payment_refunded`, `payment_refund_declined`, `payment_voided`, `payment_void_declined`, `payment_expired`, `payment_canceled`) with `data.id` (`pay_…`), amount, currency, `response_code` and `response_summary` (a decline's code is a choice), `processed_on`, `metadata` (one field per `metadataFields` name, plus any JSON), balances and `_links`. Later events for the same payment keep its id and metadata and refuse to capture or refund more than it has. |
-| Nylas | **Receive an email**: the mail is stored in the local Nylas (the mailbox's grant is made if it is new; in reply to a stored message it joins that thread), then `message.created` is sent, as the Inbox tab's compose does (which also takes attachments and delays). **Notify** about a stored message: `message.created`, `message.updated` or `message.created.truncated`. A notification that cannot be sent is kept on the message. |
+| Nylas | **Receive an email**: the mail is stored in the local Nylas (the mailbox's grant is made if it is new; in reply to a stored message it joins that thread), then `message.created` is sent, as the Inbox tab's compose does (which also takes attachments and delays). **Notify** about a stored message: `message.created`, `message.updated` or `message.created.truncated`. **A grant expires** or **is deleted**: the grant goes `invalid` or away, and `grant.expired` or `grant.deleted` is sent from `/nylas/system`. **Fail the next sends** and **Send timing** set what the code's `POST …/messages/send` meets (see [Outbound email](#outbound-email-nylas)) and send nothing. A notification that cannot be sent is kept on the message. |
 | Plaid | A transfer's status (`pending`, `posted`, `settled`, `funds_available`, `failed`, `returned`, `cancelled`, with an ACH return code for the last ones): queued for `/transfer/event/sync` with the next `event_id`, then announced with `TRANSFER_EVENTS_UPDATE`, signed with a `Plaid-Verification` JWT whose key the Plaid fake serves. |
 
 Every provider but Twilio also has **Send a webhook with my own body**,
@@ -646,7 +741,8 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `hubspot.associationTypes` | contacts, companies, deals | Keyed `"<fromType>/<toType>"`: `{ "defaultTypeId", "inverseDefaultTypeId", "labels" }`, the unlabelled type every association between the two carries and its id read from the other side, and the pair's labelled types, `[{ "typeId", "inverseTypeId", "label", "inverseLabel" }]` (HubSpot gives each direction of a label its own id). Built in between contacts, companies and deals |
 | `hubspot.associationLabels` | `Primary` | Association type id → label. A label's id read from the other side stays the same |
 | `hubspot.sync` | off | Keep HubSpot and the database's mirror tables in step, as StackSync does; `tables: "hs_"` finds the tables by StackSync's naming: see [HubSpot and the database](#hubspot-and-the-database) |
-| `nylas.grants` | none | Mailboxes the Nylas fake starts with: `[{ "grantId", "email", "name", "provider" }]`, provider `google` (default), `microsoft` or `imap`. Others are created when mail is first sent to them |
+| `nylas.grants` | none | Mailboxes the Nylas fake starts with: `[{ "grantId", "email", "name", "provider", "scope", "grantStatus" }]`, provider `google` (default), `microsoft` or `imap`. `scope` is what the mailbox consented to, as Nylas lists it (a bare `gmail.send` or `Mail.Send` gets the provider's prefix); left out, a Google grant gets readonly, modify, send, compose and labels and a Microsoft one `Mail.Read`, `Mail.ReadWrite` and `Mail.Send`; `[]` gives none. `grantStatus` is `valid` (default) or `invalid`. Others are created when mail is first sent to them |
+| `nylas.send` | live timings | `{ "latencySeconds": 1.5, "attachmentLatencySeconds": 6, "copyDelaySeconds": 2, "copyUpdated": false }`: how long `POST …/messages/send` takes to answer, how long after it the Sent copy's `message.created` follows, and whether a `message.updated` follows that; see [Outbound email](#outbound-email-nylas) |
 | `nylas.applicationId` | `localaws` | The `data.application_id` of Nylas notifications |
 | `twilio.autoStatusCallbacks` | `false` | Send the status callbacks Twilio would for a delivered message |
 | `stripe.autoWebhooks` | `false` | Send the events Stripe would for each PaymentIntent and charge change |

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/semper-aviation/localaws/internal/config"
 	"github.com/semper-aviation/localaws/internal/nylas"
@@ -115,7 +116,7 @@ func TestNylas(t *testing.T) {
 		for _, a := range s.Catalog()[0].Actions {
 			names = append(names, a.Name)
 		}
-		if strings.Join(names, " ") != "receive notify raw" {
+		if strings.Join(names, " ") != "receive notify expire-grant delete-grant send-fault send-timing raw" {
 			t.Fatalf("nylas actions %v", names)
 		}
 		if to := s.Catalog()[0].Actions[0].Fields[0]; to.Name != "to" || to.Value != "ops@charter.test" {
@@ -154,6 +155,72 @@ func TestNylas(t *testing.T) {
 		}
 		if d := mail.Deliveries(msgs[0].ID); len(d) != 1 || !strings.Contains(d[0].Error, "no function gone") {
 			t.Fatalf("deliveries %+v", d)
+		}
+	})
+
+	t.Run("expires a grant and sends grant.expired from the system source", func(t *testing.T) {
+		s, mail, store, got := setup(t)
+		res := act(t, s, "nylas", "expire-grant", map[string]string{"grant": "grant-1"})
+		if g, _ := mail.Grant("grant-1"); g.GrantStatus != "invalid" {
+			t.Fatalf("grant %+v", g)
+		}
+		if len(res.Results) != 1 || res.Results[0].Event != "grant.expired" || res.Results[0].Status != 200 || len(*got) != 1 {
+			t.Fatalf("result %+v, posted %d", res, len(*got))
+		}
+		var n struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+			Data   struct {
+				ApplicationID string         `json:"application_id"`
+				Object        map[string]any `json:"object"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte((*got)[0].body), &n)
+		o := n.Data.Object
+		if n.Type != "grant.expired" || n.Source != "/nylas/system" || n.Data.ApplicationID != "app-local" || o["code"] != float64(25009) || o["grant_id"] != "grant-1" || o["provider"] != "google" || o["email"] != "ops@charter.test" || o["grant_updated_at"] == nil {
+			t.Fatalf("posted %s", (*got)[0].body)
+		}
+		if item, ok := store.Find(outbox.Webhook, "latest", ""); !ok || item.Meta["event"] != "grant.expired" || item.Meta["grantId"] != "grant-1" || item.Subject != "grant.expired" {
+			t.Fatalf("outbox %+v", item)
+		}
+	})
+
+	t.Run("deletes a grant and sends grant.deleted about it", func(t *testing.T) {
+		s, mail, _, got := setup(t)
+		mail.Compose(nylas.Compose{From: "jane@flyer.test", To: []string{"ops@charter.test"}, Body: "x"})
+		res := act(t, s, "nylas", "delete-grant", map[string]string{"grant": "ops@charter.test"})
+		if _, ok := mail.Grant("grant-1"); ok || len(mail.Messages("")) != 0 {
+			t.Fatal("the grant or its mail is still there")
+		}
+		if len(res.Results) != 1 || res.Results[0].Event != "grant.deleted" || !strings.Contains((*got)[0].body, `"code":25013`) || !strings.Contains((*got)[0].body, `"grant_id":"grant-1"`) {
+			t.Fatalf("result %+v, posted %s", res, (*got)[0].body)
+		}
+		// The generic command still builds one for a grant that is gone.
+		send(t, s, Request{Provider: "nylas", Event: "grant.deleted", Ref: "grant-1"})
+		if len(*got) != 2 {
+			t.Fatalf("posted %d", len(*got))
+		}
+		if _, err := s.Send(context.Background(), Request{Provider: "nylas", Event: "grant.expired", Ref: "nobody"}); err == nil || !strings.Contains(err.Error(), "no grant nobody") {
+			t.Fatalf("error %v", err)
+		}
+	})
+
+	t.Run("sets what the next sends meet and how long they take, sending nothing", func(t *testing.T) {
+		s, mail, _, got := setup(t)
+		res := act(t, s, "nylas", "send-fault", map[string]string{"fault": "429", "count": "2", "retryAfter": "5", "hang": "160"})
+		if f := mail.Fault(); f.Kind != "429" || f.Remaining != 2 || f.RetryAfter != 5*time.Second || len(*got) != 0 || !strings.HasPrefix(res.Summary, "the next 2 sends answer 429 with Retry-After 5s") {
+			t.Fatalf("fault %+v, summary %q, posted %d", f, res.Summary, len(*got))
+		}
+		res = act(t, s, "nylas", "send-timing", map[string]string{"latency": "0.5", "attachmentLatency": "2", "copyDelay": "1", "copyUpdated": "true"})
+		if tm := mail.Timing(); tm.Latency != 500*time.Millisecond || tm.AttachmentLatency != 2*time.Second || tm.CopyDelay != time.Second || !tm.CopyUpdated || !strings.Contains(res.Summary, "then a message.updated") {
+			t.Fatalf("timing %+v, summary %q", tm, res.Summary)
+		}
+		act(t, s, "nylas", "send-fault", map[string]string{"fault": "none"})
+		if f := mail.Fault(); f.Kind != "" {
+			t.Fatalf("fault %+v", f)
+		}
+		if _, err := s.Act(context.Background(), ActRequest{Provider: "nylas", Action: "send-fault", Fields: map[string]string{"fault": "429", "count": "two"}}); err == nil {
+			t.Fatal("took a count that is not a number")
 		}
 	})
 
