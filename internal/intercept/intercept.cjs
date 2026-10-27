@@ -132,17 +132,37 @@ function install(cfg) {
     return m[1] ? '/' + m[1] + (p.startsWith('/') ? p : '/' + p) : p
   }
 
+  // localaws's own endpoint addressed virtual-hosted style: an AWS SDK given
+  // AWS_ENDPOINT_URL_S3=http://localaws:4566 asks for <bucket>.localaws:4566,
+  // a name nothing resolves. Only the base's port counts, so another app on a
+  // .localhost name is left alone. Mirrors intercept.BaseS3Bucket in Go.
+  const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+  const baseSuffix = '.' + baseHost.toLowerCase()
+
+  function baseS3(host, port, p) {
+    if (net.isIP(baseHost) || Number(port) !== basePort || !host.endsWith(baseSuffix)) return null
+    const bucket = host.slice(0, -baseSuffix.length)
+    if (!BUCKET.test(bucket)) return null
+    return '/' + bucket + (p.startsWith('/') ? p : '/' + p)
+  }
+
   function local(host, target, p) {
     return { action: 'local', host, target, path: p.startsWith('/') ? p : '/' + p }
   }
 
-  // decide says what happens to a request for host+path: null leaves it
-  // alone (a local address), otherwise {action: local|allow|warn|block}.
-  // Without a path (a connection, not a request) rules scoped to a path
-  // prefix don't apply.
-  function decide(rawHost, rawPath) {
-    if (!cfg.route) return null
+  // decide says what happens to a request for host+path on port: null
+  // leaves it alone (a local address), otherwise {action:
+  // local|allow|warn|block}. Without a path (a connection, not a request)
+  // rules scoped to a path prefix don't apply. A bucket on localaws's own
+  // host goes to its S3 even without an intercept section: localaws gave the
+  // process that endpoint.
+  function decide(rawHost, rawPath, port) {
     const host = normHost(rawHost)
+    if (rawPath != null) {
+      const s3 = baseS3(host, port, rawPath)
+      if (s3) return local(host, 's3', s3)
+    }
+    if (!cfg.route) return null
     if (isLocal(host)) return null
     const p = rawPath || '/'
     for (const rule of rules) {
@@ -315,9 +335,10 @@ function install(cfg) {
       if (options.socketPath) return original.apply(this, args)
       const method = String(options.method || 'GET').toUpperCase()
       const reqPath = options.path || '/'
-      const d = decide(options.hostname || options.host || 'localhost', reqPath)
-      if (!d) return original.apply(this, args)
       const protocol = options.protocol || (options.agent && options.agent.protocol) || defaultProtocol
+      const port = options.port || options.defaultPort || (protocol === 'https:' ? 443 : 80)
+      const d = decide(options.hostname || options.host || 'localhost', reqPath, port)
+      if (!d) return original.apply(this, args)
       if (d.action === 'allow' || d.action === 'warn') {
         note(d, method, reqPath)
         return original.apply(this, args)
@@ -370,7 +391,7 @@ function install(cfg) {
         return orig.fetch(input, init)
       }
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return orig.fetch(input, init)
-      const d = decide(url.hostname, url.pathname + url.search)
+      const d = decide(url.hostname, url.pathname + url.search, url.port || (url.protocol === 'https:' ? 443 : 80))
       if (!d) return orig.fetch(input, init)
       const method = String((init && init.method) || (input instanceof Request ? input.method : 'GET')).toUpperCase()
       if (d.action === 'allow' || d.action === 'warn') {

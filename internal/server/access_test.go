@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -86,6 +87,37 @@ func TestCheckAccess(t *testing.T) {
 				t.Fatalf("status %d (%s), want %d", status, reason, c.status)
 			}
 		})
+	}
+}
+
+func TestABucketOnTheBaseHostIsServedPathStyle(t *testing.T) {
+	s, err := newTestServer(t, func(l *config.Local) { l.URL = "http://localaws:4566" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.S3.CreateBucket("my.bucket"); err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, host, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Host = host
+		s.ServeHTTP(w, r)
+		return w
+	}
+	// What the AWS SDK sends given AWS_ENDPOINT_URL_S3=http://localaws:4566.
+	if w := send(http.MethodPut, "my.bucket.localaws:4566", "/a/b%20c.txt?x-id=PutObject", "hello"); w.Code != http.StatusOK {
+		t.Fatalf("virtual-hosted PUT: %d %s", w.Code, w.Body)
+	}
+	if w := send(http.MethodGet, "my.bucket.localaws:4566", "/a/b%20c.txt", ""); w.Code != http.StatusOK || w.Body.String() != "hello" {
+		t.Errorf("virtual-hosted GET: %d %q", w.Code, w.Body)
+	}
+	if w := send(http.MethodGet, "localaws:4566", "/my.bucket/a/b%20c.txt", ""); w.Code != http.StatusOK || w.Body.String() != "hello" {
+		t.Errorf("path-style GET: %d %q", w.Code, w.Body)
+	}
+	// Another port is not localaws.
+	if w := send(http.MethodGet, "my.bucket.localaws:3000", "/a/b%20c.txt", ""); w.Code != http.StatusForbidden {
+		t.Errorf("another port: %d %q", w.Code, w.Body)
 	}
 }
 

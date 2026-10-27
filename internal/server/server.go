@@ -687,6 +687,7 @@ func (s *Server) codeFingerprint() string {
 
 // ServeHTTP routes a request to the right emulator by its shape.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r = s.pathStyle(r)
 	if status, reason := s.checkAccess(r); status != 0 {
 		logx.Warnf("localaws", "refused %s %s: %s", r.Method, r.URL.Path, reason)
 		writeErr(w, status, errors.New(reason))
@@ -697,6 +698,34 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = s3.MarkServerSide(r)
 	}
 	handler(w, r)
+}
+
+// pathStyle turns a virtual-hosted request for a bucket on localaws's own
+// host (<bucket>.localaws:4566, as the AWS SDK addresses it given that
+// endpoint, or a presigned URL a browser opens) into the path-style request
+// the S3 emulator serves.
+func (s *Server) pathStyle(r *http.Request) *http.Request {
+	if s.Local == nil {
+		return r
+	}
+	base := s.Local.BaseURL()
+	bucket, ok := intercept.BaseS3Bucket(r.Host, base)
+	if !ok {
+		return r
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return r
+	}
+	out := *r
+	routed := *r.URL
+	routed.Path = "/" + bucket + r.URL.Path
+	if r.URL.RawPath != "" {
+		routed.RawPath = "/" + bucket + r.URL.RawPath
+	}
+	out.URL = &routed
+	out.Host = u.Host
+	return &out
 }
 
 // route names the emulator a request is for, and its handler.
