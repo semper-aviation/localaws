@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -89,7 +90,8 @@ type Rewrite struct {
 type Config struct {
 	Base string `json:"base"`
 	// Route is false without an intercept section: the preload then only
-	// keeps Env over dotenv's.
+	// keeps Env over dotenv's and sends buckets on Base's own host
+	// (BaseS3Bucket) to localaws's S3.
 	Route   bool      `json:"route"`
 	Unknown string    `json:"unknown"`
 	AWS     bool      `json:"aws"`
@@ -282,6 +284,50 @@ func S3Bucket(host string) (bucket string, ok bool) {
 		return "", false
 	}
 	return m[1], true
+}
+
+// bucketName is the shape of an S3 bucket name (3 to 63 lower-case letters,
+// digits, dots and hyphens).
+var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+// BaseS3Bucket returns the bucket a request to localaws's own endpoint names
+// virtual-hosted style. Given AWS_ENDPOINT_URL_S3=http://localaws:4566, the
+// AWS SDK asks for <bucket>.localaws:4566 unless it is told to use path
+// style, and presigned URLs have the same host. hostport is the request's
+// host and port (a Host header); base is localaws's base URL. Only base's
+// port counts, so another app on a .localhost name is not taken for a
+// bucket. Mirrors baseS3 in intercept.cjs.
+func BaseS3Bucket(hostport, base string) (string, bool) {
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) != nil {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host, port = hostport, ""
+	}
+	if port == "" {
+		port = "80"
+	}
+	if port != portOf(u) {
+		return "", false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	bucket, ok := strings.CutSuffix(host, "."+strings.ToLower(u.Hostname()))
+	if !ok || !bucketName.MatchString(bucket) {
+		return "", false
+	}
+	return bucket, true
+}
+
+func portOf(u *url.URL) string {
+	switch {
+	case u.Port() != "":
+		return u.Port()
+	case u.Scheme == "https":
+		return "443"
+	}
+	return "80"
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

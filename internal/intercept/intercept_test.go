@@ -105,6 +105,67 @@ func TestCheckRewrite(t *testing.T) {
 	}
 }
 
+func TestBaseS3Bucket(t *testing.T) {
+	cases := []struct {
+		host, base, bucket string
+		ok                 bool
+	}{
+		{"goodwin-nylas-sandbox.localaws:4566", "http://localaws:4566", "goodwin-nylas-sandbox", true},
+		{"my.bucket.localhost:4566", "http://localhost:4566", "my.bucket", true},
+		{"Bkt.LocalAWS.:4566", "http://localaws:4566", "bkt", true},
+		{"bkt.localaws", "http://localaws", "bkt", true},
+		{"bkt.localaws:80", "http://localaws", "bkt", true},
+		{"localaws:4566", "http://localaws:4566", "", false},
+		{"app.localhost:3000", "http://localhost:4566", "", false},
+		{"bkt.localaws:4566", "http://127.0.0.1:4566", "", false},
+		{"bkt.other:4566", "http://localaws:4566", "", false},
+		{"b.localaws:4566", "http://localaws:4566", "", false},
+		{"-bkt.localaws:4566", "http://localaws:4566", "", false},
+	}
+	for _, c := range cases {
+		bucket, ok := BaseS3Bucket(c.host, c.base)
+		if bucket != c.bucket || ok != c.ok {
+			t.Errorf("BaseS3Bucket(%q, %q) = %q, %v; want %q, %v", c.host, c.base, bucket, ok, c.bucket, c.ok)
+		}
+	}
+}
+
+func TestABucketOnTheBaseHostGoesToS3(t *testing.T) {
+	s := newStandIn(t)
+	base := strings.Replace(s.url, "127.0.0.1", "localhost", 1)
+	port := strings.TrimPrefix(base, "http://localhost")
+	want := map[string]seen{
+		"fetch":   {Method: "GET", Path: "/my.bucket/a/b.png", OriginalHost: "my.bucket.localhost", Target: "s3"},
+		"request": {Method: "PUT", Path: "/bkt/k?x-id=PutObject", OriginalHost: "bkt.localhost", Target: "s3"},
+		"plain":   {Method: "GET", Path: "/bkt/k"},
+	}
+	for _, route := range []bool{true, false} {
+		cfg := testConfig(base, Block)
+		cfg.Route = route
+		out, _ := runNode(t, cfg, "bases3.js")
+		var got struct {
+			Seen      map[string]seen
+			OtherPort string
+		}
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		for name, w := range want {
+			g := got.Seen[name]
+			if g.Method != w.Method || g.Path != w.Path || g.OriginalHost != w.OriginalHost || g.Target != w.Target {
+				t.Errorf("route %v, %s: localaws saw %s %s from %q (%s), want %s %s from %q (%s)", route, name, g.Method, g.Path, g.OriginalHost, g.Target, w.Method, w.Path, w.OriginalHost, w.Target)
+			}
+			if g.Host != "localhost"+port {
+				t.Errorf("route %v, %s: Host %q", route, name, g.Host)
+			}
+		}
+		// Another port on a .localhost name is another app, not a bucket.
+		if got.OtherPort == "" {
+			t.Errorf("route %v: a request to another port reached localaws", route)
+		}
+	}
+}
+
 func TestNodeOptions(t *testing.T) {
 	cases := []struct{ existing, path, want string }{
 		{"", "/d/runtime/intercept.cjs", "--require /d/runtime/intercept.cjs"},

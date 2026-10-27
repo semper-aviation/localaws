@@ -22,7 +22,10 @@ import (
 
 // importerVersion changes when the importer would write a different
 // manifest from the same templates, so an upgrade rebuilds the cache.
-const importerVersion = "1"
+// TestImporterChangesAreWeighedForAVersionBump fails on any change to
+// importer.go or assembly.go until it is weighed here.
+// 2: an image's command falls back to the repository when its asset lacks it (#2).
+const importerVersion = "2"
 
 // buildRecord is what the last successful build was made from, kept next
 // to the manifest it wrote.

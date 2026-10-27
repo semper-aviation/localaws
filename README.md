@@ -13,7 +13,7 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Postgres triggers** | A local database gets a stand-in for RDS's `aws_lambda.invoke`, so triggers that invoke Lambdas invoke the local functions. |
 | **SQS** | Standard and FIFO queues (JSON protocol) with visibility timeouts, long polling, delays, deduplication and dead-letter redrive (each message goes back to the queue it came from). A standard queue keeps a message group id, as fair queues do, and refuses a deduplication id. A send to a queue nobody declared fails with `QueueDoesNotExist`, and so does a whole batch call. A FIFO queue refuses a receipt handle that has expired or been replaced by a later receive, as SQS does; deduplication ids are kept for their five minutes across restarts. Requests are checked as SQS checks them: a message's size (1 MiB, attributes included), characters, attributes and group and deduplication ids; batch entry ids and a batch's 1 MiB total; the ranges of `MaxNumberOfMessages`, `WaitTimeSeconds`, `VisibilityTimeout` (12 hours from the receive at most) and `DelaySeconds`; and a second `PurgeQueue` within 60 seconds. Queues that feed a Lambda are polled the way its event source mapping polls them: a batch is cut at Lambda's 6 MB payload limit, a FIFO queue ignores the batching window, and with `ReportBatchItemFailures` an empty, missing or unknown `itemIdentifier` fails the whole batch. |
 | **EventBridge** | `cron(...)` and `rate(...)` schedules (off by default; run one on demand), with EventBridge's syntax rules. Rules with an event pattern, using any of EventBridge's comparison operators, receive S3 "Object Created" and "Object Deleted" events from buckets that send them. A rule with both runs its schedule only when schedules are on. A FIFO queue target gets the rule's name as its message group and the event id as its deduplication id. |
-| **S3** | Path-style S3 backed by plain files, with multipart uploads, conditional requests and presigned URLs, which expire. Keys are case-sensitive, even on a macOS disk that is not. Bucket names follow S3's naming rules. Objects are served with `Content-Security-Policy: sandbox`, so HTML stored there cannot run script against localaws. A request S3 would refuse fails the same way: a `Content-MD5` that does not match, a key over 1,024 bytes, user metadata over 2 KB, more than 10 tags, a multipart part other than the last under 5 MiB, or a part whose ETag does not match. |
+| **S3** | S3 backed by plain files, path-style or virtual-hosted on localaws's own host (`<bucket>.localaws:4566`, as the AWS SDK addresses a bucket given `AWS_ENDPOINT_URL_S3`), with multipart uploads, conditional requests and presigned URLs, which expire. Keys are case-sensitive, even on a macOS disk that is not. Bucket names follow S3's naming rules. Objects are served with `Content-Security-Policy: sandbox`, so HTML stored there cannot run script against localaws. A request S3 would refuse fails the same way: a `Content-MD5` that does not match, a key over 1,024 bytes, user metadata over 2 KB, more than 10 tags, a multipart part other than the last under 5 MiB, or a part whose ETag does not match. |
 | **KMS** | Encrypt, Decrypt and GenerateDataKey under a key kept in the data directory. Responses name the key by its key ARN, as KMS does; an alias stands for a key of its own. |
 | **Secrets Manager** | `GetSecretValue` for the secrets in `localaws.json`, by name or ARN. Each secret has one version, `AWSCURRENT`. |
 | **SendGrid** | Mail is caught once it passes the checks SendGrid documents: a `to` in every personalization and no address twice in one, at most 1,000 recipients, a subject unless there is a template, non-empty content with `text/plain` before `text/html`, at most 10 unique ASCII categories, `send_at` no more than 72 hours ahead, not both `reply_to` and `reply_to_list`, base64 attachments with a filename, and 30MB in all. Custom args keep their JSON types, as the live API does (its docs say strings only), and `localaws webhook sendgrid` reports each recipient with its own personalization's args and the fields SendGrid gives that event type. Email validation answers Invalid for a malformed address, a local part starting `invalid` or an `.invalid` domain, and Risky for a local part starting `risky`. |
@@ -570,7 +570,8 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
-- **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`),
+- **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`;
+  `<bucket>.<url's host>` on url's port too, with or without an intercept section),
   KMS, Secrets Manager, Lambda and EventBridge (`PutEvents`) hosts go to
   localaws even when the SDK was given a real endpoint or a real queue URL;
   a queue is found by its name, whatever account or region the URL names.
@@ -1056,7 +1057,7 @@ Each step does one thing, and its result is shown when it ends:
 | `{ "sqs": "<queue>", "body": "…" or {…}, "groupId", "dedupId" }` | Sends a message; a FIFO queue's ids default as the dashboard's do | `messageId` |
 | `{ "webhook": { "provider", "event", "ref", "body", … } }` | Signs and sends a provider webhook: the object is the request `POST /_localaws/api/webhooks/send` takes | the function's `status` and `response` |
 | `{ "webhook": { "provider", "action", "fields": {…} } }` | Runs one of the [External events](#external-events) (`localaws webhook ls` lists them): `{ "provider": "plaid", "action": "transfer", "fields": { "transferId": "{{params.transferId}}", "eventType": "returned" } }`. A field that is not given takes the form's default; a number is sent as its text | `summary`, each webhook's `results`, and the `object` the fake made or changed |
-| `{ "http": "POST", "url": "…", "headers": {…}, "body": … }` | Sends a request to this machine only (`localhost`, `*.localhost`, loopback; a path is localaws's own), e.g. the app's API | `status`, `headers`, `body` |
+| `{ "http": "POST", "url": "…", "headers": {…}, "body": … }` | Sends a request to this machine only (`localhost`, `*.localhost`, loopback, or the host in `url`, such as `localaws` in Compose; a path is localaws's own), e.g. the app's API | `status`, `headers`, `body` |
 | `{ "wait": 5 }` or `{ "wait": { "until": "<query>", "timeoutSeconds": 30, "intervalSeconds": 0.5 } }` | Pauses, or polls until the query returns a row whose first column is neither false nor NULL (30 s by default) | `row`: that row |
 
 A step may have an `id` and a `title`. A step that fails (a SQL error, a
@@ -1138,7 +1139,7 @@ The API: `GET /_localaws/api/scenarios`, `GET /_localaws/api/scenarios/<name>`
   renders dynamic templates on its side, so the outbox shows a template's id
   and data rather than the finished email. Slack accepts any channel unless
   `slack.strict` is on.
-- **S3.** Path-style only. A write to a bucket nobody declared creates it,
+- **S3.** Path-style, or virtual-hosted on localaws's own host only. A write to a bucket nobody declared creates it,
   where S3 would answer `NoSuchBucket`. There are no versions or ACLs, and
   tags are only counted (`x-amz-tagging-count`); requests for those
   sub-resources answer `NotImplemented`. Signatures are not checked, but a
@@ -1148,7 +1149,7 @@ The API: `GET /_localaws/api/scenarios`, `GET /_localaws/api/scenarios/<name>`
 
 - It listens on `127.0.0.1` only (unless `listen` says otherwise), and
   answers only requests addressed to a local name (a loopback address,
-  `localhost`, `*.localhost`, `host.docker.internal` or the host in `url`) whose `Origin`, if any, is local too, so a web page
+  `localhost`, `*.localhost`, `host.docker.internal` or the host in `url`, with a bucket before it on its port) whose `Origin`, if any, is local too, so a web page
   can't drive it or read it through DNS rebinding. POSTs to the internal API
   (`/_localaws/api`) must be `application/json`, and `reset` and
   `replay clear` need a component or `all`.

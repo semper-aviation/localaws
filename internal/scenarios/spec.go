@@ -598,7 +598,8 @@ func walkStrings(v any, f func(string)) {
 }
 
 // checkLocalURL resolves raw (a path is localaws's own) and refuses any
-// host but this machine: a scenario is local by definition.
+// host but this machine or localaws's own (base's: http://localaws:4566 in
+// a Compose stack): a scenario is local by definition.
 func checkLocalURL(raw, base string) (*url.URL, error) {
 	if strings.HasPrefix(raw, "/") {
 		raw = strings.TrimRight(base, "/") + raw
@@ -610,15 +611,19 @@ func checkLocalURL(raw, base string) (*url.URL, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("url %s: only http and https URLs (or a path on localaws) are allowed", raw)
 	}
-	if !localHost(u.Hostname()) {
-		return nil, fmt.Errorf("url %s: refusing a host that is not this machine (localhost, *.localhost or a loopback address)", raw)
+	if !localHost(u.Hostname(), base) {
+		return nil, fmt.Errorf("url %s: refusing a host that is not this machine (localhost, *.localhost, a loopback address or localaws's own host)", raw)
 	}
 	return u, nil
 }
 
-func localHost(host string) bool {
+// localHost reports whether host is this machine or base's host.
+func localHost(host, base string) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if b, err := url.Parse(base); err == nil && b.Hostname() != "" && strings.EqualFold(b.Hostname(), host) {
 		return true
 	}
 	ip := net.ParseIP(host)

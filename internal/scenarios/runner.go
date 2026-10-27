@@ -142,7 +142,7 @@ func New(set Set, deps Deps) *Runner {
 		deps.HTTPClient = &http.Client{
 			Timeout: 2 * time.Minute,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if !localHost(req.URL.Hostname()) {
+				if !localHost(req.URL.Hostname(), deps.BaseURL) {
 					return fmt.Errorf("refusing a redirect to %s: not this machine", req.URL.Host)
 				}
 				if len(via) >= 10 {

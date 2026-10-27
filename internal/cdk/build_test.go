@@ -2,8 +2,11 @@ package cdk
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -15,6 +18,30 @@ import (
 
 	"github.com/semper-aviation/localaws/internal/config"
 )
+
+// importerSources is what the files that turn a synth into a manifest hashed
+// to when importerVersion was last considered. A cached manifest is rebuilt
+// only when importerVersion changes, so an importer fix that is not bumped
+// leaves every upgraded project on the old manifest (b8a7fcf was).
+var importerSources = struct{ version, sha string }{"2", "39465fbfdd983e4bcf6994960c4836a5ac31f1b89f5c4b2e1674171b735e01e6"}
+
+func TestImporterChangesAreWeighedForAVersionBump(t *testing.T) {
+	h := sha256.New()
+	for _, name := range []string{"assembly.go", "importer.go"} {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(h, "%s %d\n", name, len(raw))
+		h.Write(raw)
+	}
+	sha := hex.EncodeToString(h.Sum(nil))
+	if sha != importerSources.sha || importerVersion != importerSources.version {
+		t.Fatalf("the importer changed since importerVersion %q was last weighed. If it now writes a different manifest "+
+			"from the same templates, bump importerVersion in build.go (and say why there), so caches from older releases "+
+			"rebuild. Then set importerSources in build_test.go to {%q, %q}.", importerSources.version, importerVersion, sha)
+	}
+}
 
 const appTemplate = `{"Resources": {
 	"F": {"Type": "AWS::Lambda::Function", "Properties": {"FunctionName": "fn-sandbox",
