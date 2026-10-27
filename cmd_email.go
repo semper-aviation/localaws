@@ -6,10 +6,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/semper-aviation/localaws/internal/nylas"
 )
 
 const emailUsage = `usage:
@@ -18,7 +21,11 @@ const emailUsage = `usage:
                       [--grant <id|email>] [--delay s] [--read-after s] [--truncated] [--no-webhook]
   localaws email ls [inbox] [-n 20] | show <id> | grants
   localaws email read|unread <id>                 change it and send message.updated
-  localaws email webhook <id> [event]             send its notification again`
+  localaws email webhook <id> [event]             send its notification again
+  localaws email grant <id|email> invalid|valid|delete [--no-webhook]
+                                                  expire, restore or delete a grant (grant.expired, .updated, .deleted)
+  localaws email fail [429|500|502|504|hang|drop|off] [count] [--retry-after s] [--hang s]
+                                                  what the code's next sends meet; no argument shows the knobs`
 
 // emailFlags are send's flags: --to, --cc, --bcc and --attach may repeat.
 type emailFlags struct {
@@ -136,11 +143,13 @@ func (c *client) email(args []string) error {
 		return nil
 	case "grants":
 		var grants []struct {
-			ID       string `json:"id"`
-			Email    string `json:"email"`
-			Provider string `json:"provider"`
-			Messages int    `json:"messages"`
-			Unread   int    `json:"unread"`
+			ID       string   `json:"id"`
+			Email    string   `json:"email"`
+			Provider string   `json:"provider"`
+			Status   string   `json:"grant_status"`
+			Scope    []string `json:"scope"`
+			Messages int      `json:"messages"`
+			Unread   int      `json:"unread"`
 		}
 		if err := c.get("/_localaws/api/nylas/grants", &grants); err != nil {
 			return err
@@ -149,11 +158,15 @@ func (c *client) email(args []string) error {
 			fmt.Println("no mailboxes yet: list some in localaws.json nylas.grants, or send mail to one")
 			return nil
 		}
-		return table("GRANT\tEMAIL\tPROVIDER\tMESSAGES\tUNREAD", func(w *tabwriter.Writer) {
+		return table("GRANT\tEMAIL\tPROVIDER\tSTATUS\tMESSAGES\tUNREAD\tSCOPE", func(w *tabwriter.Writer) {
 			for _, g := range grants {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\n", g.ID, g.Email, g.Provider, g.Messages, g.Unread)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%s\n", g.ID, g.Email, g.Provider, g.Status, g.Messages, g.Unread, shortScopes(g.Scope))
 			}
 		})
+	case "grant":
+		return c.emailGrant(args[1:])
+	case "fail":
+		return c.emailFail(args[1:])
 	case "read", "unread":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: localaws email %s <message id>", args[0])
@@ -240,6 +253,95 @@ func (c *client) emailSend(args []string) error {
 	m := res.Message
 	fmt.Printf("stored %s in %s (%s, thread %s)\n", m.ID, m.Mailbox, strings.Join(m.Folders, ","), m.ThreadID)
 	return reportDelivery(res)
+}
+
+// shortScopes lists scopes without their provider prefixes.
+func shortScopes(scopes []string) string {
+	out := make([]string, len(scopes))
+	for i, sc := range scopes {
+		out[i] = strings.TrimPrefix(strings.TrimPrefix(sc, "https://www.googleapis.com/auth/"), "https://graph.microsoft.com/")
+	}
+	if len(out) == 0 {
+		return "-"
+	}
+	return strings.Join(out, ",")
+}
+
+// emailGrant expires, restores or deletes a grant, and reports the grant
+// notification that went out about it.
+func (c *client) emailGrant(args []string) error {
+	flags, positional := splitFlags(args)
+	if len(positional) != 2 || !slices.Contains([]string{"invalid", "valid", "delete"}, positional[1]) {
+		return errors.New("usage: localaws email grant <id|email> invalid|valid|delete [--no-webhook]")
+	}
+	ref, change := positional[0], positional[1]
+	var res struct {
+		Grant struct {
+			ID     string `json:"id"`
+			Email  string `json:"email"`
+			Status string `json:"grant_status"`
+		} `json:"grant"`
+		Delivery *emailDelivery `json:"delivery"`
+	}
+	noWebhook := flags["no-webhook"] == "true"
+	if change == "delete" {
+		path := "/_localaws/api/nylas/grants/" + url.PathEscape(ref)
+		if noWebhook {
+			path += "?noWebhook=true"
+		}
+		if err := c.del(path, &res); err != nil {
+			return err
+		}
+		fmt.Printf("deleted grant %s (%s): the API answers grant.not_found for it\n", res.Grant.ID, res.Grant.Email)
+	} else {
+		req := map[string]any{"grantStatus": change}
+		if noWebhook {
+			req["noWebhook"] = true
+		}
+		if err := c.post("/_localaws/api/nylas/grants/"+url.PathEscape(ref)+"/update", req, &res); err != nil {
+			return err
+		}
+		fmt.Printf("grant %s (%s) is now %s\n", res.Grant.ID, res.Grant.Email, res.Grant.Status)
+	}
+	return reportDelivery(emailResult{Delivery: res.Delivery})
+}
+
+// emailFail sets what the code's next sends meet, or shows the send knobs.
+func (c *client) emailFail(args []string) error {
+	flags, positional := splitFlags(args, "retry-after", "hang")
+	var sending nylas.Sending
+	if len(positional) == 0 && len(flags) == 0 {
+		if err := c.get("/_localaws/api/nylas/sending", &sending); err != nil {
+			return err
+		}
+		fmt.Println(sending.Describe())
+		return nil
+	}
+	if len(positional) == 0 || len(positional) > 2 || !slices.Contains(append([]string{"off"}, nylas.FaultKinds...), positional[0]) {
+		return errors.New("usage: localaws email fail [429|500|502|504|hang|drop|off] [count] [--retry-after s] [--hang s]")
+	}
+	req := map[string]any{"fault": positional[0]}
+	if len(positional) == 2 {
+		n, err := strconv.Atoi(positional[1])
+		if err != nil || n < 0 {
+			return fmt.Errorf("count takes a whole number of sends, not %q", positional[1])
+		}
+		req["faultCount"] = n
+	}
+	for flag, field := range map[string]string{"retry-after": "retryAfterSeconds", "hang": "hangSeconds"} {
+		if v, ok := flags[flag]; ok {
+			n, err := strconv.ParseFloat(v, 64)
+			if err != nil || n < 0 {
+				return fmt.Errorf("--%s takes a number of seconds", flag)
+			}
+			req[field] = n
+		}
+	}
+	if err := c.post("/_localaws/api/nylas/sending", req, &sending); err != nil {
+		return err
+	}
+	fmt.Println(sending.Describe())
+	return nil
 }
 
 // reportDelivery prints what the webhook function answered.

@@ -38,9 +38,13 @@ type composeResult struct {
 }
 
 func TestNylasInternalAPI(t *testing.T) {
+	zero := 0.0
 	s, err := newTestServer(t, func(l *config.Local) {
 		l.ServiceURLEnv = map[string]string{"NYLAS_API_URI": "nylas"}
-		l.Nylas = config.Nylas{Grants: []config.NylasGrant{{GrantID: "grant-ops", Email: "ops@charter.test", Name: "Ops"}}}
+		l.Nylas = config.Nylas{
+			Grants: []config.NylasGrant{{GrantID: "grant-ops", Email: "ops@charter.test", Name: "Ops"}},
+			Send:   config.NylasSend{LatencySeconds: &zero, AttachmentLatencySeconds: &zero, CopyDelaySeconds: &zero, CopyUpdated: true},
+		}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +143,114 @@ func TestNylasInternalAPI(t *testing.T) {
 			t.Fatal("reset left mail behind")
 		}
 	})
+
+	t.Run("takes the send timing from localaws.json and changes it through the internal API", func(t *testing.T) {
+		var sending map[string]any
+		_ = json.Unmarshal(serve(t, s, http.MethodGet, "/_localaws/api/nylas/sending", "").Body.Bytes(), &sending)
+		if sending["latencySeconds"] != float64(0) || sending["copyUpdated"] != true || sending["fault"] != "" {
+			t.Fatalf("sending %v", sending)
+		}
+		w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/sending", `{"fault":"429","faultCount":2,"retryAfterSeconds":5,"copyDelaySeconds":0.5}`)
+		_ = json.Unmarshal(w.Body.Bytes(), &sending)
+		if w.Code != 200 || sending["fault"] != "429" || sending["faultRemaining"] != float64(2) || sending["retryAfterSeconds"] != float64(5) || sending["copyDelaySeconds"] != float64(0.5) {
+			t.Fatalf("%d %v", w.Code, sending)
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/sending", `{"fault":"418"}`); w.Code != 400 {
+			t.Fatalf("an unknown fault: %d", w.Code)
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/sending", `{"latencySeconds":-1}`); w.Code != 400 {
+			t.Fatalf("a negative latency: %d", w.Code)
+		}
+		serve(t, s, http.MethodPost, "/_localaws/api/nylas/sending", `{"fault":"none","copyDelaySeconds":0}`)
+		if f := s.Nylas.Fault(); f.Kind != "" {
+			t.Fatalf("fault %+v", f)
+		}
+	})
+
+	t.Run("announces the Sent copy of a send made through the API, then message.updated when configured", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/_nylas/v3/grants/grant-ops/messages/send?fields=include_basic_headers", strings.NewReader(`{"to":[{"email":"sam@broker.test"}],"subject":"Proposal","body":"<p>hi</p>","metadata":{"outbound_email_id":"ooe1"}}`))
+		r.Host = "127.0.0.1:4566"
+		r.Header.Set("Authorization", "Bearer nyk_local")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", "ooe1")
+		s.ServeHTTP(w, r)
+		var out struct {
+			Data struct {
+				ID      string `json:"id"`
+				Headers []struct {
+					Name string `json:"name"`
+				} `json:"headers"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		if w.Code != 200 || out.Data.ID == "" || len(out.Data.Headers) != 1 || out.Data.Headers[0].Name != "Message-ID" {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			d := s.Nylas.Deliveries(out.Data.ID)
+			if len(d) == 2 {
+				// No webhook function here: the attempt and its reason are kept.
+				if d[0].Event != "message.created" || d[1].Event != "message.updated" || !strings.Contains(d[0].Error, "no webhooks.nylas.function") {
+					t.Fatalf("deliveries %+v", d)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the copy was not announced: %+v", d)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		var view nylasMessageView
+		_ = json.Unmarshal(serve(t, s, http.MethodGet, "/_localaws/api/nylas/messages/"+out.Data.ID, "").Body.Bytes(), &view)
+		if view.Mailbox != "ops@charter.test" || view.Folders[0] != "SENT" || view.Metadata["outbound_email_id"] != "ooe1" || view.HeaderValue("Message-ID") == "" {
+			t.Fatalf("view %+v", view)
+		}
+	})
+
+	t.Run("expires, restores and deletes a grant through the internal API, announcing each", func(t *testing.T) {
+		var res struct {
+			Grant struct {
+				GrantStatus string `json:"grant_status"`
+			} `json:"grant"`
+			Delivery *nylasDelivery `json:"delivery"`
+		}
+		w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/grants/ops@charter.test/update", `{"grantStatus":"invalid"}`)
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		if w.Code != 200 || res.Grant.GrantStatus != "invalid" || res.Delivery == nil || res.Delivery.Event != "grant.expired" || !strings.Contains(res.Delivery.Error, "no webhooks.nylas.function") {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		if r := serveAuthorized(t, s, "/_nylas/v3/grants/grant-ops/messages"); r.Code != 401 {
+			t.Fatalf("an invalid grant's mailbox: %d", r.Code)
+		}
+		w = serve(t, s, http.MethodPost, "/_localaws/api/nylas/grants/grant-ops/update", `{"grantStatus":"valid","noWebhook":true}`)
+		res.Delivery = nil
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		if w.Code != 200 || res.Grant.GrantStatus != "valid" || res.Delivery != nil {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/grants/nobody/update", `{"grantStatus":"valid"}`); w.Code != 404 {
+			t.Fatalf("an unknown grant: %d", w.Code)
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/grants/grant-ops/update", `{"grantStatus":"expired"}`); w.Code != 400 {
+			t.Fatalf("an unknown status: %d", w.Code)
+		}
+		w = serve(t, s, http.MethodDelete, "/_localaws/api/nylas/grants/grant-ops", "")
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		if w.Code != 200 || res.Delivery == nil || res.Delivery.Event != "grant.deleted" {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		if r := serveAuthorized(t, s, "/_nylas/v3/grants/grant-ops"); r.Code != 404 || !strings.Contains(r.Body.String(), "grant.not_found") {
+			t.Fatalf("after deleting: %d %s", r.Code, r.Body.String())
+		}
+		if w := serve(t, s, http.MethodDelete, "/_localaws/api/nylas/grants/grant-ops", ""); w.Code != 404 {
+			t.Fatalf("deleting twice: %d", w.Code)
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/grants/grant-ops/update", `{"grantStatus":"valid","noWebhook":true}`); w.Code != 200 || len(s.Nylas.Grants()) != 1 {
+			t.Fatalf("restoring: %d %s", w.Code, w.Body.String())
+		}
+	})
 }
 
 func serveAuthorized(t *testing.T, s *Server, path string) *httptest.ResponseRecorder {
@@ -165,13 +277,17 @@ func TestNylasInboundEmail(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, _ := filepath.Abs("testdata")
+	zero := 0.0
 	local := &config.Local{
 		Port: ln.Addr().(*net.TCPAddr).Port, AccountID: "000000000000", Region: "us-east-2", DataDir: t.TempDir(), Node: node, RepoRoot: root,
 		Postgres:      config.Postgres{AllowedHosts: []string{"localhost", "127.0.0.1", "::1"}},
 		ServiceURLEnv: map[string]string{"NYLAS_API_URI": "nylas"},
 		FunctionEnv:   map[string]*string{"NYLAS_WEBHOOK_SECRET": strp("nylas-secret"), "NYLAS_API_KEY": strp("nyk_local")},
 		Webhooks:      map[string]config.WebhookTarget{"nylas": {Function: "nylas-webhook-callback", SecretEnv: "NYLAS_WEBHOOK_SECRET"}},
-		Nylas:         config.Nylas{Grants: []config.NylasGrant{{GrantID: "grant-ops", Email: "ops@charter.test"}}},
+		Nylas: config.Nylas{
+			Grants: []config.NylasGrant{{GrantID: "grant-ops", Email: "ops@charter.test"}},
+			Send:   config.NylasSend{LatencySeconds: &zero, AttachmentLatencySeconds: &zero, CopyDelaySeconds: &zero},
+		},
 	}
 	manifest := &config.Manifest{SchemaVersion: 1, Environment: "sandbox", Functions: []config.Function{
 		{Name: "nylas-webhook-callback-sandbox", Handler: "nylas_callback.handler", TimeoutSeconds: 20, FunctionURL: true},
@@ -251,6 +367,62 @@ func TestNylasInboundEmail(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+
+	t.Run("the Sent copy of a send through the API reaches the function, metadata and all", func(t *testing.T) {
+		boundary := "goodwin-ooe1"
+		body := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"message\"\r\nContent-Type: application/json\r\n\r\n" +
+			`{"to":[{"email":"jane@flyer.test"}],"subject":"Re: Quote TEB-MIA","body":"<p>Our quote</p>","reply_to_message_id":"` + out.Message.ID + `","metadata":{"outbound_email_id":"ooe1"},"custom_headers":[{"name":"X-Goodwin-Proposal-Id","value":"prm1"}]}` +
+			"\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Proposal.pdf\"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.4 quote\r\n--" + boundary + "--\r\n"
+		req, _ := http.NewRequest(http.MethodPost, local.BaseURL()+"/_nylas/v3/grants/grant-ops/messages/send?fields=include_basic_headers", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer nyk_local")
+		req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+		req.Header.Set("Idempotency-Key", "ooe1")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var sent struct {
+			Data struct {
+				ID       string `json:"id"`
+				ThreadID string `json:"thread_id"`
+			} `json:"data"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&sent)
+		if res.StatusCode != 200 || sent.Data.ID == "" || sent.Data.ThreadID != out.Message.ThreadID {
+			t.Fatalf("%d %+v", res.StatusCode, sent)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			deliveries := s.Nylas.Deliveries(sent.Data.ID)
+			if len(deliveries) == 1 {
+				d := deliveries[0]
+				var saw struct {
+					Type            string            `json:"type"`
+					Subject         string            `json:"subject"`
+					Unread          bool              `json:"unread"`
+					Folders         []string          `json:"folders"`
+					Metadata        map[string]string `json:"metadata"`
+					PayloadMetadata map[string]string `json:"payloadMetadata"`
+					Attachments     []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"attachments"`
+				}
+				_ = json.Unmarshal([]byte(d.Response), &saw)
+				if d.Event != "message.created" || d.Status != 200 || saw.Type != "message.created" || saw.Subject != "Re: Quote TEB-MIA" || saw.Unread ||
+					len(saw.Folders) != 1 || saw.Folders[0] != "SENT" || saw.Metadata["outbound_email_id"] != "ooe1" || saw.PayloadMetadata["outbound_email_id"] != "ooe1" ||
+					len(saw.Attachments) != 1 || saw.Attachments[0].Text != "%PDF-1.4 quote" {
+					t.Fatalf("the function saw %+v (delivery %+v)", saw, d)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the Sent copy was not announced: %+v", deliveries)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
 
 	t.Run("a bad signature shows as the function's 401", func(t *testing.T) {
 		s.Webhooks.Targets = map[string]config.WebhookTarget{"nylas": {Function: "nylas-webhook-callback", SecretEnv: "NYLAS_API_KEY"}}

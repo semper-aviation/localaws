@@ -301,6 +301,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.syncState.OnChange = s.State.Notifier("stacksync")
 	s.Nylas.OnChange = s.State.Notifier("nylas")
 	s.Nylas.OnUpdate = s.nylasUpdated
+	s.Nylas.OnSent = s.nylasSent
 	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
 	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
 	s.Fragment.OnChange = s.State.Notifier("fragment")

@@ -101,3 +101,47 @@ func TestEmailSend(t *testing.T) {
 		})
 	}
 }
+
+func TestEmailGrantAndFail(t *testing.T) {
+	f := newFakeServer(t, map[string]string{
+		"POST /_localaws/api/nylas/grants/grant-1/update": `{"grant":{"id":"grant-1","email":"ops@charter.test","grant_status":"invalid"},"delivery":{"event":"grant.expired","function":"nylas-webhook-callback-sandbox","status":200}}`,
+		"DELETE /_localaws/api/nylas/grants/grant-1":      `{"grant":{"id":"grant-1","email":"ops@charter.test","grant_status":"valid"},"delivery":{"event":"grant.deleted","error":"localaws.json has no webhooks.nylas.function"}}`,
+		"POST /_localaws/api/nylas/sending":               `{"latencySeconds":1.5,"attachmentLatencySeconds":6,"copyDelaySeconds":2,"fault":"429","faultRemaining":2,"retryAfterSeconds":5}`,
+		"GET /_localaws/api/nylas/sending":                `{"latencySeconds":1.5,"attachmentLatencySeconds":6,"copyDelaySeconds":2}`,
+	})
+	c := &client{base: f.URL}
+
+	if err := c.email([]string{"grant", "grant-1", "invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.email([]string{"grant", "grant-1", "delete", "--no-webhook"}); err == nil || !strings.Contains(err.Error(), "no webhooks.nylas.function") {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := c.email([]string{"fail", "429", "2", "--retry-after", "5"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.email([]string{"fail"}); err != nil {
+		t.Fatal(err)
+	}
+	var routes []string
+	for _, call := range f.calls {
+		routes = append(routes, call.route+"?"+call.query+" "+call.body)
+	}
+	want := []string{
+		`POST /_localaws/api/nylas/grants/grant-1/update? {"grantStatus":"invalid"}`,
+		`DELETE /_localaws/api/nylas/grants/grant-1?noWebhook=true `,
+		`POST /_localaws/api/nylas/sending? {"fault":"429","faultCount":2,"retryAfterSeconds":5}`,
+		`GET /_localaws/api/nylas/sending? `,
+	}
+	if strings.Join(routes, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("called\n%s\nwant\n%s", strings.Join(routes, "\n"), strings.Join(want, "\n"))
+	}
+	for _, args := range [][]string{{"grant", "grant-1"}, {"grant", "grant-1", "expire"}, {"fail", "418"}, {"fail", "429", "two"}, {"fail", "hang", "--hang", "soon"}} {
+		if err := c.email(args); err == nil {
+			t.Errorf("%v: no error", args)
+		}
+	}
+	if len(f.calls) != 4 {
+		t.Fatalf("a refused command reached the server: %d calls", len(f.calls))
+	}
+}

@@ -30,6 +30,9 @@ exports.handler = async event => {
   }
   return {
     statusCode: 200,
-    body: JSON.stringify({ type: notification.type, sentFolder: sent && sent.id, subject: message.subject, unread: message.unread, attachments }),
+    body: JSON.stringify({
+      type: notification.type, sentFolder: sent && sent.id, subject: message.subject, unread: message.unread, attachments,
+      folders: message.folders, metadata: message.metadata, payloadMetadata: notification.data.object.metadata,
+    }),
   }
 }

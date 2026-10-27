@@ -583,7 +583,7 @@ func (s *Sender) Act(ctx context.Context, req ActRequest) (ActResult, error) {
 		}
 	case req.Provider == "plaid" && req.Action == "transfer":
 		out, err = s.actPlaid(ctx, f)
-	case req.Provider == "nylas" && (req.Action == "receive" || req.Action == "notify"):
+	case req.Provider == "nylas":
 		out, err = s.actNylas(ctx, req.Action, f)
 	default:
 		return ActResult{}, unknownAction(req.Provider, req.Action)

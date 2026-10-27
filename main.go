@@ -74,6 +74,8 @@ Inbound email (the local Nylas: stored, then a signed message.created to the Nyl
   localaws email send --to <inbox> --from <address> [--subject s] [--body text|@file] [--html]
       [--cc a]… [--attach file]… [--reply-to <message id>] [--folder SENT] [--delay s] [--read-after s] [--truncated]
   localaws email ls [inbox] | show <id> | grants | read|unread <id> | webhook <id> [event]
+  localaws email grant <id|email> invalid|valid|delete   a grant expires, is restored or deleted (and says so)
+  localaws email fail [429|500|502|504|hang|drop|off] [count]   what the code's next POST …/messages/send meets
 
 Scenarios (localaws.json scenarios: events that reach the project without a webhook)
   localaws scenario ls | show <name> | runs [name]

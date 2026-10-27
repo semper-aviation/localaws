@@ -19,7 +19,7 @@ import (
 func newNylas(local *config.Local) (*nylas.Store, error) {
 	grants := make([]nylas.Grant, 0, len(local.Nylas.Grants))
 	for _, g := range local.Nylas.Grants {
-		grants = append(grants, nylas.Grant{ID: g.GrantID, Email: g.Email, Name: g.Name, Provider: g.Provider})
+		grants = append(grants, nylas.Grant{ID: g.GrantID, Email: g.Email, Name: g.Name, Provider: g.Provider, Scope: g.Scope, GrantStatus: g.GrantStatus})
 	}
 	store, err := nylas.New(filepath.Join(local.DataDir, "nylas", "attachments"), grants)
 	if err != nil {
@@ -28,7 +28,33 @@ func newNylas(local *config.Local) (*nylas.Store, error) {
 	if local.Nylas.ApplicationID != "" {
 		store.ApplicationID = local.Nylas.ApplicationID
 	}
+	timing := nylas.DefaultTiming
+	seconds := func(v *float64, d *time.Duration) {
+		if v != nil {
+			*d = time.Duration(*v * float64(time.Second))
+		}
+	}
+	seconds(local.Nylas.Send.LatencySeconds, &timing.Latency)
+	seconds(local.Nylas.Send.AttachmentLatencySeconds, &timing.AttachmentLatency)
+	seconds(local.Nylas.Send.CopyDelaySeconds, &timing.CopyDelay)
+	timing.CopyUpdated = local.Nylas.Send.CopyUpdated
+	store.SetTiming(timing)
 	return store, nil
+}
+
+// nylasSent announces the Sent copy of a message the code sent through the
+// API: message.created after the configured delay (live, about 2 s after
+// the send answered), then a message.updated when configured, as the copy
+// moving from the Outbox to Sent produces. The payload carries the copy's
+// folders and metadata, so the processor files it as outbound.
+func (s *Server) nylasSent(m nylas.Message) {
+	t := s.Nylas.Timing()
+	time.AfterFunc(t.CopyDelay, func() {
+		s.deliverNylas(context.Background(), "message.created", m.ID)
+		if t.CopyUpdated {
+			s.deliverNylas(context.Background(), "message.updated", m.ID)
+		}
+	})
 }
 
 // nylasUpdated sends message.updated after the code changed a message
@@ -51,9 +77,10 @@ type nylasDelivery struct {
 	Error      string `json:"error,omitempty"`
 }
 
-// deliverNylas signs and sends a notification about a stored message. A
-// failure to send (no webhook function configured, say) is kept on the
-// message too, so the UIs can say why nothing arrived.
+// deliverNylas signs and sends a notification about a stored message (or,
+// for a grant.* event, a grant). A failure to send (no webhook function
+// configured, say) is kept on the message too, so the UIs can say why
+// nothing arrived.
 func (s *Server) deliverNylas(ctx context.Context, event, messageID string) nylasDelivery {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -121,6 +148,63 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 			out = append(out, v)
 		}
 		writeJSON(w, http.StatusOK, out)
+
+	case len(parts) == 3 && parts[0] == "grants" && parts[2] == "update" && r.Method == http.MethodPost:
+		var req struct {
+			GrantStatus string `json:"grantStatus"`
+			NoWebhook   bool   `json:"noWebhook,omitempty"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		g, err := s.Nylas.SetGrantStatus(parts[1], req.GrantStatus)
+		if err != nil {
+			status := http.StatusBadRequest
+			if strings.HasPrefix(err.Error(), "no grant") {
+				status = http.StatusNotFound
+			}
+			writeErr(w, status, err)
+			return
+		}
+		out := map[string]any{"grant": g}
+		if !req.NoWebhook {
+			// Nylas announces a grant going invalid with grant.expired, and a
+			// re-authentication with grant.updated.
+			event := "grant.updated"
+			if g.GrantStatus == "invalid" {
+				event = "grant.expired"
+			}
+			out["delivery"] = s.deliverNylas(r.Context(), event, g.ID)
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case len(parts) == 2 && parts[0] == "grants" && r.Method == http.MethodDelete:
+		g, err := s.Nylas.DeleteGrant(parts[1])
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		out := map[string]any{"grant": g}
+		if noWebhook, _ := strconv.ParseBool(query.Get("noWebhook")); !noWebhook {
+			out["delivery"] = s.deliverNylas(r.Context(), "grant.deleted", g.ID)
+		}
+		writeJSON(w, http.StatusOK, out)
+
+	case path == "/sending" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, s.Nylas.Sending())
+
+	case path == "/sending" && r.Method == http.MethodPost:
+		var req nylasSendingPatch
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := req.apply(s.Nylas); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Nylas.Sending())
 
 	case path == "/messages" && r.Method == http.MethodGet:
 		grantID := ""
@@ -259,4 +343,58 @@ func (s *Server) composed(w http.ResponseWriter, r *http.Request, req nylasCompo
 	}
 	out["message"] = s.messageView(m)
 	writeJSON(w, http.StatusOK, out)
+}
+
+// nylasSendingPatch changes some of the send knobs: the timing, and the
+// fault the next sends meet (a fault without a count hits one send).
+type nylasSendingPatch struct {
+	LatencySeconds           *float64 `json:"latencySeconds"`
+	AttachmentLatencySeconds *float64 `json:"attachmentLatencySeconds"`
+	CopyDelaySeconds         *float64 `json:"copyDelaySeconds"`
+	CopyUpdated              *bool    `json:"copyUpdated"`
+	Fault                    *string  `json:"fault"`
+	FaultCount               *int     `json:"faultCount"`
+	RetryAfterSeconds        *float64 `json:"retryAfterSeconds"`
+	HangSeconds              *float64 `json:"hangSeconds"`
+}
+
+func (p nylasSendingPatch) apply(store *nylas.Store) error {
+	timing := store.Timing()
+	for name, v := range map[string]struct {
+		in  *float64
+		out *time.Duration
+	}{"latencySeconds": {p.LatencySeconds, &timing.Latency}, "attachmentLatencySeconds": {p.AttachmentLatencySeconds, &timing.AttachmentLatency}, "copyDelaySeconds": {p.CopyDelaySeconds, &timing.CopyDelay}} {
+		if v.in == nil {
+			continue
+		}
+		if *v.in < 0 {
+			return fmt.Errorf("%s cannot be negative", name)
+		}
+		*v.out = time.Duration(*v.in * float64(time.Second))
+	}
+	if p.CopyUpdated != nil {
+		timing.CopyUpdated = *p.CopyUpdated
+	}
+	store.SetTiming(timing)
+	if p.Fault == nil && p.FaultCount == nil && p.RetryAfterSeconds == nil && p.HangSeconds == nil {
+		return nil
+	}
+	f := store.Fault()
+	if p.Fault != nil {
+		f.Kind = *p.Fault
+		if f.Kind == "none" || f.Kind == "off" {
+			f.Kind = ""
+		}
+		f.Remaining = 1
+	}
+	if p.FaultCount != nil {
+		f.Remaining = *p.FaultCount
+	}
+	if p.RetryAfterSeconds != nil {
+		f.RetryAfter = time.Duration(*p.RetryAfterSeconds * float64(time.Second))
+	}
+	if p.HangSeconds != nil {
+		f.Hang = time.Duration(*p.HangSeconds * float64(time.Second))
+	}
+	return store.SetFault(f)
 }

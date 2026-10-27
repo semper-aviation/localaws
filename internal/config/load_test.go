@@ -45,6 +45,8 @@ func TestLoad(t *testing.T) {
 		{"a Nylas grant with no email", `{"manifest": "m.json", "nylas": {"grants": [{"grantId": "g1"}]}}`, manifestV1, "nylas.grants[0] needs a grantId and an email"},
 		{"a Nylas grant listed twice", `{"manifest": "m.json", "nylas": {"grants": [{"grantId": "g1", "email": "a@x.test"}, {"grantId": "g2", "email": "A@x.test"}]}}`, manifestV1, "nylas.grants lists a@x.test twice"},
 		{"a Nylas grant of an unknown provider", `{"manifest": "m.json", "nylas": {"grants": [{"grantId": "g1", "email": "a@x.test", "provider": "yahoo"}]}}`, manifestV1, "nylas.grants[0].provider must be google, microsoft or imap"},
+		{"a Nylas grant of an unknown status", `{"manifest": "m.json", "nylas": {"grants": [{"grantId": "g1", "email": "a@x.test", "grantStatus": "expired"}]}}`, manifestV1, "nylas.grants[0].grantStatus must be valid or invalid"},
+		{"a negative Nylas send latency", `{"manifest": "m.json", "nylas": {"send": {"latencySeconds": -1}}}`, manifestV1, "nylas.send.latencySeconds cannot be negative"},
 		{"a HubSpot association pair with no default type", `{"manifest": "m.json", "hubspot": {"associationTypes": {"deals/p1_legs": {"inverseDefaultTypeId": 9}}}}`, manifestV1, `hubspot.associationTypes.deals/p1_legs needs a "<fromType>/<toType>" key and a defaultTypeId`},
 		{"a HubSpot label with no type id", `{"manifest": "m.json", "hubspot": {"associationTypes": {"deals/p1_legs": {"labels": [{"label": "Operator"}]}}}}`, manifestV1, `hubspot.associationTypes.deals/p1_legs.labels[0] needs a typeId and a label`},
 		{"a sync table with no object type", `{"manifest": "m.json", "hubspot": {"sync": {"objects": {"hs_deals": {}}}}}`, manifestV1, `hubspot.sync.objects.hs_deals needs a type`},

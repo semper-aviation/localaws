@@ -137,6 +137,12 @@ func (c *client) get(path string, out any) error {
 	return err
 }
 
+// del sends a DELETE to the internal API.
+func (c *client) del(path string, out any) error {
+	_, err := c.do(http.MethodDelete, path, nil, nil, out)
+	return err
+}
+
 func (c *client) status() (server.Status, error) {
 	var s server.Status
 	err := c.get("/_localaws/api/status", &s)
