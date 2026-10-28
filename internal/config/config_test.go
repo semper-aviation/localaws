@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -75,5 +76,57 @@ func TestFindStopsAtTheRepositoryOrHome(t *testing.T) {
 				t.Fatalf("found %q (%v), want %s", got, err, c.want)
 			}
 		})
+	}
+}
+
+func TestOverlaysMergeOntoLocalawsJSON(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	main := write("localaws.json", `{
+  // the repository's own
+  "port": 4566,
+  "envDefaults": {"TZ": "UTC", "DROP": "x"},
+  "intercept": {"unknown": "warn", "hosts": {"api.stripe.com": "stripe"}},
+  "localHosts": ["api"]
+}`)
+	first := write("one.json", `{
+  // the workspace's
+  "envDefaults": {"CKO_SUBDOMAIN": "localaws", "DROP": null},
+  "intercept": {"hosts": {"*.api.sandbox.checkout.com": "allow"}},
+  "localHosts": ["web"]
+}`)
+	second := write("two.json", `{"intercept": {"hosts": {"*.api.sandbox.checkout.com": "stripe"}}}`)
+	t.Setenv("LOCALAWS_OVERLAY", first+string(filepath.ListSeparator)+second)
+
+	local, err := LoadLocal(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(local.EnvDefaults, map[string]string{"TZ": "UTC", "CKO_SUBDOMAIN": "localaws"}) {
+		t.Errorf("envDefaults = %v", local.EnvDefaults)
+	}
+	if local.Intercept.Hosts["api.stripe.com"] != "stripe" || local.Intercept.Hosts["*.api.sandbox.checkout.com"] != "stripe" || local.Intercept.Unknown != "warn" {
+		t.Errorf("intercept = %+v", local.Intercept)
+	}
+	if !reflect.DeepEqual(local.LocalHosts, []string{"web"}) {
+		t.Errorf("localHosts = %v, want the overlay's array in place of the file's", local.LocalHosts)
+	}
+	if local.Port != 4566 {
+		t.Errorf("port = %d", local.Port)
+	}
+
+	t.Setenv("LOCALAWS_OVERLAY", filepath.Join(dir, "missing.json"))
+	if _, err := LoadLocal(main); err == nil || !strings.Contains(err.Error(), "overlay") {
+		t.Errorf("a missing overlay: %v", err)
+	}
+	t.Setenv("LOCALAWS_OVERLAY", write("bad.json", `{"intercept": {"hosts": {"x.test": "nosuchfake"}}}`))
+	if _, err := LoadLocal(main); err == nil {
+		t.Error("an overlay naming an unknown fake was accepted")
 	}
 }
