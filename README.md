@@ -60,6 +60,11 @@ Docker image.
   working directory and each parent up to the repository root (or your home
   directory), as `localaws.json` or `tools/localaws/localaws.json`;
   `--config <path>` (or `--config=<path>`) overrides that.
+  `LOCALAWS_OVERLAY` names more files (a path list, `:`-separated) merged
+  onto it in order, for a workspace that runs a repository's config with its
+  own changes: objects merge key by key, `null` removes a key, anything else
+  (arrays included) replaces, and relative paths still resolve against
+  `localaws.json`. Set it for both `localaws serve` and `localaws run`.
 - **A manifest**: the functions, queues, event source mappings, rules and
   buckets. A CDK project can let localaws build it from the synth
   (`manifest.synth`); otherwise the project generates it from its

@@ -710,8 +710,14 @@ func load(path string, withManifest bool) (*Local, *Manifest, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	raw = stripLineComments(raw)
+	if overlays, ok := os.LookupEnv("LOCALAWS_OVERLAY"); ok && overlays != "" {
+		if raw, err = applyOverlays(raw, filepath.SplitList(overlays)); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", abs, err)
+		}
+	}
 	local := &Local{}
-	if err := decodeStrict(stripLineComments(raw), local); err != nil {
+	if err := decodeStrict(raw, local); err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", abs, err)
 	}
 	local.Path = abs
@@ -1094,6 +1100,51 @@ func stripLineComments(raw []byte) []byte {
 		out.WriteString("\n")
 	}
 	return out.Bytes()
+}
+
+// applyOverlays merges each overlay file (LOCALAWS_OVERLAY, a path list) onto
+// localaws.json, in order, so a workspace that runs a repository's config can
+// change it without editing the repository: objects merge key by key, null
+// removes a key, and anything else (arrays included) replaces. Relative paths
+// in an overlay still resolve against localaws.json's directory.
+func applyOverlays(raw []byte, paths []string) ([]byte, error) {
+	var base map[string]any
+	if err := json.Unmarshal(raw, &base); err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		overlayRaw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: %w", err)
+		}
+		var overlay map[string]any
+		if err := json.Unmarshal(stripLineComments(overlayRaw), &overlay); err != nil {
+			return nil, fmt.Errorf("overlay %s: %w", path, err)
+		}
+		base = mergeJSON(base, overlay)
+	}
+	return json.Marshal(base)
+}
+
+func mergeJSON(base, overlay map[string]any) map[string]any {
+	if base == nil {
+		base = map[string]any{}
+	}
+	for k, v := range overlay {
+		switch v := v.(type) {
+		case nil:
+			delete(base, k)
+		case map[string]any:
+			prev, _ := base[k].(map[string]any)
+			base[k] = mergeJSON(prev, v)
+		default:
+			base[k] = v
+		}
+	}
+	return base
 }
 
 func decodeStrict(raw []byte, v any) error {
