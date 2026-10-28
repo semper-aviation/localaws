@@ -30,12 +30,13 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
+| **Checkout.com** | Checkout.com's unified payments API: Flow payment sessions and their submit and complete, payments by session, saved card (`source.type: id`), token or customer, held (`capture: false`) or captured, their captures (partial and `Final`), incremental authorizations (Estimated holds only), voids, refunds and actions, `GET /payments?reference=` and the `POST /payments/search` the holds reports page through, card tokens, instruments and customers, with `Cko-Idempotency-Key`, balances, `expires_on` and Checkout.com's error shapes. Outcomes follow the sandbox's amount rule (an amount ending 05, 12, 14, 51, 54, 59 or 62 is declined with that code), or a word in Flow's session data or the card's name (`insufficient_funds`, `20051`), or `/_localaws/api/checkout/next`. See [Checkout.com](#checkoutcom-card-payments). |
 | **Traces** | OpenTelemetry trace exports over OTLP/HTTP, protobuf or JSON, gzip'd or not, as Better Stack's OpenTelemetry sources take them: each trace is kept as a tree of spans with every attribute and event, in the Traces tab and `localaws traces`. See [Traces](#traces-opentelemetry). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
 State survives restarts (queues, captured messages, HubSpot and the sync's
-queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, traces, invocation history, S3,
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, Checkout.com, traces, invocation history, S3,
 recordings) in the data directory. `localaws reset [component]` forgets it,
 whether or not localaws is running; it keeps the real upstreams localaws
 remembered for recorded partner APIs.
@@ -145,7 +146,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, traces, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, checkout, traces, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -408,6 +409,33 @@ describes them) for a scenario, `/_localaws/api/increase/inbound` makes
 money arrive, `/_localaws/api/increase/fund` adds sample funds, and
 `/_localaws/api/increase/api/<path>` is the API without a key.
 
+### Checkout.com (card payments)
+
+Map Checkout.com's hosts to the fake (`"*.api.sandbox.checkout.com": "checkout"`;
+the SDK prefixes the merchant subdomain) and give the code sandbox-shaped
+keys: the Node SDK checks `sk_sbox_` and `pk_sbox_` plus 27 base32
+characters, and any such key is accepted. A public key may only make card
+tokens, as with the real service.
+
+A session's submit authorizes the card for the session's amount and terms
+(`capture`, `authorization_type`), and the payment carries the session's
+reference, customer and metadata, with metadata keys in snake_case as
+Checkout.com returns them (`proposalId` comes back `proposal_id`). Holds
+expire seven days after authorization (`expires_on`);
+`/_localaws/api/checkout/expire` moves an expiry. Balances follow the
+actions: a `Final` or full capture releases the rest, a void needs an
+uncaptured hold, a refund needs a capture.
+
+Flow itself runs Checkout.com's hosted script in the browser and is not
+faked, so a browser cannot finish a card payment against the fake; a test
+stands in for it by submitting the session with words that pick the outcome
+and the card (`amex`, `mastercard`, otherwise a Visa ending 4242).
+`/_localaws/api/checkout/token` makes a card token (`{card, outcome}`) for
+the vaulting calls, `/_localaws/api/checkout` lists the payments, and
+`/_localaws/api/checkout/api/<path>` is the API without a key. Not covered:
+3-D Secure, and the webhooks the real service sends on its own (`localaws
+webhook cko` sends them).
+
 ### Fragment (invoicing and ledger)
 
 Map Fragment's hosts to the fake (`"*.fragment.dev": "fragment"` in
@@ -567,7 +595,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`;

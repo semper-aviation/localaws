@@ -618,6 +618,66 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 
+	// --- checkout.com
+	case path == "/api/checkout":
+		writeJSON(w, http.StatusOK, s.Checkout.Summary())
+
+	case path == "/api/checkout/next" && r.Method == http.MethodPost:
+		var req struct {
+			Outcomes []string `json:"outcomes"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.Checkout.Next(req.Outcomes...); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": req.Outcomes})
+
+	// A card token as Flow makes one in the browser, for a harness standing in
+	// for the card form.
+	case path == "/api/checkout/token" && r.Method == http.MethodPost:
+		var req struct {
+			Card    string `json:"card"`
+			Outcome string `json:"outcome"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.Checkout.MintToken(req.Card, req.Outcome))
+
+	case path == "/api/checkout/expire" && r.Method == http.MethodPost:
+		var req struct {
+			PaymentID string    `json:"paymentId"`
+			At        time.Time `json:"at"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.Checkout.Expire(req.PaymentID, req.At); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"paymentId": req.PaymentID, "expires_on": req.At})
+
+	// Checkout.com's API without a key, for scenarios and the CLI.
+	case strings.HasPrefix(path, "/api/checkout/api/"):
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		status, body := s.Checkout.Call(r.Method, strings.TrimPrefix(path, "/api/checkout/api"), r.URL.Query(), raw, r.Header.Get("Cko-Idempotency-Key"))
+		if body != nil {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+
 	// --- stripe
 	case path == "/api/stripe/intents":
 		writeJSON(w, http.StatusOK, s.Stripe.List())
@@ -733,7 +793,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
+var Components = []string{"checkout", "fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))
