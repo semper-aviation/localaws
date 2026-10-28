@@ -152,7 +152,7 @@ func TestResetEmptiesS3(t *testing.T) {
 		t.Errorf("declared still holds %v", keys)
 	}
 
-	if w := serve(t, s, http.MethodPost, "/_localaws/api/reset", `{"component": "bogus"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "have fragment, hooks, hubspot, increase, invocations, nylas, outbox, persona, plaid, replay, s3, sqs, stacksync, stripe, traces") {
+	if w := serve(t, s, http.MethodPost, "/_localaws/api/reset", `{"component": "bogus"}`); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "have checkout, fragment, hooks, hubspot, increase, invocations, nylas, outbox, persona, plaid, replay, s3, sqs, stacksync, stripe, traces") {
 		t.Errorf("reset bogus: %d %s, want 400 naming every component", w.Code, w.Body)
 	}
 }

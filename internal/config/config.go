@@ -365,6 +365,9 @@ var ServiceFakes = map[string]ServiceFake{
 	"fragment": {Mount: "/_fragment"},
 	// Increase's API (both api. and sandbox.increase.com), simulations included.
 	"increase": {Mount: "/_increase"},
+	// Checkout.com's unified payments API (*.api.sandbox.checkout.com and
+	// api.checkout.com alike): Flow sessions, payments, cards.
+	"checkout": {Mount: "/_checkout"},
 	// OpenTelemetry trace exports over OTLP/HTTP (POST /v1/traces): Better
 	// Stack's ingesting hosts, or any OTLP endpoint (serviceUrlEnv gives the
 	// base URL an SDK appends /v1/traces to).
