@@ -24,6 +24,7 @@ import (
 
 	"github.com/semper-aviation/localaws/internal/checkout"
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/dineup"
 	"github.com/semper-aviation/localaws/internal/esm"
 	"github.com/semper-aviation/localaws/internal/events"
 	"github.com/semper-aviation/localaws/internal/googleauth"
@@ -80,6 +81,7 @@ type Server struct {
 	Fragment *fragment.API
 	Increase *increase.API
 	Checkout *checkout.API
+	DineUp   *dineup.API
 	Traces   *traces.API
 	// Google is the dummy service account the google markers expand to.
 	Google   *googleauth.ServiceAccount
@@ -207,6 +209,8 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.Increase = increase.New(s.increaseSeed())
 	s.Checkout = checkout.New()
+	s.DineUp = dineup.New()
+	s.Webhooks.DineUp = s.DineUp
 	s.Traces = traces.New(local.Traces)
 	s.fxRates = frankfurter.New()
 
@@ -298,6 +302,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("fragment", s.Fragment)
 	s.State.Register("increase", s.Increase)
 	s.State.Register("checkout", s.Checkout)
+	s.State.Register("dineup", s.DineUp)
 	s.State.Register("traces", s.Traces)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
@@ -316,6 +321,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Fragment.OnChange = s.State.Notifier("fragment")
 	s.Increase.OnChange = s.State.Notifier("increase")
 	s.Checkout.OnChange = s.State.Notifier("checkout")
+	s.DineUp.OnChange = s.State.Notifier("dineup")
 	s.Traces.OnChange = s.State.Notifier("traces")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
@@ -783,6 +789,8 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "increase", s.Increase.ServeHTTP
 	case strings.HasPrefix(path, checkout.Prefix+"/"):
 		return "checkout", s.Checkout.ServeHTTP
+	case strings.HasPrefix(path, dineup.Prefix+"/"):
+		return "dineup", s.DineUp.ServeHTTP
 	case strings.HasPrefix(path, traces.Prefix+"/"):
 		return "traces", s.Traces.ServeHTTP
 	case strings.HasPrefix(path, frankfurter.Prefix+"/"):

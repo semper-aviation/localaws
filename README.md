@@ -25,19 +25,20 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Stripe** | PaymentIntents: create, update (the fields Stripe documents; an unknown parameter fails), confirm, capture (in full or in part), cancel, refusing what Stripe refuses (empty parameters; an amount that is fractional, under $0.50 or over eight digits; a value outside an enumeration; `return_url` without `confirm=true` or not a URL; confirming with no payment method; capturing more than is held) and replaying requests that repeat an `Idempotency-Key` (a repeat while the first still runs gets 409). With no `capture_method` an intent captures asynchronously, Stripe's default. Each change sends the signed `payment_intent.*` and `charge.*` events Stripe would, each with the object as it was then and the request that caused it; canceling a hold refunds its charge. A confirmation token or payment method containing `insufficient_funds`, `lost_card`, `stolen_card`, `expired_card`, `incorrect_cvc`, `processing_error` or `decline` fails with that card error, as do Stripe's own test payment methods such as `pm_card_visa_chargeDeclined`; one containing `3ds` requires authentication, and one containing `processing` stays `processing` (a bank debit, with a pending charge) until the Events tab settles it. Stripe.js's real tokens can't say that, so `localaws stripe next <outcome>` picks the next confirmation's outcome instead. Refunds, disputes, a bank's answer and an expired hold come from the Events tab. |
 | **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. Records can be edited by hand ([Editing HubSpot by hand](#editing-hubspot-by-hand)), and `hubspot.sync` keeps the fake and the database's mirror tables in step both ways, as StackSync does ([HubSpot and the database](#hubspot-and-the-database)). |
 | **Outbound webhooks** | Any URL configured as a hook (`/_hooks/<name>`) is caught. You choose what each one answers, to test failure handling; `hooks respond <name> 0` goes back to the configured answer. |
-| **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com, Nylas or Plaid webhook to the local function (or, for Plaid, the local API route) that receives it, so its signature check runs for real. The Events tab simulates what happens outside your code and sends the webhooks it causes: see [External events](#external-events). |
+| **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com, Nylas, DineUp or Plaid webhook to the local function (or, for Plaid, the local API route) that receives it, so its signature check runs for real. The Events tab simulates what happens outside your code and sends the webhooks it causes: see [External events](#external-events). |
 | **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. A request without a bearer token answers 401. |
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
 | **Checkout.com** | Checkout.com's unified payments API: Flow payment sessions and their submit and complete, payments by session, saved card (`source.type: id`), token or customer, held (`capture: false`) or captured, their captures (partial and `Final`), incremental authorizations (Estimated holds only), voids, refunds and actions, `GET /payments?reference=` and the `POST /payments/search` the holds reports page through, card tokens, instruments and customers, with `Cko-Idempotency-Key`, balances, `expires_on` and Checkout.com's error shapes. Outcomes follow the sandbox's amount rule (an amount ending 05, 12, 14, 51, 54, 59 or 62 is declined with that code), or a word in Flow's session data or the card's name (`insufficient_funds`, `20051`), or `/_localaws/api/checkout/next`. See [Checkout.com](#checkoutcom-card-payments). |
+| **DineUp** | DineUp's catering API (`beta.dineup.com/api/v1`): flights (create, with a repeat answered 409 and the same flight; read; list by `external_references[]` in Laravel pages; update; cancel), `send-link`, eligibility with DineUp's documented reasons, and restaurants. A flight's orders, the amount DineUp counts as owed for them (`invoiced_amount`) and its `webhook_sequence` move from the console, which sends the signed delivery DineUp would. See [DineUp](#dineup-catering). |
 | **Frankfurter** | Exchange rates (`api.frankfurter.dev`'s v1 API: `latest`, a date, `currencies`) from a table that never moves, so a converted price is the same on every run; the date follows the request. See [Exchange rates](#exchange-rates-frankfurter). |
 | **Traces** | OpenTelemetry trace exports over OTLP/HTTP, protobuf or JSON, gzip'd or not, as Better Stack's OpenTelemetry sources take them: each trace is kept as a tree of spans with every attribute and event, in the Traces tab and `localaws traces`. See [Traces](#traces-opentelemetry). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
 
 State survives restarts (queues, captured messages, HubSpot and the sync's
-queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, Checkout.com, traces, invocation history, S3,
+queue, Stripe, the Nylas mailboxes, Persona, Plaid, Fragment, Increase, Checkout.com, DineUp, traces, invocation history, S3,
 recordings) in the data directory. `localaws reset [component]` forgets it,
 whether or not localaws is running; it keeps the real upstreams localaws
 remembered for recorded partner APIs.
@@ -144,6 +145,7 @@ localaws hubspot ls deals
 localaws hubspot new deals 123456 dealname="Example" dealstage=closedwon   # see "Editing HubSpot by hand"
 localaws hubspot sync                            # HubSpot ↔ the hs_* tables: tables, failures, recent writes
 localaws hubspot sync import | export            # load the tables into HubSpot, or write HubSpot to them
+localaws dineup order tco1 status=delivered amount=64.13   # a flyer's order on the flight of that reference, and DineUp's webhook
 localaws stripe ls
 localaws stripe next insufficient_funds          # the next confirmation fails so, whatever its token
 localaws replay ls
@@ -152,7 +154,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, checkout, traces, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, checkout, dineup, traces, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -430,6 +432,7 @@ outbox's `t` and `e`) still work.
 | Persona | An inquiry (KYC) or case (KYB) reaching a status: `inquiry.created`, `.started`, `.completed`, `.approved`, `.declined`, `.expired`, `.failed`, `.marked-for-review`; `case.created` or `case.status-updated`. The body has camelCase keys by default (the inflection a webhook can be set to; kebab and snake are options), the reference id your app gave Persona, and `updatedAt` (now unless given). A case's webhook includes the business's inquiry, carrying the reference id, and its control person's. The person's and business's details (name, birthdate, address, SSN, EIN…) take fake-but-valid defaults, and the Persona fake serves the same record to `GET /inquiries/{id}` and `/cases/{id}`. Moving a known inquiry or case on keeps its values. |
 | Checkout.com | A payment event (`payment_approved`, `payment_pending`, `payment_declined`, `payment_captured`, `payment_capture_declined`, `payment_refunded`, `payment_refund_declined`, `payment_voided`, `payment_void_declined`, `payment_expired`, `payment_canceled`) with `data.id` (`pay_…`), amount, currency, `response_code` and `response_summary` (a decline's code is a choice), `processed_on`, `metadata` (one field per `metadataFields` name, plus any JSON), balances and `_links`. Later events for the same payment keep its id and metadata and refuse to capture or refund more than it has. |
 | Nylas | **Receive an email**: the mail is stored in the local Nylas (the mailbox's grant is made if it is new; in reply to a stored message it joins that thread), then `message.created` is sent, as the Inbox tab's compose does (which also takes attachments and delays). **Notify** about a stored message: `message.created`, `message.updated` or `message.created.truncated`. **A sent message is opened, replied to, bounced, failed or deleted**: `message.opened`, `thread.replied`, `message.bounce_detected`, `message.send_failed` or `message.deleted` about a stored message, to its application's function (see [After the send](#after-the-send-nylas)). **A grant expires** or **is deleted**: the grant goes `invalid` or away, and `grant.expired` or `grant.deleted` is sent from `/nylas/system`. **Fail the next sends** and **Send timing** set what the code's `POST …/messages/send` meets (see [Outbound email](#outbound-email-nylas)) and send nothing. A notification that cannot be sent is kept on the message. |
+| DineUp | **A flyer's order is placed or moves on**: an order is added to a flight the code made (or one is changed: its status, amount, who pays), then `order.created` or `order.updated` is sent with the flight, its orders, the `invoiced_amount` they come to and the delivery's `sequence`. **Send a delivery about a flight** as it is, with its next sequence, or with a sequence and an amount of your own to send one late, twice or wrong. **Ping**: DineUp's test delivery, with no flight. Each is signed `DineUp-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">` and names itself in `DineUp-Delivery`. |
 | Plaid | A transfer's status (`pending`, `posted`, `settled`, `funds_available`, `failed`, `returned`, `cancelled`, with an ACH return code for the last ones): queued for `/transfer/event/sync` with the next `event_id`, then announced with `TRANSFER_EVENTS_UPDATE`, signed with a `Plaid-Verification` JWT whose key the Plaid fake serves. |
 
 Every provider but Twilio also has **Send a webhook with my own body**,
@@ -504,6 +507,72 @@ the vaulting calls, `/_localaws/api/checkout` lists the payments, and
 `/_localaws/api/checkout/api/<path>` is the API without a key. Not covered:
 3-D Secure, and the webhooks the real service sends on its own (`localaws
 webhook cko` sends them).
+
+### DineUp (catering)
+
+Map DineUp's host to the fake (`"beta.dineup.com": "dineup"` in
+`intercept.hosts`), or name the variable that holds its base URL in
+`serviceUrlEnv` (`"DINEUP_API_BASE_URL": "dineup"`, which becomes
+`http://127.0.0.1:4566/_dineup/api/v1`). Any `X-API-Key` is accepted; a
+request without one answers 401. Answers are DineUp's `{data}` envelope,
+Laravel pages (`{data, meta: {current_page, last_page, per_page, total}}`)
+and `{message, errors}` for a refusal, with the keys Goodwin's client reads
+(its `IDineUpApi.ts`) and the others its tests show.
+
+| Request | Answer |
+|---|---|
+| `POST /flights` | 201 with the flight: its `id`, `status` (`open` once it has a departure airport, a date and a delivery address, else `pending` with what is `missing`), `links` (`link`, `join_link`, `tracking_url`), `restaurants`, `orders`. A live flight with the same `external_reference` answers 409 with that flight and makes nothing; a cancel frees the reference |
+| `GET /flights/{id}`, `PATCH /flights/{id}` | The flight; a PATCH changes only the keys sent (`null` clears one), and `{"status": "cancelled"}` cancels the flight and its unfinished orders, for good, repeatably |
+| `GET /flights?external_references[]=…` (or `ids[]`) | The flights with one of them, 25 a page unless `per_page` (100 at most), each with `external_reference`, `order_count`, `orders`, `invoiced_amount` and `webhook_sequence`. More than 100 references is 422 |
+| `POST /flights/{id}/send-link` | `{sent: true}`; 422 without a coordinator e-mail, 429 after 10 in an hour. No mail is sent |
+| `GET /eligibility` | `eligible` with `reasons`: `unknown_airport` (a code that is not ICAO or IATA, or `ZZZZ`), `no_catering` (`KXYZ`, and airports turned off), `delivery_address_not_found`, `departure_too_soon` (less than 24 hours from now); `earliest_departure` (now plus 24 hours) and `order_by` (24 hours before the departure) |
+| `GET /restaurants?airport=` | Two restaurants at an airport with catering, none elsewhere |
+
+A write is refused with 422 and the fault under its field for an airport
+DineUp does not know, an `aircraft_class` that is not one of its four, a
+`flight_date` without its `flight_time` (or the other way round), and a
+delivery address it cannot find: one that names `Nowhere`, here.
+Dates and times are taken as UTC, where DineUp reads them on the departure
+airport's clock.
+
+Nothing orders food here, so the flyers' and the caterer's part comes from
+the **Events** tab or the CLI:
+
+```bash
+localaws dineup                                  # the flights, what each owes, its sequence and orders
+localaws dineup order tco1                       # a flyer orders: upcoming, $64.13, paid by the broker
+localaws dineup order tco1 order=9001 status=delivered amount=70.00   # that order is delivered, for more
+localaws dineup order tco1 paidBy=flyer noWebhook=true                # another, with its delivery lost
+localaws dineup webhook tco1 flight.updated      # a delivery about the flight as it is
+localaws dineup webhook tco1 sequence=1 invoicedAmount=10.00          # one that arrives late, with an old amount
+localaws dineup ping                             # DineUp's test delivery
+localaws dineup airport KTEB off                 # no catering at KTEB until `on`
+```
+
+A flight is named by its DineUp id or by the `external_reference` the code
+gave it (the newest flight that has it). `invoiced_amount` is always what
+the orders come to, by the charge contract Goodwin shares with DineUp: the
+orders the broker pays, once confirmed (`upcoming`, `in_transit`,
+`delivered`, `delivery_failed`, `returned`), and never a `pending`,
+`submitted` or `cancelled` one. `catering_status` is rolled up from the
+orders the same way (`awaiting_details`, `awaiting_orders`, `scheduled`,
+`in_transit`, `complete`, `needs_attention`, `cancelled`).
+
+Each delivery is `{id, event, occurred_at, sequence, subject, changed,
+flight}`, the flight as `GET /flights` lists it, and takes the flight's next
+`webhook_sequence`; a change made with `noWebhook=true` moves the sequence
+on too, as a delivery DineUp planned and lost would, so a later read of
+`GET /flights` shows a newer amount. It goes to `webhooks.dineup.function`,
+signed with `secretEnv`'s value there. `GET /_localaws/api/dineup` lists the
+flights and `POST /_localaws/api/dineup/airports` (`{"code", "catered"}`)
+turns an airport's catering off or on; the orders and deliveries are Events
+actions (`POST /_localaws/api/events/send` with `{"provider": "dineup",
+"action": "order" | "deliver" | "ping", "fields"}`), so a scenario's
+`webhook` step runs them too.
+
+Not covered: the API's own changes send no delivery (send one with
+`localaws dineup webhook`), `awaiting_payment`, menus and the flyers' pages
+behind the links, and a per-airport clock.
 
 ### Exchange rates (Frankfurter)
 
@@ -698,7 +767,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `frankfurter`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`;
@@ -848,7 +917,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `frankfurter`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
@@ -1363,6 +1432,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
 | `internal/increase` | Increase's API (`increase.go` routing and lists, `objects.go`, `transfers.go` the money, `console.go` seeds and tools); `spec.json` is cut from Increase's OpenAPI spec by `extract_spec.py` |
 | `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
+| `internal/dineup` | DineUp's catering API, its flights' orders and the deliveries about them |
 | `internal/frankfurter` | Frankfurter's exchange rates from a fixed table |
 | `internal/traces` | OTLP/HTTP trace exports (`otlp.go` decodes protobuf and JSON, `traces.go` keeps them, `text.go` the terminal view) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |

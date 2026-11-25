@@ -618,6 +618,25 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 
+	// --- dineup
+	case path == "/api/dineup":
+		writeJSON(w, http.StatusOK, map[string]any{"flights": s.DineUp.Flights(), "uncatered": s.DineUp.Uncatered()})
+
+	case path == "/api/dineup/airports" && r.Method == http.MethodPost:
+		var req struct {
+			Code    string `json:"code"`
+			Catered bool   `json:"catered"`
+		}
+		if err := decode(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := s.DineUp.SetCatered(req.Code, req.Catered); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"uncatered": s.DineUp.Uncatered()})
+
 	// --- checkout.com
 	case path == "/api/checkout":
 		writeJSON(w, http.StatusOK, s.Checkout.Summary())
@@ -793,7 +812,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"checkout", "fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
+var Components = []string{"checkout", "dineup", "fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))

@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/dineup"
 	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/nylas"
 	"github.com/semper-aviation/localaws/internal/outbox"
@@ -50,7 +51,7 @@ import (
 )
 
 // Providers lists the signing schemes Send knows.
-var Providers = []string{"stripe", "twilio", "sendgrid", "persona", "cko", "nylas", "plaid"}
+var Providers = []string{"stripe", "twilio", "sendgrid", "persona", "cko", "nylas", "plaid", "dineup"}
 
 // Request describes one webhook to send.
 type Request struct {
@@ -103,6 +104,8 @@ type Sender struct {
 
 	// Nylas holds the messages Nylas notifications are about.
 	Nylas *nylas.Store
+	// DineUp holds the flights DineUp deliveries are about.
+	DineUp *dineup.API
 	// NylasApps are localaws.json's nylas.applications: an application with
 	// a function of its own gets the notifications about its grants.
 	NylasApps map[string]config.NylasApplication
@@ -273,6 +276,18 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		if auth := env(target.AuthorizationEnv); target.AuthorizationEnv != "" && auth != "" {
 			headers["Authorization"] = auth
 		}
+	case "dineup":
+		var delivery string
+		body, event, delivery, err = s.dineupEvent(req)
+		// DineUp signs "<t>.<raw body>" and gives each attempt a new t; the
+		// receiver refuses one more than five minutes from its own clock.
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		headers["Content-Type"] = "application/json"
+		headers["DineUp-Signature"] = "t=" + ts + ",v1=" + hmacHex(secret, ts+"."+string(body))
+		if delivery != "" {
+			headers["DineUp-Delivery"] = delivery
+		}
+		marker = headers["DineUp-Signature"]
 	case "nylas":
 		body, event, nylasMessage, err = s.nylasEvent(req)
 		headers["Content-Type"] = "application/json"
