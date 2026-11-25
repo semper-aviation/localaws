@@ -15,52 +15,106 @@ import (
 )
 
 // nylasEvent is the notification to send: the body given, else one about
-// the local Nylas's message req.Ref names (the newest for "" or "latest"),
-// or, for grant.expired, grant.deleted and grant.updated, about the grant
-// req.Ref names (by id or email; a deleted one is still known).
-func (s *Sender) nylasEvent(req Request) ([]byte, string, error) {
+// the local Nylas's message req.Ref names (the newest for "" or "latest",
+// with req.Fields as the event's options: see nylas.NotifyEvent), or, for
+// grant.expired, grant.deleted and grant.updated, about the grant req.Ref
+// names (by id or email; a deleted one is still known). The third result is
+// the stored message the notification is about, if any.
+func (s *Sender) nylasEvent(req Request) ([]byte, string, string, error) {
 	event := orDefault(req.Event, "message.created")
 	if len(req.Body) > 0 {
-		return req.Body, event, nil
+		return req.Body, event, "", nil
 	}
 	if s.Nylas == nil {
-		return nil, "", errors.New("no local Nylas to report on; pass --body with the notification")
+		return nil, "", "", errors.New("no local Nylas to report on; pass --body with the notification")
 	}
 	if strings.HasPrefix(event, "grant.") {
 		if !slices.Contains([]string{"grant.expired", "grant.deleted", "grant.updated"}, event) {
-			return nil, "", fmt.Errorf("the local Nylas builds grant.expired, grant.deleted and grant.updated, not %s; pass --body", event)
+			return nil, "", "", fmt.Errorf("the local Nylas builds grant.expired, grant.deleted and grant.updated, not %s; pass --body", event)
 		}
 		if req.Ref == "" {
-			return nil, "", fmt.Errorf("%s needs the grant's id or email", event)
+			return nil, "", "", fmt.Errorf("%s needs the grant's id or email", event)
 		}
 		g, ok := s.Nylas.Grant(req.Ref)
 		if !ok {
 			g, ok = s.Nylas.DeletedGrant(req.Ref)
 		}
 		if !ok {
-			return nil, "", fmt.Errorf("no grant %s in the local Nylas", req.Ref)
+			return nil, "", "", fmt.Errorf("no grant %s in the local Nylas", req.Ref)
 		}
 		raw, err := json.Marshal(s.Nylas.NotifyGrant(event, g, time.Now()))
-		return raw, event, err
+		return raw, event, "", err
 	}
 	m, ok := s.Nylas.Find(req.Ref)
 	if !ok {
 		if req.Ref == "" || req.Ref == "latest" {
-			return nil, "", errors.New("the local Nylas has no message yet; compose one with `localaws email send` or pass --body")
+			return nil, "", "", errors.New("the local Nylas has no message yet; compose one with `localaws email send` or pass --body")
 		}
-		return nil, "", fmt.Errorf("no message %s in the local Nylas", req.Ref)
+		return nil, "", "", fmt.Errorf("no message %s in the local Nylas", req.Ref)
 	}
-	raw, err := json.Marshal(s.Nylas.Notify(event, m, time.Now()))
-	return raw, event, err
+	n, err := s.Nylas.NotifyEvent(event, m, req.Fields, time.Now())
+	if err != nil {
+		return nil, "", "", err
+	}
+	raw, err := json.Marshal(n)
+	return raw, event, m.ID, err
+}
+
+// nylasApplication is the Nylas application a notification is from: the one
+// a given body names, else that of the grant, or of the message's grant,
+// req.Ref names.
+func (s *Sender) nylasApplication(req Request) string {
+	if len(req.Body) > 0 {
+		var n struct {
+			Data struct {
+				ApplicationID string `json:"application_id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(req.Body, &n)
+		return n.Data.ApplicationID
+	}
+	if s.Nylas == nil {
+		return ""
+	}
+	if strings.HasPrefix(req.Event, "grant.") {
+		g, ok := s.Nylas.Grant(req.Ref)
+		if !ok {
+			g, _ = s.Nylas.DeletedGrant(req.Ref)
+		}
+		return s.Nylas.ApplicationOf(g.ID)
+	}
+	m, _ := s.Nylas.Find(req.Ref)
+	return s.Nylas.ApplicationOf(m.GrantID)
+}
+
+// applicationSecret is the secret that signs a Nylas application's
+// notifications: value itself, or, when value is JSON keyed by application
+// id ({"<id>": {"webhookSecret": "…"}}, as a callback that serves several
+// applications keeps its secrets), that application's webhookSecret.
+func applicationSecret(value, application string) (string, error) {
+	if !strings.HasPrefix(strings.TrimSpace(value), "{") {
+		return value, nil
+	}
+	var apps map[string]struct {
+		WebhookSecret string `json:"webhookSecret"`
+	}
+	if err := json.Unmarshal([]byte(value), &apps); err != nil {
+		return value, nil
+	}
+	if secret := apps[application].WebhookSecret; secret != "" {
+		return secret, nil
+	}
+	return "", fmt.Errorf("holds no webhookSecret for the Nylas application %q", application)
 }
 
 // recordNylas keeps a Nylas notification in the outbox and on the message
-// it is about, with the function's answer.
-func (s *Sender) recordNylas(body []byte, res Result) {
+// it is about (messageID, else the object's id), with the function's answer.
+func (s *Sender) recordNylas(body []byte, messageID string, res Result) {
 	var n struct {
 		ID   string `json:"id"`
 		Data struct {
-			Object struct {
+			GrantID string `json:"grant_id"`
+			Object  struct {
 				ID      string `json:"id"`
 				GrantID string `json:"grant_id"`
 				Subject string `json:"subject"`
@@ -69,6 +123,12 @@ func (s *Sender) recordNylas(body []byte, res Result) {
 	}
 	_ = json.Unmarshal(body, &n)
 	object := n.Data.Object
+	if messageID != "" {
+		object.ID = messageID
+	}
+	if object.GrantID == "" {
+		object.GrantID = n.Data.GrantID
+	}
 	item := s.Outbox.Add(outbox.Item{
 		Kind:    outbox.Webhook,
 		From:    "nylas",
@@ -141,6 +201,15 @@ func (s *Sender) nylasActions() []Action {
 				thread}},
 		{Name: "notify", Label: "Notify about a stored message", Help: "Sends a notification about mail already in the local Nylas.",
 			Fields: []Field{message, {Name: "event", Label: "Event type", Value: "message.created", Options: options("message.created", "message.updated", "message.created.truncated"), Strict: true}}},
+		{Name: "report", Label: "A sent message is opened, replied to, bounced, failed or deleted", Help: "Sends what Nylas reports about a message afterwards: message.opened (each one is the next open), thread.replied (about a reply stored in its thread), message.bounce_detected, message.send_failed or message.deleted. It goes to the function of the grant's application (nylas.applications), else to webhooks.nylas. The message stays in the mailbox.",
+			Fields: []Field{message,
+				{Name: "event", Label: "Event type", Value: "message.opened", Options: options(nylas.DeliveryEvents...), Strict: true},
+				{Name: "reply", Label: "The reply (thread.replied)", Help: "A message id; empty takes the newest later message of the thread."},
+				{Name: "address", Label: "Bounced address (message.bounce_detected)", Help: "Empty takes the first recipient."},
+				{Name: "reason", Label: "Reason (a bounce or a failed send)"},
+				{Name: "code", Label: "SMTP code (message.bounce_detected)", Value: "550"},
+				{Name: "type", Label: "Bounce type", Value: "mailbox_unavailable", Options: options("mailbox_unavailable", "domain_not_found")},
+				{Name: "statusCode", Label: "Provider status (message.send_failed)", Value: "401"}}},
 		{Name: "expire-grant", Label: "A grant expires", Help: "Marks the grant invalid, as a changed password or a revoked consent does, and sends grant.expired. GET /v3/grants/{id} still answers, with grant_status invalid; the mailbox's routes answer 401 until `localaws email grant <id> valid`.",
 			Fields: []Field{grant}},
 		{Name: "delete-grant", Label: "A grant is deleted", Help: "Removes the grant and its mail, as deleting it in Nylas does, and sends grant.deleted; the API then answers grant.not_found. `localaws email grant <id> valid` (or `localaws reset nylas`) brings a configured one back.",
@@ -179,7 +248,7 @@ func (s *Sender) actNylas(ctx context.Context, action string, f map[string]strin
 		return s.actNylasGrant(ctx, action, f["grant"])
 	case "send-fault", "send-timing":
 		return s.actNylasSending(action, f)
-	case "receive", "notify":
+	case "receive", "notify", "report":
 	default:
 		return ActResult{}, unknownAction("nylas", action)
 	}
@@ -198,7 +267,13 @@ func (s *Sender) actNylas(ctx context.Context, action string, f map[string]strin
 		}
 		id, event = m.ID, "message.created"
 	}
-	res, err := s.Send(ctx, Request{Provider: "nylas", Event: event, Ref: id})
+	if action == "report" {
+		event = orDefault(f["event"], "message.opened")
+		if !slices.Contains(nylas.DeliveryEvents, event) {
+			return ActResult{}, fmt.Errorf("event is one of %s, not %q", strings.Join(nylas.DeliveryEvents, ", "), event)
+		}
+	}
+	res, err := s.Send(ctx, Request{Provider: "nylas", Event: event, Ref: id, Fields: f})
 	if m, ok := s.Nylas.Message(id); ok {
 		m.Body = ""
 		out.Object = m

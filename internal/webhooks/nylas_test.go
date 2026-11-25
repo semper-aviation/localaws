@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/nylas"
 	"github.com/semper-aviation/localaws/internal/outbox"
 )
@@ -116,7 +117,7 @@ func TestNylas(t *testing.T) {
 		for _, a := range s.Catalog()[0].Actions {
 			names = append(names, a.Name)
 		}
-		if strings.Join(names, " ") != "receive notify expire-grant delete-grant send-fault send-timing raw" {
+		if strings.Join(names, " ") != "receive notify report expire-grant delete-grant send-fault send-timing raw" {
 			t.Fatalf("nylas actions %v", names)
 		}
 		if to := s.Catalog()[0].Actions[0].Fields[0]; to.Name != "to" || to.Value != "ops@charter.test" {
@@ -221,6 +222,149 @@ func TestNylas(t *testing.T) {
 		}
 		if _, err := s.Act(context.Background(), ActRequest{Provider: "nylas", Action: "send-fault", Fields: map[string]string{"fault": "429", "count": "two"}}); err == nil {
 			t.Fatal("took a count that is not a number")
+		}
+	})
+
+	// A second application, as Goodwin's broker mailboxes are: its own
+	// callback, which finds each application's secret in one JSON variable.
+	brokers := func(t *testing.T) (*Sender, *nylas.Store, *[]captured, nylas.Message) {
+		s, _, _ := newTestSender(t,
+			map[string]config.WebhookTarget{"nylas": {Function: "nylas-webhook-callback", SecretEnv: "NYLAS_WEBHOOK_SECRET"}},
+			map[string][]string{
+				"nylas-webhook-callback-sandbox":     {"NYLAS_WEBHOOK_SECRET=nylas-secret"},
+				"nylas-app-webhook-callback-sandbox": {`NYLAS_APPS={"app-broker":{"webhookSecret":"broker-secret","apiUri":"x"},"app-other":{"webhookSecret":"other-secret"}}`},
+			})
+		s.NylasApps = map[string]config.NylasApplication{"app-broker": {Function: "nylas-app-webhook-callback", SecretEnv: "NYLAS_APPS", Tracking: true}}
+		var got []captured
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			got = append(got, captured{path: r.URL.Path, headers: r.Header.Clone(), body: string(body)})
+			w.Header().Set("x-amzn-RequestId", "inv-1")
+			_, _ = w.Write([]byte(`ok`))
+		}))
+		t.Cleanup(srv.Close)
+		s.BaseURL = srv.URL
+		mail, err := nylas.New(t.TempDir(), []nylas.Grant{
+			{ID: "grant-1", Email: "ops@charter.test"},
+			{ID: "grant-broker", Email: "broker@brokerage.test", ApplicationID: "app-broker"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mail.ApplicationID = "app-local"
+		mail.TrackingApplications = map[string]bool{"app-broker": true}
+		s.Nylas = mail
+		sent, apiErr := mail.Send("grant-broker", nylas.SendRequest{
+			To: []nylas.Participant{{Email: "ops@operator.test"}}, Subject: "QR-1234", Body: "<p>Quote request</p>",
+			TrackingOptions: json.RawMessage(`{"opens":true,"links":false,"thread_replies":true}`)})
+		if apiErr != nil {
+			t.Fatal(apiErr)
+		}
+		return s, mail, &got, sent
+	}
+
+	t.Run("reports on a sent message to its application's function, signed with that application's secret", func(t *testing.T) {
+		s, mail, got, sent := brokers(t)
+		reply, err := mail.Compose(nylas.Compose{InReplyTo: sent.ID, Body: "We can do Friday"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, event := range nylas.DeliveryEvents {
+			res := act(t, s, "nylas", "report", map[string]string{"message": sent.ID, "event": event})
+			if len(res.Results) != 1 || res.Results[0].Function != "nylas-app-webhook-callback-sandbox" || res.Results[0].Event != event || res.Results[0].Status != 200 {
+				t.Fatalf("%s: %+v", event, res)
+			}
+			req := (*got)[i]
+			if req.path != "/lambda-url/nylas-app-webhook-callback-sandbox/" || req.headers.Get("X-Nylas-Signature") != hmacHex("broker-secret", req.body) {
+				t.Fatalf("%s went to %s with a signature that does not verify", event, req.path)
+			}
+			var n struct {
+				Type string `json:"type"`
+				Data struct {
+					ApplicationID string         `json:"application_id"`
+					GrantID       string         `json:"grant_id"`
+					Object        map[string]any `json:"object"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(req.body), &n); err != nil || n.Type != event || n.Data.ApplicationID != "app-broker" {
+				t.Fatalf("%s: %s", event, req.body)
+			}
+			// What Goodwin's handler reads to find the message it sent.
+			o := n.Data.Object
+			origin, _ := o["origin"].(map[string]any)
+			switch event {
+			case "message.opened":
+				if n.Data.GrantID != "grant-broker" || o["message_id"] != sent.ID || len(o["recents"].([]any)) != 1 {
+					t.Fatalf("%s", req.body)
+				}
+			case "thread.replied":
+				if n.Data.GrantID != "grant-broker" || o["reply_to_message_id"] != sent.ID || o["message_id"] != reply.ID {
+					t.Fatalf("%s", req.body)
+				}
+			case "message.bounce_detected":
+				if n.Data.GrantID != "grant-broker" || origin["id"] != sent.ID || origin["mimeId"] != sent.HeaderValue("Message-ID") || o["code"] != "550" {
+					t.Fatalf("%s", req.body)
+				}
+			case "message.send_failed":
+				if n.Data.GrantID != "grant-broker" || o["id"] != sent.ID {
+					t.Fatalf("%s", req.body)
+				}
+			case "message.deleted":
+				if o["id"] != sent.ID || o["grant_id"] != "grant-broker" || len(o) != 3 {
+					t.Fatalf("%s", req.body)
+				}
+			}
+		}
+		// Each is kept on the message it is about, whatever its payload's shape.
+		d := mail.Deliveries(sent.ID)
+		if len(d) != len(nylas.DeliveryEvents) || d[1].Event != "thread.replied" || d[2].Function != "nylas-app-webhook-callback-sandbox" || d[2].Invocation != "inv-1" {
+			t.Fatalf("deliveries %+v", d)
+		}
+
+		res := act(t, s, "nylas", "report", map[string]string{"message": sent.ID, "event": "message.bounce_detected", "reason": "Domain not found", "type": "domain_not_found", "code": "554", "address": "ops@operator.test"})
+		if body := (*got)[len(*got)-1].body; len(res.Results) != 1 || !strings.Contains(body, `"bounce_reason":"Domain not found"`) || !strings.Contains(body, `"code":"554"`) {
+			t.Fatalf("bounce %s", body)
+		}
+		if _, err := s.Act(context.Background(), ActRequest{Provider: "nylas", Action: "report", Fields: map[string]string{"message": sent.ID, "event": "message.created"}}); err == nil || !strings.Contains(err.Error(), "event is one of message.opened") {
+			t.Fatalf("error %v", err)
+		}
+	})
+
+	t.Run("every notification about an application's grant goes to its function; the others stay", func(t *testing.T) {
+		s, mail, got, sent := brokers(t)
+		send(t, s, Request{Provider: "nylas", Event: "message.created", Ref: sent.ID})
+		send(t, s, Request{Provider: "nylas", Event: "grant.expired", Ref: "grant-broker"})
+		inbound, _ := mail.Compose(nylas.Compose{From: "jane@flyer.test", To: []string{"ops@charter.test"}, Body: "hi"})
+		send(t, s, Request{Provider: "nylas", Event: "message.deleted", Ref: inbound.ID})
+		// A body of one's own is routed by the application it names.
+		send(t, s, Request{Provider: "nylas", Event: "message.opened", Body: json.RawMessage(`{"type":"message.opened","data":{"application_id":"app-broker"}}`)})
+		want := []struct{ path, secret, application string }{
+			{"/lambda-url/nylas-app-webhook-callback-sandbox/", "broker-secret", `"application_id":"app-broker"`},
+			{"/lambda-url/nylas-app-webhook-callback-sandbox/", "broker-secret", `"application_id":"app-broker"`},
+			{"/lambda-url/nylas-webhook-callback-sandbox/", "nylas-secret", `"application_id":"app-local"`},
+			{"/lambda-url/nylas-app-webhook-callback-sandbox/", "broker-secret", `"application_id":"app-broker"`},
+		}
+		if len(*got) != len(want) {
+			t.Fatalf("posted %d", len(*got))
+		}
+		for i, w := range want {
+			req := (*got)[i]
+			if req.path != w.path || req.headers.Get("X-Nylas-Signature") != hmacHex(w.secret, req.body) || !strings.Contains(req.body, w.application) {
+				t.Errorf("notification %d went to %s: %s", i, req.path, req.body)
+			}
+		}
+	})
+
+	t.Run("an application its function's secrets do not list cannot be signed for", func(t *testing.T) {
+		s, _, got, sent := brokers(t)
+		s.NylasApps = map[string]config.NylasApplication{"app-broker": {Function: "nylas-app-webhook-callback", SecretEnv: "NYLAS_APPS"}}
+		s.Lambda.Register(lambda.Spec{Name: "nylas-app-webhook-callback-sandbox", Handler: "index.handler", Env: []string{`NYLAS_APPS={"app-other":{"webhookSecret":"other-secret"}}`}})
+		_, err := s.Send(context.Background(), Request{Provider: "nylas", Event: "message.opened", Ref: sent.ID})
+		if err == nil || !strings.Contains(err.Error(), `NYLAS_APPS holds no webhookSecret for the Nylas application "app-broker"`) || len(*got) != 0 {
+			t.Fatalf("error %v, posted %d", err, len(*got))
+		}
+		s.NylasApps = map[string]config.NylasApplication{"app-broker": {Function: "gone", SecretEnv: "NYLAS_APPS"}}
+		if _, err := s.Send(context.Background(), Request{Provider: "nylas", Event: "message.opened", Ref: sent.ID}); err == nil || !strings.Contains(err.Error(), "nylas.applications.app-broker.function: no function gone") {
+			t.Fatalf("error %v", err)
 		}
 	})
 

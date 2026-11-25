@@ -64,6 +64,7 @@ Webhooks into the local webhook functions (signed like the real thing)
   localaws webhook twilio [status] [SM…|latest]
   localaws webhook sendgrid [event] [message-id|latest]
   localaws webhook persona|cko|plaid [event] [--body @file]
+  localaws webhook dineup [event|ping] [flight|latest] [--body @file]
   localaws webhook nylas [event] [message-id|latest] [--body @file]
   localaws webhook ls [provider]                  the external events each provider can simulate (the Events tab)
   localaws webhook run <provider> <action> [field=value…]
@@ -74,6 +75,8 @@ Inbound email (the local Nylas: stored, then a signed message.created to the Nyl
   localaws email send --to <inbox> --from <address> [--subject s] [--body text|@file] [--html]
       [--cc a]… [--attach file]… [--reply-to <message id>] [--folder SENT] [--delay s] [--read-after s] [--truncated]
   localaws email ls [inbox] | show <id> | grants | read|unread <id> | webhook <id> [event]
+  localaws email webhook <id> message.opened|thread.replied|message.bounce_detected|message.send_failed|message.deleted [field=value…]
+                                               what happened to a sent message since, as Nylas reports it
   localaws email grant <id|email> invalid|valid|delete   a grant expires, is restored or deleted (and says so)
   localaws email fail [429|500|502|504|hang|drop|off] [count]   what the code's next POST …/messages/send meets
 
@@ -98,6 +101,9 @@ Service fakes
   localaws increase [ls] | api <METHOD> <path> [json|@file]   Increase's accounts, balances, transfers
   localaws increase arrive <account> <dollars> [--rail wire|ach|rtp] [--from name]   money arrives (an inbound transfer)
   localaws increase fund <account> <dollars> | settle|return <ach id> | complete <rtp id> | submit <wire id>
+  localaws dineup [ls] | airport <code> on|off    DineUp's flights, what each owes; whether an airport has catering
+  localaws dineup order <flight> [order=<id>] [status=…] [amount=64.13] [paidBy=broker]   a flyer's order is placed or moves on (and the webhook)
+  localaws dineup webhook <flight> [event] [sequence=n] [invoicedAmount=…] | ping        a signed delivery about a flight, or a test one
   localaws traces [ls] [--q text] [--service name] [--errors]   the traces the app exported (OTLP), newest first
   localaws traces show <trace id> [--json]        one trace as a tree of spans, with their attributes
   localaws replay ls | mode <VAR|all> <auto|replay|record|passthrough> | clear <VAR|all>
@@ -244,6 +250,8 @@ func run(configPath, command string, args []string) error {
 		return c.fragment(args)
 	case "increase":
 		return c.increase(args)
+	case "dineup":
+		return c.dineup(args)
 	case "traces":
 		return c.traces(args)
 	case "replay":

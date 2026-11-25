@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
+	"github.com/semper-aviation/localaws/internal/frankfurter"
 	"github.com/semper-aviation/localaws/internal/increase"
 	"github.com/semper-aviation/localaws/internal/traces"
 	"io/fs"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/semper-aviation/localaws/internal/checkout"
 	"github.com/semper-aviation/localaws/internal/config"
+	"github.com/semper-aviation/localaws/internal/dineup"
 	"github.com/semper-aviation/localaws/internal/esm"
 	"github.com/semper-aviation/localaws/internal/events"
 	"github.com/semper-aviation/localaws/internal/googleauth"
@@ -79,6 +81,7 @@ type Server struct {
 	Fragment *fragment.API
 	Increase *increase.API
 	Checkout *checkout.API
+	DineUp   *dineup.API
 	Traces   *traces.API
 	// Google is the dummy service account the google markers expand to.
 	Google   *googleauth.ServiceAccount
@@ -108,6 +111,7 @@ type Server struct {
 	googleOAuth        *googleauth.TokenAPI
 	eventBridgeBuckets map[string]bool
 	eventsAPI          *events.API
+	fxRates            *frankfurter.API
 	egress             egressLog
 }
 
@@ -197,6 +201,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		return nil, err
 	}
 	s.Webhooks.Nylas = s.Nylas
+	s.Webhooks.NylasApps = local.Nylas.Applications
 	s.Webhooks.AppEnv = s.appEnv
 	s.Webhooks.LocalHosts = local.LocalHosts
 	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
@@ -204,7 +209,10 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	}
 	s.Increase = increase.New(s.increaseSeed())
 	s.Checkout = checkout.New()
+	s.DineUp = dineup.New()
+	s.Webhooks.DineUp = s.DineUp
 	s.Traces = traces.New(local.Traces)
+	s.fxRates = frankfurter.New()
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
 		return nil, err
@@ -294,6 +302,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("fragment", s.Fragment)
 	s.State.Register("increase", s.Increase)
 	s.State.Register("checkout", s.Checkout)
+	s.State.Register("dineup", s.DineUp)
 	s.State.Register("traces", s.Traces)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
@@ -306,11 +315,13 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Nylas.OnChange = s.State.Notifier("nylas")
 	s.Nylas.OnUpdate = s.nylasUpdated
 	s.Nylas.OnSent = s.nylasSent
+	s.Nylas.OnReplied = s.nylasReplied
 	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
 	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
 	s.Fragment.OnChange = s.State.Notifier("fragment")
 	s.Increase.OnChange = s.State.Notifier("increase")
 	s.Checkout.OnChange = s.State.Notifier("checkout")
+	s.DineUp.OnChange = s.State.Notifier("dineup")
 	s.Traces.OnChange = s.State.Notifier("traces")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
@@ -778,8 +789,12 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "increase", s.Increase.ServeHTTP
 	case strings.HasPrefix(path, checkout.Prefix+"/"):
 		return "checkout", s.Checkout.ServeHTTP
+	case strings.HasPrefix(path, dineup.Prefix+"/"):
+		return "dineup", s.DineUp.ServeHTTP
 	case strings.HasPrefix(path, traces.Prefix+"/"):
 		return "traces", s.Traces.ServeHTTP
+	case strings.HasPrefix(path, frankfurter.Prefix+"/"):
+		return "frankfurter", s.fxRates.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
 		return "stripe", s.Stripe.ServeHTTP
 	case strings.HasPrefix(path, "/v3/"):

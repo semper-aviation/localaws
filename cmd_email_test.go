@@ -145,3 +145,33 @@ func TestEmailGrantAndFail(t *testing.T) {
 		t.Fatalf("a refused command reached the server: %d calls", len(f.calls))
 	}
 }
+
+func TestEmailWebhook(t *testing.T) {
+	answer := `{"message":{"id":"msg-1"},"delivery":{"event":"message.bounce_detected","function":"nylas-app-webhook-callback-sandbox","status":200}}`
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"its notification again", []string{"webhook", "msg-1"}, `{"event":"message.created"}`},
+		{"another event", []string{"webhook", "msg-1", "message.opened"}, `{"event":"message.opened"}`},
+		{"what happened to it, with the event's fields", []string{"webhook", "msg-1", "message.bounce_detected", "reason=Mailbox full", "code=552"},
+			`{"event":"message.bounce_detected","fields":{"code":"552","reason":"Mailbox full"}}`},
+	} {
+		t.Run("sends "+c.name, func(t *testing.T) {
+			cl, sent := emailServer(t, answer)
+			if err := cl.email(c.args); err != nil {
+				t.Fatal(err)
+			}
+			if len(*sent) != 1 || (*sent)[0] != "POST /_localaws/api/nylas/messages/msg-1/webhook "+c.want {
+				t.Fatalf("sent %v", *sent)
+			}
+		})
+	}
+	t.Run("refuses a field without a value", func(t *testing.T) {
+		cl, sent := emailServer(t, answer)
+		if err := cl.email([]string{"webhook", "msg-1", "message.opened", "ip"}); err == nil || !strings.Contains(err.Error(), `"ip" is not field=value`) || len(*sent) != 0 {
+			t.Fatalf("error %v, sent %v", err, *sent)
+		}
+	})
+}

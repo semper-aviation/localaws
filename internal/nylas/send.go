@@ -506,13 +506,20 @@ var fakeIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // does, and returns the stored copy. It refuses as Nylas refuses: the
 // provider's own wording for a malformed reply_to_message_id, 404 for a
 // well-formed one the grant does not hold, 400 for tracking_options (a trial
-// application's answer).
+// application's answer) unless the grant's application is one of
+// TrackingApplications, whose sends keep them for the notifications that
+// follow (delivery.go).
 func (s *Store) Send(grantID string, req SendRequest) (Message, *Error) {
 	bad := func(msg string) (Message, *Error) {
 		return Message{}, &Error{http.StatusBadRequest, errInvalidRequest, msg}
 	}
+	var tracking TrackingOptions
+	asksTracking := false
 	if raw := bytes.TrimSpace(req.TrackingOptions); len(raw) > 0 && string(raw) != "null" {
-		return bad("Tracking options are not allowed for trial accounts. Please upgrade your account to enable this feature")
+		asksTracking = true
+		if err := json.Unmarshal(raw, &tracking); err != nil {
+			return bad("tracking_options must be an object of opens, links, thread_replies and label")
+		}
 	}
 	if req.SendAt != 0 || req.UseDraft {
 		return bad("send_at and use_draft are not supported by the local Nylas, which only sends now.")
@@ -543,6 +550,10 @@ func (s *Store) Send(grantID string, req SendRequest) (Message, *Error) {
 	if g == nil {
 		s.mu.Unlock()
 		return Message{}, &Error{http.StatusNotFound, errGrantNotFound, "Grant not found."}
+	}
+	if asksTracking && !s.TrackingApplications[s.applicationOfLocked(g.ID)] {
+		s.mu.Unlock()
+		return bad("Tracking options are not allowed for trial accounts. Please upgrade your account to enable this feature")
 	}
 	var parent *Message
 	if id := req.ReplyToMessageID; id != "" {
@@ -638,6 +649,9 @@ func (s *Store) Send(grantID string, req SendRequest) (Message, *Error) {
 		m.Attachments = append(m.Attachments, att)
 	}
 	s.messages = append(s.messages, m)
+	if tracking != (TrackingOptions{}) {
+		s.tracking[m.ID] = &tracked{Options: tracking}
+	}
 	out := m.clone()
 	s.mu.Unlock()
 	s.changed()

@@ -481,10 +481,15 @@ type Notification struct {
 	Data                   NotificationData `json:"data"`
 }
 
-// NotificationData is a notification's data.
+// NotificationData is a notification's data. GrantID is set on the tracking
+// and send notifications, which carry the grant here as well as on the
+// object; Reason and Error on message.send_failed.
 type NotificationData struct {
 	ApplicationID string         `json:"application_id"`
+	GrantID       string         `json:"grant_id,omitempty"`
 	Object        map[string]any `json:"object"`
+	Reason        string         `json:"reason,omitempty"`
+	Error         map[string]any `json:"error,omitempty"`
 }
 
 // Notify builds the notification of type event about m. Its object is the
@@ -504,7 +509,7 @@ func (s *Store) Notify(event string, m Message, at time.Time) Notification {
 		ID:                     newID(10),
 		Time:                   at.Unix(),
 		WebhookDeliveryAttempt: 1,
-		Data:                   NotificationData{ApplicationID: s.ApplicationID, Object: object},
+		Data:                   NotificationData{ApplicationID: s.ApplicationOf(m.GrantID), Object: object},
 	}
 }
 
@@ -531,6 +536,6 @@ func (s *Store) NotifyGrant(event string, g Grant, at time.Time) Notification {
 		ID:                     newID(10),
 		Time:                   at.Unix(),
 		WebhookDeliveryAttempt: 1,
-		Data:                   NotificationData{ApplicationID: s.ApplicationID, Object: object},
+		Data:                   NotificationData{ApplicationID: s.ApplicationOf(g.ID), Object: object},
 	}
 }

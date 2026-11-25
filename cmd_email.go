@@ -21,7 +21,11 @@ const emailUsage = `usage:
                       [--grant <id|email>] [--delay s] [--read-after s] [--truncated] [--no-webhook]
   localaws email ls [inbox] [-n 20] | show <id> | grants
   localaws email read|unread <id>                 change it and send message.updated
-  localaws email webhook <id> [event]             send its notification again
+  localaws email webhook <id> [event] [field=value…]
+                                                  send its notification again, or what happened to it since:
+                                                  message.opened [ip= userAgent=], thread.replied [reply=<message id>],
+                                                  message.bounce_detected [address= reason= code= type=],
+                                                  message.send_failed [reason= statusCode=], message.deleted
   localaws email grant <id|email> invalid|valid|delete [--no-webhook]
                                                   expire, restore or delete a grant (grant.expired, .updated, .deleted)
   localaws email fail [429|500|502|504|hang|drop|off] [count] [--retry-after s] [--hang s]
@@ -178,12 +182,25 @@ func (c *client) email(args []string) error {
 		fmt.Printf("marked %s %s\n", res.Message.ID, args[0])
 		return reportDelivery(res)
 	case "webhook":
-		if len(args) < 2 || len(args) > 3 {
-			return errors.New("usage: localaws email webhook <message id> [event]")
+		if len(args) < 2 {
+			return errors.New("usage: localaws email webhook <message id> [event] [field=value…]")
 		}
-		req := map[string]string{"event": "message.created"}
-		if len(args) == 3 {
-			req["event"] = args[2]
+		req := map[string]any{"event": "message.created"}
+		rest := args[2:]
+		if len(rest) > 0 && !strings.Contains(rest[0], "=") {
+			req["event"] = rest[0]
+			rest = rest[1:]
+		}
+		fields := map[string]string{}
+		for _, kv := range rest {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || k == "" {
+				return fmt.Errorf("%q is not field=value\nusage: localaws email webhook <message id> [event] [field=value…]", kv)
+			}
+			fields[k] = v
+		}
+		if len(fields) > 0 {
+			req["fields"] = fields
 		}
 		var res emailResult
 		if err := c.post("/_localaws/api/nylas/messages/"+url.PathEscape(args[1])+"/webhook", req, &res); err != nil {

@@ -153,6 +153,8 @@ func (s *Sender) actions(provider string) []Action {
 		out = []Action{s.plaidAction()}
 	case "nylas":
 		out = s.nylasActions()
+	case "dineup":
+		out = s.dineupActions()
 	}
 	if provider != "twilio" && slices.Contains(Providers, provider) {
 		out = append(out, rawAction(provider))
@@ -162,7 +164,7 @@ func (s *Sender) actions(provider string) []Action {
 
 // rawAction sends a body as given, signed.
 func rawAction(provider string) Action {
-	defaults := map[string]string{"stripe": "payment_intent.succeeded", "sendgrid": "delivered", "persona": "inquiry.completed", "cko": "payment_approved", "nylas": "message.created", "plaid": "TRANSFER_EVENTS_UPDATE"}
+	defaults := map[string]string{"stripe": "payment_intent.succeeded", "sendgrid": "delivered", "persona": "inquiry.completed", "cko": "payment_approved", "nylas": "message.created", "plaid": "TRANSFER_EVENTS_UPDATE", "dineup": "order.updated"}
 	help := map[string]string{
 		"stripe":   "The event's data.object as JSON; empty sends the newest PaymentIntent.",
 		"sendgrid": "The event array as JSON; empty reports on the newest mail.",
@@ -585,6 +587,8 @@ func (s *Sender) Act(ctx context.Context, req ActRequest) (ActResult, error) {
 		out, err = s.actPlaid(ctx, f)
 	case req.Provider == "nylas":
 		out, err = s.actNylas(ctx, req.Action, f)
+	case req.Provider == "dineup":
+		out, err = s.actDineUp(ctx, req.Action, f)
 	default:
 		return ActResult{}, unknownAction(req.Provider, req.Action)
 	}

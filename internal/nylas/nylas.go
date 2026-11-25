@@ -30,15 +30,18 @@ import (
 // Grant is a connected mailbox. Scope is what it consented to, as Nylas
 // lists it (Google's scopes as https://www.googleapis.com/auth/… URLs,
 // Microsoft's prefixed https://graph.microsoft.com/); GrantStatus is valid,
-// or invalid once its credentials expired.
+// or invalid once its credentials expired. ApplicationID is the Nylas
+// application it belongs to, when that is not the store's: its notifications
+// name that application (the API's grant object has no such field).
 type Grant struct {
-	ID          string   `json:"id"`
-	Email       string   `json:"email"`
-	Name        string   `json:"name,omitempty"`
-	Provider    string   `json:"provider"`
-	GrantStatus string   `json:"grant_status"`
-	Scope       []string `json:"scope"`
-	CreatedAt   int64    `json:"created_at"`
+	ID            string   `json:"id"`
+	Email         string   `json:"email"`
+	Name          string   `json:"name,omitempty"`
+	Provider      string   `json:"provider"`
+	GrantStatus   string   `json:"grant_status"`
+	Scope         []string `json:"scope"`
+	CreatedAt     int64    `json:"created_at"`
+	ApplicationID string   `json:"application_id,omitempty"`
 }
 
 const (
@@ -268,8 +271,13 @@ type Patch struct {
 
 // Store holds the grants and their mail.
 type Store struct {
-	// ApplicationID is the data.application_id of notifications.
+	// ApplicationID is the data.application_id of notifications about a
+	// grant that names no application of its own.
 	ApplicationID string
+	// TrackingApplications are the applications, by id, whose sends may
+	// carry tracking_options. The others refuse them, as a trial application
+	// does.
+	TrackingApplications map[string]bool
 	// OnChange is called after anything changes, for persistence.
 	OnChange func()
 	// OnUpdate is called (unlocked) after the API changes a message, so the
@@ -278,6 +286,10 @@ type Store struct {
 	// OnSent is called (unlocked) once the send endpoint stored a message in
 	// the grant's Sent folder, so the copy's message.created can follow.
 	OnSent func(Message)
+	// OnReplied is called (unlocked) once Compose stored a reply in the
+	// thread of a message sent with thread_replies tracking, so the
+	// thread.replied notification Nylas would send can go out.
+	OnReplied func(sent, reply Message)
 
 	mu         sync.Mutex
 	dir        string
@@ -288,7 +300,9 @@ type Store struct {
 	deleted    []Grant
 	messages   []*Message
 	deliveries map[string][]Delivery
-	now        func() time.Time
+	// tracking is, by message id, what each tracked or opened message holds.
+	tracking map[string]*tracked
+	now      func() time.Time
 
 	timing Timing
 	fault  Fault
@@ -302,7 +316,7 @@ func New(dir string, grants []Grant) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{ApplicationID: "localaws", dir: dir, deliveries: map[string][]Delivery{}, now: time.Now, timing: DefaultTiming, idem: map[string]*idempotent{}}
+	s := &Store{ApplicationID: "localaws", dir: dir, deliveries: map[string][]Delivery{}, tracking: map[string]*tracked{}, now: time.Now, timing: DefaultTiming, idem: map[string]*idempotent{}}
 	for _, g := range grants {
 		if g.ID == "" || g.Email == "" {
 			return nil, fmt.Errorf("a Nylas grant needs a grantId and an email (got %+v)", g)
@@ -414,6 +428,7 @@ func (s *Store) DeleteGrant(ref string) (Grant, error) {
 			continue
 		}
 		delete(s.deliveries, m.ID)
+		delete(s.tracking, m.ID)
 		for _, a := range m.Attachments {
 			_ = os.Remove(filepath.Join(s.dir, a.ID))
 		}
@@ -659,8 +674,23 @@ func (s *Store) Compose(c Compose) (Message, error) {
 	}
 	s.messages = append(s.messages, m)
 	out := m.clone()
+	// A reply in the thread of a message sent with thread_replies tracking
+	// is reported: the oldest such message of the thread is the tracked one.
+	var replied *Message
+	if parent != nil {
+		for _, other := range s.messages {
+			if t := s.tracking[other.ID]; t != nil && t.Options.ThreadReplies && other.GrantID == m.GrantID && other.ThreadID == m.ThreadID {
+				sent := other.clone()
+				replied = &sent
+				break
+			}
+		}
+	}
 	s.mu.Unlock()
 	s.changed()
+	if replied != nil && s.OnReplied != nil {
+		s.OnReplied(*replied, out)
+	}
 	return out, nil
 }
 
@@ -885,6 +915,7 @@ type snapshot struct {
 	Deleted    []Grant               `json:"deleted,omitempty"`
 	Messages   []*Message            `json:"messages"`
 	Deliveries map[string][]Delivery `json:"deliveries"`
+	Tracking   map[string]*tracked   `json:"tracking,omitempty"`
 }
 
 // Snapshot is what survives a restart (attachment bytes are files already).
@@ -900,7 +931,11 @@ func (s *Store) Snapshot() any {
 	for k, v := range s.deliveries {
 		deliveries[k] = slices.Clone(v)
 	}
-	return snapshot{Grants: cloneGrants(s.grants), Deleted: cloneGrants(s.deleted), Messages: messages, Deliveries: deliveries}
+	tracking := make(map[string]*tracked, len(s.tracking))
+	for k, v := range s.tracking {
+		tracking[k] = &tracked{Options: v.Options, Opens: slices.Clone(v.Opens)}
+	}
+	return snapshot{Grants: cloneGrants(s.grants), Deleted: cloneGrants(s.deleted), Messages: messages, Deliveries: deliveries, Tracking: tracking}
 }
 
 // Restore loads a snapshot. The configured grants keep what localaws.json
@@ -938,6 +973,11 @@ func (s *Store) Restore(raw []byte) error {
 	for k, v := range snap.Deliveries {
 		s.deliveries[k] = append(v, s.deliveries[k]...)
 	}
+	for k, v := range snap.Tracking {
+		if v != nil && s.tracking[k] == nil {
+			s.tracking[k] = v
+		}
+	}
 	return nil
 }
 
@@ -949,6 +989,7 @@ func (s *Store) Reset() {
 	s.deleted = nil
 	s.messages = nil
 	s.deliveries = map[string][]Delivery{}
+	s.tracking = map[string]*tracked{}
 	s.fault = Fault{}
 	s.idem = map[string]*idempotent{}
 	entries, _ := os.ReadDir(s.dir)
