@@ -19,7 +19,7 @@ import (
 func newNylas(local *config.Local) (*nylas.Store, error) {
 	grants := make([]nylas.Grant, 0, len(local.Nylas.Grants))
 	for _, g := range local.Nylas.Grants {
-		grants = append(grants, nylas.Grant{ID: g.GrantID, Email: g.Email, Name: g.Name, Provider: g.Provider, Scope: g.Scope, GrantStatus: g.GrantStatus})
+		grants = append(grants, nylas.Grant{ID: g.GrantID, Email: g.Email, Name: g.Name, Provider: g.Provider, Scope: g.Scope, GrantStatus: g.GrantStatus, ApplicationID: g.ApplicationID})
 	}
 	store, err := nylas.New(filepath.Join(local.DataDir, "nylas", "attachments"), grants)
 	if err != nil {
@@ -27,6 +27,10 @@ func newNylas(local *config.Local) (*nylas.Store, error) {
 	}
 	if local.Nylas.ApplicationID != "" {
 		store.ApplicationID = local.Nylas.ApplicationID
+	}
+	store.TrackingApplications = map[string]bool{}
+	for id, app := range local.Nylas.Applications {
+		store.TrackingApplications[id] = app.Tracking
 	}
 	timing := nylas.DefaultTiming
 	seconds := func(v *float64, d *time.Duration) {
@@ -46,15 +50,27 @@ func newNylas(local *config.Local) (*nylas.Store, error) {
 // API: message.created after the configured delay (live, about 2 s after
 // the send answered), then a message.updated when configured, as the copy
 // moving from the Outbox to Sent produces. The payload carries the copy's
-// folders and metadata, so the processor files it as outbound.
+// folders and metadata, so the processor files it as outbound. A message to
+// an address that cannot receive mail (nylas.Bounces) is then reported with
+// message.bounce_detected, as Nylas does once the provider's non-delivery
+// report reaches the mailbox.
 func (s *Server) nylasSent(m nylas.Message) {
 	t := s.Nylas.Timing()
 	time.AfterFunc(t.CopyDelay, func() {
-		s.deliverNylas(context.Background(), "message.created", m.ID)
+		s.deliverNylas(context.Background(), "message.created", m.ID, nil)
 		if t.CopyUpdated {
-			s.deliverNylas(context.Background(), "message.updated", m.ID)
+			s.deliverNylas(context.Background(), "message.updated", m.ID, nil)
+		}
+		if address, bounces := nylas.Bounces(m); bounces {
+			s.deliverNylas(context.Background(), "message.bounce_detected", m.ID, map[string]string{"address": address})
 		}
 	})
+}
+
+// nylasReplied sends thread.replied once a reply is stored in the thread of
+// a message sent with thread_replies tracking.
+func (s *Server) nylasReplied(sent, reply nylas.Message) {
+	go s.deliverNylas(context.Background(), "thread.replied", sent.ID, map[string]string{"reply": reply.ID})
 }
 
 // nylasUpdated sends message.updated after the code changed a message
@@ -64,7 +80,7 @@ func (s *Server) nylasUpdated(m nylas.Message) {
 	if _, ok := s.Local.Webhooks["nylas"]; !ok {
 		return
 	}
-	go s.deliverNylas(context.Background(), "message.updated", m.ID)
+	go s.deliverNylas(context.Background(), "message.updated", m.ID, nil)
 }
 
 // nylasDelivery is a notification's outcome as the internal API reports it.
@@ -78,13 +94,13 @@ type nylasDelivery struct {
 }
 
 // deliverNylas signs and sends a notification about a stored message (or,
-// for a grant.* event, a grant). A failure to send (no webhook function
-// configured, say) is kept on the message too, so the UIs can say why
-// nothing arrived.
-func (s *Server) deliverNylas(ctx context.Context, event, messageID string) nylasDelivery {
+// for a grant.* event, a grant), with fields as the event's own options
+// (nylas.NotifyEvent). A failure to send (no webhook function configured,
+// say) is kept on the message too, so the UIs can say why nothing arrived.
+func (s *Server) deliverNylas(ctx context.Context, event, messageID string, fields map[string]string) nylasDelivery {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	res, err := s.Webhooks.Send(ctx, webhooks.Request{Provider: "nylas", Event: event, Ref: messageID})
+	res, err := s.Webhooks.Send(ctx, webhooks.Request{Provider: "nylas", Event: event, Ref: messageID, Fields: fields})
 	if err != nil {
 		s.Nylas.AddDelivery(messageID, nylas.Delivery{Event: event, Error: err.Error()})
 		logx.Warnf("nylas", "%s for %s: %v", event, messageID, err)
@@ -175,7 +191,7 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 			if g.GrantStatus == "invalid" {
 				event = "grant.expired"
 			}
-			out["delivery"] = s.deliverNylas(r.Context(), event, g.ID)
+			out["delivery"] = s.deliverNylas(r.Context(), event, g.ID, nil)
 		}
 		writeJSON(w, http.StatusOK, out)
 
@@ -187,7 +203,7 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 		}
 		out := map[string]any{"grant": g}
 		if noWebhook, _ := strconv.ParseBool(query.Get("noWebhook")); !noWebhook {
-			out["delivery"] = s.deliverNylas(r.Context(), "grant.deleted", g.ID)
+			out["delivery"] = s.deliverNylas(r.Context(), "grant.deleted", g.ID, nil)
 		}
 		writeJSON(w, http.StatusOK, out)
 
@@ -272,7 +288,7 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 		}
 		out := map[string]any{"message": s.messageView(m)}
 		if !req.NoWebhook {
-			out["delivery"] = s.deliverNylas(r.Context(), "message.updated", m.ID)
+			out["delivery"] = s.deliverNylas(r.Context(), "message.updated", m.ID, nil)
 			out["message"] = s.messageView(m)
 		}
 		writeJSON(w, http.StatusOK, out)
@@ -280,6 +296,9 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 	case len(parts) == 3 && parts[0] == "messages" && parts[2] == "webhook" && r.Method == http.MethodPost:
 		var req struct {
 			Event string `json:"event"`
+			// Fields are the event's own options: a bounce's reason, the
+			// reply a thread.replied is about (nylas.NotifyEvent).
+			Fields map[string]string `json:"fields,omitempty"`
 		}
 		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
@@ -293,11 +312,11 @@ func (s *Server) nylasInternal(w http.ResponseWriter, r *http.Request, path stri
 		if req.Event == "" {
 			req.Event = "message.created"
 		}
-		if !strings.HasPrefix(req.Event, "message.") {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("event %q is not a message notification", req.Event))
+		if !strings.HasPrefix(req.Event, "message.") && req.Event != "thread.replied" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("event %q is not a notification about a message", req.Event))
 			return
 		}
-		d := s.deliverNylas(r.Context(), req.Event, m.ID)
+		d := s.deliverNylas(r.Context(), req.Event, m.ID, req.Fields)
 		writeJSON(w, http.StatusOK, map[string]any{"message": s.messageView(m), "delivery": d})
 
 	default:
@@ -319,7 +338,7 @@ func (s *Server) composed(w http.ResponseWriter, r *http.Request, req nylasCompo
 	markRead := func() {
 		unread := false
 		if _, err := s.Nylas.Update(id, nylas.Patch{Unread: &unread}); err == nil {
-			s.deliverNylas(context.Background(), "message.updated", id)
+			s.deliverNylas(context.Background(), "message.updated", id, nil)
 		}
 	}
 	switch {
@@ -327,13 +346,13 @@ func (s *Server) composed(w http.ResponseWriter, r *http.Request, req nylasCompo
 	case delay > 0:
 		out["scheduled"] = true
 		time.AfterFunc(delay, func() {
-			s.deliverNylas(context.Background(), event, id)
+			s.deliverNylas(context.Background(), event, id, nil)
 			if readAfter > 0 {
 				time.AfterFunc(readAfter, markRead)
 			}
 		})
 	default:
-		out["delivery"] = s.deliverNylas(r.Context(), event, id)
+		out["delivery"] = s.deliverNylas(r.Context(), event, id, nil)
 		if readAfter > 0 {
 			time.AfterFunc(readAfter, markRead)
 		}

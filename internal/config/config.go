@@ -596,6 +596,23 @@ type Nylas struct {
 	ApplicationID string       `json:"applicationId"`
 	Grants        []NylasGrant `json:"grants"`
 	Send          NylasSend    `json:"send"`
+	// Applications are the Nylas applications by id, for what differs from
+	// one to the next. The application of applicationId may be listed too.
+	Applications map[string]NylasApplication `json:"applications"`
+}
+
+// NylasApplication is one Nylas application: where the notifications about
+// its grants go when that is not webhooks.nylas, and whether its sends may
+// carry tracking_options (a trial application's may not, the default).
+type NylasApplication struct {
+	// Function receives the application's notifications, signed with the
+	// value of SecretEnv in its environment. When that value is JSON keyed
+	// by application id ({"<id>": {"webhookSecret": "…"}}, as a callback
+	// that serves several applications keeps its secrets), the
+	// application's webhookSecret signs. Empty: webhooks.nylas.
+	Function  string `json:"function"`
+	SecretEnv string `json:"secretEnv"`
+	Tracking  bool   `json:"tracking"`
 }
 
 // NylasGrant is a connected mailbox. Provider is google (the default),
@@ -603,14 +620,17 @@ type Nylas struct {
 // mailbox consented to, as Nylas lists it (bare names are given the
 // provider's prefix); left out, the grant gets the scopes an operator
 // sign-in asks for, and [] gives it none. GrantStatus is valid (the
-// default) or invalid, an expired grant.
+// default) or invalid, an expired grant. ApplicationID is the application
+// the grant belongs to: nylas.applicationId when empty, else that or a key
+// of nylas.applications.
 type NylasGrant struct {
-	GrantID     string   `json:"grantId"`
-	Email       string   `json:"email"`
-	Name        string   `json:"name"`
-	Provider    string   `json:"provider"`
-	Scope       []string `json:"scope"`
-	GrantStatus string   `json:"grantStatus"`
+	GrantID       string   `json:"grantId"`
+	Email         string   `json:"email"`
+	Name          string   `json:"name"`
+	Provider      string   `json:"provider"`
+	Scope         []string `json:"scope"`
+	GrantStatus   string   `json:"grantStatus"`
+	ApplicationID string   `json:"applicationId"`
 }
 
 // NylasSend is how POST /v3/grants/{grant}/messages/send behaves: how
@@ -766,11 +786,24 @@ func load(path string, withManifest bool) (*Local, *Manifest, error) {
 		if st := g.GrantStatus; st != "" && st != "valid" && st != "invalid" {
 			return nil, nil, fmt.Errorf("%s: nylas.grants[%d].grantStatus must be valid or invalid", abs, i)
 		}
+		if app := g.ApplicationID; app != "" && app != local.Nylas.ApplicationID && !(local.Nylas.ApplicationID == "" && app == "localaws") {
+			if _, ok := local.Nylas.Applications[app]; !ok {
+				return nil, nil, fmt.Errorf("%s: nylas.grants[%d].applicationId %q is neither nylas.applicationId nor in nylas.applications", abs, i, app)
+			}
+		}
 		for _, key := range []string{g.GrantID, strings.ToLower(g.Email)} {
 			if seenGrants[key] {
 				return nil, nil, fmt.Errorf("%s: nylas.grants lists %s twice", abs, key)
 			}
 			seenGrants[key] = true
+		}
+	}
+	for id, app := range local.Nylas.Applications {
+		if id == "" {
+			return nil, nil, fmt.Errorf("%s: nylas.applications has an empty application id", abs)
+		}
+		if (app.Function == "") != (app.SecretEnv == "") {
+			return nil, nil, fmt.Errorf("%s: nylas.applications.%s needs both function and secretEnv, or neither (its notifications then go to webhooks.nylas)", abs, id)
 		}
 	}
 	for name, v := range map[string]*float64{"latencySeconds": local.Nylas.Send.LatencySeconds, "attachmentLatencySeconds": local.Nylas.Send.AttachmentLatencySeconds, "copyDelaySeconds": local.Nylas.Send.CopyDelaySeconds} {

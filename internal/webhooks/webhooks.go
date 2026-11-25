@@ -103,6 +103,9 @@ type Sender struct {
 
 	// Nylas holds the messages Nylas notifications are about.
 	Nylas *nylas.Store
+	// NylasApps are localaws.json's nylas.applications: an application with
+	// a function of its own gets the notifications about its grants.
+	NylasApps map[string]config.NylasApplication
 }
 
 // New loads (or creates) the keys localaws signs SendGrid events and Plaid
@@ -163,12 +166,24 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 	if req.Provider == "plaid" {
 		return s.sendPlaid(ctx, req, target, ok)
 	}
+	// where names the target's place in localaws.json, for the errors.
+	where := "webhooks." + req.Provider
+	nylasApp := ""
+	if req.Provider == "nylas" {
+		// A Nylas application with a function of its own gets the
+		// notifications about its grants.
+		nylasApp = s.nylasApplication(req)
+		if app, has := s.NylasApps[nylasApp]; has && app.Function != "" {
+			target, ok = config.WebhookTarget{Function: app.Function, SecretEnv: app.SecretEnv}, true
+			where = "nylas.applications." + nylasApp
+		}
+	}
 	if !ok || target.Function == "" {
-		return Result{}, fmt.Errorf("localaws.json has no webhooks.%s.function", req.Provider)
+		return Result{}, fmt.Errorf("localaws.json has no %s.function", where)
 	}
 	fn, ok := s.Lambda.Resolve(target.Function)
 	if !ok {
-		return Result{}, fmt.Errorf("webhooks.%s.function: no function %s", req.Provider, target.Function)
+		return Result{}, fmt.Errorf("%s.function: no function %s", where, target.Function)
 	}
 	env := func(key string) string {
 		v, _ := s.Lambda.EnvValue(fn, key)
@@ -177,7 +192,13 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 	started := time.Now()
 	secret := env(target.SecretEnv)
 	if req.Provider != "sendgrid" && (target.SecretEnv == "" || secret == "") {
-		return Result{}, fmt.Errorf("%s has no signing secret: set webhooks.%s.secretEnv to a variable in its environment", fn, req.Provider)
+		return Result{}, fmt.Errorf("%s has no signing secret: set %s.secretEnv to a variable in its environment", fn, where)
+	}
+	if req.Provider == "nylas" {
+		var err error
+		if secret, err = applicationSecret(secret, nylasApp); err != nil {
+			return Result{}, fmt.Errorf("%s: %s %w", fn, target.SecretEnv, err)
+		}
 	}
 	var (
 		body    []byte
@@ -188,6 +209,8 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		// marker is a header value unique to this webhook, to find the
 		// invocation it started.
 		marker string
+		// nylasMessage is the stored message a Nylas notification is about.
+		nylasMessage string
 	)
 	switch req.Provider {
 	case "stripe":
@@ -251,7 +274,7 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 			headers["Authorization"] = auth
 		}
 	case "nylas":
-		body, event, err = s.nylasEvent(req)
+		body, event, nylasMessage, err = s.nylasEvent(req)
 		headers["Content-Type"] = "application/json"
 		headers["X-Nylas-Signature"] = hmacHex(secret, string(body))
 		marker = headers["X-Nylas-Signature"]
@@ -267,7 +290,7 @@ func (s *Sender) Send(ctx context.Context, req Request) (Result, error) {
 		res.Invocation = s.invocationOf(fn, marker, started)
 	}
 	if err == nil && req.Provider == "nylas" {
-		s.recordNylas(body, res)
+		s.recordNylas(body, nylasMessage, res)
 	}
 	return res, err
 }

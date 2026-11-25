@@ -432,3 +432,112 @@ func TestNylasInboundEmail(t *testing.T) {
 		}
 	})
 }
+
+// What happens to a sent message afterwards is reported on its own (a mail
+// to an address that cannot receive bounces, a reply in a tracked thread) or
+// on request, through the endpoint `localaws email webhook` posts to.
+func TestNylasDeliveryEvents(t *testing.T) {
+	zero := 0.0
+	s, err := newTestServer(t, func(l *config.Local) {
+		l.Nylas = config.Nylas{
+			Grants:       []config.NylasGrant{{GrantID: "grant-broker", Email: "broker@brokerage.test", ApplicationID: "app-broker"}, {GrantID: "grant-ops", Email: "ops@charter.test"}},
+			Applications: map[string]config.NylasApplication{"app-broker": {Tracking: true}},
+			Send:         config.NylasSend{LatencySeconds: &zero, AttachmentLatencySeconds: &zero, CopyDelaySeconds: &zero},
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.State.Close)
+	// sendMail sends through the fake's API, as the code does.
+	sendMail := func(grant, body string) (int, string) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/_nylas/v3/grants/"+grant+"/messages/send", strings.NewReader(body))
+		r.Host = "127.0.0.1:4566"
+		r.Header.Set("Authorization", "Bearer nyk_local")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		var out struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code, out.Data.ID
+	}
+	// events waits for n notifications about a message and names them. No
+	// function receives them here, so each is kept with the reason.
+	events := func(id string, n int) []string {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var names []string
+			for _, d := range s.Nylas.Deliveries(id) {
+				if !strings.Contains(d.Error, "no webhooks.nylas.function") {
+					t.Fatalf("delivery %+v", d)
+				}
+				names = append(names, d.Event)
+			}
+			if len(names) >= n {
+				return names
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d notifications about %s, want %d: %v", len(names), id, n, names)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	t.Run("a trial application's send with tracking options is refused, a tracking one's goes out", func(t *testing.T) {
+		if code, _ := sendMail("grant-ops", `{"to":[{"email":"jane@flyer.test"}],"subject":"x","body":"x","tracking_options":{"opens":true}}`); code != 400 {
+			t.Fatalf("the trial application answered %d", code)
+		}
+		if code, id := sendMail("grant-broker", `{"to":[{"email":"ops@operator.test"}],"subject":"x","body":"x","tracking_options":{"opens":true,"links":false,"thread_replies":true}}`); code != 200 || id == "" {
+			t.Fatalf("the tracking application answered %d", code)
+		}
+	})
+
+	t.Run("mail to an .invalid address bounces after its Sent copy is announced", func(t *testing.T) {
+		code, id := sendMail("grant-ops", `{"to":[{"email":"nobody@gone.invalid"}],"subject":"Quote","body":"x"}`)
+		if code != 200 {
+			t.Fatalf("send answered %d", code)
+		}
+		if got := events(id, 2); strings.Join(got, " ") != "message.created message.bounce_detected" {
+			t.Fatalf("notifications %v", got)
+		}
+		_, delivered := sendMail("grant-ops", `{"to":[{"email":"jane@flyer.test"}],"subject":"Quote","body":"x"}`)
+		time.Sleep(100 * time.Millisecond)
+		if got := events(delivered, 1); len(got) != 1 {
+			t.Fatalf("mail that arrives is not reported as bounced: %v", got)
+		}
+	})
+
+	t.Run("a reply in a tracked thread is reported as thread.replied", func(t *testing.T) {
+		_, id := sendMail("grant-broker", `{"to":[{"email":"ops@operator.test"}],"subject":"QR-1234","body":"x","tracking_options":{"opens":true,"links":false,"thread_replies":true}}`)
+		events(id, 1)
+		w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/messages", `{"inReplyTo":"`+id+`","body":"We can do Friday","noWebhook":true}`)
+		if w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		if got := events(id, 2); got[1] != "thread.replied" {
+			t.Fatalf("notifications %v", got)
+		}
+	})
+
+	t.Run("the webhook endpoint reports what it is asked to, with the event's fields", func(t *testing.T) {
+		_, id := sendMail("grant-broker", `{"to":[{"email":"ops@operator.test"}],"subject":"QR-1234","body":"x"}`)
+		events(id, 1)
+		for _, event := range []string{"message.opened", "message.bounce_detected", "message.send_failed", "message.deleted", "thread.replied"} {
+			w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/messages/"+id+"/webhook", `{"event":"`+event+`","fields":{"reason":"Mailbox full"}}`)
+			var out composeResult
+			_ = json.Unmarshal(w.Body.Bytes(), &out)
+			if w.Code != 200 || out.Delivery == nil || out.Delivery.Event != event || !strings.Contains(out.Delivery.Error, "no webhooks.nylas.function") {
+				t.Fatalf("%s: %d %s", event, w.Code, w.Body.String())
+			}
+		}
+		if w := serve(t, s, http.MethodPost, "/_localaws/api/nylas/messages/"+id+"/webhook", `{"event":"grant.expired"}`); w.Code != 400 {
+			t.Fatalf("a grant event about a message: %d", w.Code)
+		}
+	})
+}

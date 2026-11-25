@@ -199,6 +199,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		return nil, err
 	}
 	s.Webhooks.Nylas = s.Nylas
+	s.Webhooks.NylasApps = local.Nylas.Applications
 	s.Webhooks.AppEnv = s.appEnv
 	s.Webhooks.LocalHosts = local.LocalHosts
 	if s.Fragment, err = fragment.New(local.Fragment, filepath.Dir(local.Path)); err != nil {
@@ -309,6 +310,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Nylas.OnChange = s.State.Notifier("nylas")
 	s.Nylas.OnUpdate = s.nylasUpdated
 	s.Nylas.OnSent = s.nylasSent
+	s.Nylas.OnReplied = s.nylasReplied
 	s.Webhooks.Persona.OnChange = s.State.Notifier("persona")
 	s.Webhooks.Plaid.OnChange = s.State.Notifier("plaid")
 	s.Fragment.OnChange = s.State.Notifier("fragment")
