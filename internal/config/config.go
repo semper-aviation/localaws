@@ -372,6 +372,9 @@ var ServiceFakes = map[string]ServiceFake{
 	// Stack's ingesting hosts, or any OTLP endpoint (serviceUrlEnv gives the
 	// base URL an SDK appends /v1/traces to).
 	"traces": {Mount: "/_traces"},
+	// Frankfurter's exchange rates (api.frankfurter.dev) from a fixed table;
+	// its base URL ends in the API's version, as the live one does.
+	"frankfurter": {Mount: "/_frankfurter", API: "/v1"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.

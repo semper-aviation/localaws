@@ -31,6 +31,7 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
 | **Checkout.com** | Checkout.com's unified payments API: Flow payment sessions and their submit and complete, payments by session, saved card (`source.type: id`), token or customer, held (`capture: false`) or captured, their captures (partial and `Final`), incremental authorizations (Estimated holds only), voids, refunds and actions, `GET /payments?reference=` and the `POST /payments/search` the holds reports page through, card tokens, instruments and customers, with `Cko-Idempotency-Key`, balances, `expires_on` and Checkout.com's error shapes. Outcomes follow the sandbox's amount rule (an amount ending 05, 12, 14, 51, 54, 59 or 62 is declined with that code), or a word in Flow's session data or the card's name (`insufficient_funds`, `20051`), or `/_localaws/api/checkout/next`. See [Checkout.com](#checkoutcom-card-payments). |
+| **Frankfurter** | Exchange rates (`api.frankfurter.dev`'s v1 API: `latest`, a date, `currencies`) from a table that never moves, so a converted price is the same on every run; the date follows the request. See [Exchange rates](#exchange-rates-frankfurter). |
 | **Traces** | OpenTelemetry trace exports over OTLP/HTTP, protobuf or JSON, gzip'd or not, as Better Stack's OpenTelemetry sources take them: each trace is kept as a tree of spans with every attribute and event, in the Traces tab and `localaws traces`. See [Traces](#traces-opentelemetry). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
@@ -441,6 +442,40 @@ the vaulting calls, `/_localaws/api/checkout` lists the payments, and
 3-D Secure, and the webhooks the real service sends on its own (`localaws
 webhook cko` sends them).
 
+### Exchange rates (Frankfurter)
+
+Map Frankfurter's host to the fake (`"api.frankfurter.dev": "frankfurter"`
+in `intercept.hosts`), or name the variable that holds its base URL in
+`serviceUrlEnv` (`"FX_RATES_API_URL": "frankfurter"`, which becomes
+`http://127.0.0.1:4566/_frankfurter/v1`), and rates stop changing from day
+to day and need no network. No key is needed, as with the live service.
+
+`GET /v1/latest?base=USD&symbols=GBP,EUR` answers
+`{"amount":1.0,"base":"USD","date":"2026-11-25","rates":{"EUR":0.91449,"GBP":0.76571}}`:
+units of each currency per one of the base, from the table the live service
+published on 2026-11-25 for the ECB's 30 currencies against USD. Every other
+pair is derived from that table (`rate = perUSD[symbol] ÷ perUSD[base]`,
+times `amount`), with the decimals the live service keeps for a value's
+size (18341, 1345.4, 63.61, 1.5221, 0.83082).
+
+- `base` (or `from`) defaults to EUR and `symbols` (or `to`) to every other
+  currency; codes are read in any case.
+- `date` is today in UTC for `latest` and the day asked for with
+  `/v1/2026-10-29`; a Saturday or Sunday answers the Friday before, as the
+  live service does (the ECB publishes on working days). The rates are the
+  same whatever the date.
+- `/v1/currencies` lists the codes with their names.
+- Refusals are the live service's: an unknown base, or symbols none of which
+  is a currency, is 404 `{"message":"not found"}` (an unknown symbol among
+  known ones is left out of `rates`); symbols naming only the base is 422
+  `bad currency pair`; an amount that is not a number 422 `invalid amount`;
+  a date that is none 422 `invalid date`; a date before 1999-01-04 or after
+  today 404.
+
+Not covered: time series (`/v1/2026-01-01..2026-01-31`), public holidays
+(only weekends move the date), and the hour the ECB publishes (before it,
+the live `latest` is still the day before's).
+
 ### Fragment (invoicing and ledger)
 
 Map Fragment's hosts to the fake (`"*.fragment.dev": "fragment"` in
@@ -600,7 +635,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `frankfurter`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`;
@@ -750,7 +785,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `frankfurter`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
@@ -1264,6 +1299,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/persona`, `internal/plaid` | The Persona and Plaid APIs a webhook receiver calls back |
 | `internal/increase` | Increase's API (`increase.go` routing and lists, `objects.go`, `transfers.go` the money, `console.go` seeds and tools); `spec.json` is cut from Increase's OpenAPI spec by `extract_spec.py` |
 | `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
+| `internal/frankfurter` | Frankfurter's exchange rates from a fixed table |
 | `internal/traces` | OTLP/HTTP trace exports (`otlp.go` decodes protobuf and JSON, `traces.go` keeps them, `text.go` the terminal view) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
 | `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |

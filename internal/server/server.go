@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/semper-aviation/localaws/internal/fragment"
+	"github.com/semper-aviation/localaws/internal/frankfurter"
 	"github.com/semper-aviation/localaws/internal/increase"
 	"github.com/semper-aviation/localaws/internal/traces"
 	"io/fs"
@@ -108,6 +109,7 @@ type Server struct {
 	googleOAuth        *googleauth.TokenAPI
 	eventBridgeBuckets map[string]bool
 	eventsAPI          *events.API
+	fxRates            *frankfurter.API
 	egress             egressLog
 }
 
@@ -205,6 +207,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Increase = increase.New(s.increaseSeed())
 	s.Checkout = checkout.New()
 	s.Traces = traces.New(local.Traces)
+	s.fxRates = frankfurter.New()
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
 		return nil, err
@@ -780,6 +783,8 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "checkout", s.Checkout.ServeHTTP
 	case strings.HasPrefix(path, traces.Prefix+"/"):
 		return "traces", s.Traces.ServeHTTP
+	case strings.HasPrefix(path, frankfurter.Prefix+"/"):
+		return "frankfurter", s.fxRates.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
 		return "stripe", s.Stripe.ServeHTTP
 	case strings.HasPrefix(path, "/v3/"):
