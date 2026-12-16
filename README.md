@@ -9,7 +9,7 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 
 | Piece | What localaws does |
 |---|---|
-| **Lambda** | Each function in the manifest, run by a Node process that speaks the Lambda Runtime API, in UTC unless its stack sets `TZ`, with Lambda's runtime variables. Warm environments are reused, then recycled after a rebuild, and frozen between events as Lambda freezes them, so work a handler leaves running waits for the next event. The function's timeout is enforced, and so is Lambda's INIT limit (10 seconds plus the timeout; none while `--inspect` is on): a module that never finishes loading fails its event with `Sandbox.Timedout`. Handlers behave as the managed runtime does: nodejs22.x up to Node 22 (a plain function's return value is ignored, `callback` waits for the event loop to empty unless `callbackWaitsForEmptyEventLoop` is false, and an `async` handler whose promise can never settle fails with `Runtime.NodejsExit`), nodejs24.x from Node 24 (handlers are awaited; callback handlers are refused). Set `LOCALAWS_LAMBDA_RUNTIME=nodejs22.x` (or `nodejs24.x`) in a function's environment to choose regardless of the local Node. ES module handlers (`.mjs`, `"type": "module"`, top-level await) load with `import()`. Invoke refuses a payload that isn't JSON or is over Lambda's limit (6 MB, 1 MB for an `Event`). Failed async events are retried twice, keeping their request id. Functions with a function URL get a local one (payload format 2.0). |
+| **Lambda** | Each function in the manifest, run by a Node process that speaks the Lambda Runtime API, in UTC unless its stack sets `TZ`, with Lambda's runtime variables. Warm environments are reused, then recycled after a rebuild or after waiting `idleEnvironmentMinutes` (10) for an event, and frozen between events as Lambda freezes them, so work a handler leaves running waits for the next event. The function's timeout is enforced, and so is Lambda's INIT limit (10 seconds plus the timeout; none while `--inspect` is on): a module that never finishes loading fails its event with `Sandbox.Timedout`. Handlers behave as the managed runtime does: nodejs22.x up to Node 22 (a plain function's return value is ignored, `callback` waits for the event loop to empty unless `callbackWaitsForEmptyEventLoop` is false, and an `async` handler whose promise can never settle fails with `Runtime.NodejsExit`), nodejs24.x from Node 24 (handlers are awaited; callback handlers are refused). Set `LOCALAWS_LAMBDA_RUNTIME=nodejs22.x` (or `nodejs24.x`) in a function's environment to choose regardless of the local Node. ES module handlers (`.mjs`, `"type": "module"`, top-level await) load with `import()`. Invoke refuses a payload that isn't JSON or is over Lambda's limit (6 MB, 1 MB for an `Event`). Failed async events are retried twice, keeping their request id. Functions with a function URL get a local one (payload format 2.0). |
 | **Postgres triggers** | A local database gets a stand-in for RDS's `aws_lambda.invoke`, so triggers that invoke Lambdas invoke the local functions. |
 | **SQS** | Standard and FIFO queues (JSON protocol) with visibility timeouts, long polling, delays, deduplication and dead-letter redrive (each message goes back to the queue it came from). A standard queue keeps a message group id, as fair queues do, and refuses a deduplication id. A send to a queue nobody declared fails with `QueueDoesNotExist`, and so does a whole batch call. A FIFO queue refuses a receipt handle that has expired or been replaced by a later receive, as SQS does; deduplication ids are kept for their five minutes across restarts. Requests are checked as SQS checks them: a message's size (1 MiB, attributes included), characters, attributes and group and deduplication ids; batch entry ids and a batch's 1 MiB total; the ranges of `MaxNumberOfMessages`, `WaitTimeSeconds`, `VisibilityTimeout` (12 hours from the receive at most) and `DelaySeconds`; and a second `PurgeQueue` within 60 seconds. Queues that feed a Lambda are polled the way its event source mapping polls them: a batch is cut at Lambda's 6 MB payload limit, a FIFO queue ignores the batching window, and with `ReportBatchItemFailures` an empty, missing or unknown `itemIdentifier` fails the whole batch. |
 | **EventBridge** | `cron(...)` and `rate(...)` schedules (off by default; run one on demand), with EventBridge's syntax rules. Rules with an event pattern, using any of EventBridge's comparison operators, receive S3 "Object Created" and "Object Deleted" events from buckets that send them. A rule with both runs its schedule only when schedules are on. A FIFO queue target gets the rule's name as its message group and the event id as its deduplication id. |
@@ -26,13 +26,14 @@ It is one Go binary. It does not use LocalStack and runs nothing in Docker.
 | **HubSpot** | An in-memory CRM: objects (single, batch, search), v4 associations (labels, read from either side; batch create, read, archive and label archive) and property definitions. Reading or updating an object it has never seen creates it empty. A contact's email is unique (on create, update and upsert), values are checked against the property definitions you give it, and searches and batches are held to HubSpot's documented limits. As in HubSpot, creating a labelled association replaces the labels the pair had, archiving its unlabelled type removes the whole association, and archiving an object removes its associations. Records can be edited by hand ([Editing HubSpot by hand](#editing-hubspot-by-hand)), and `hubspot.sync` keeps the fake and the database's mirror tables in step both ways, as StackSync does ([HubSpot and the database](#hubspot-and-the-database)). |
 | **Outbound webhooks** | Any URL configured as a hook (`/_hooks/<name>`) is caught. You choose what each one answers, to test failure handling; `hooks respond <name> 0` goes back to the configured answer. |
 | **Inbound webhooks** | `localaws webhook <provider>` sends a signed Stripe, Twilio, SendGrid, Persona, Checkout.com, Nylas, DineUp or Plaid webhook to the local function (or, for Plaid, the local API route) that receives it, so its signature check runs for real. The Events tab simulates what happens outside your code and sends the webhooks it causes: see [External events](#external-events). |
-| **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. A request without a bearer token answers 401. |
+| **Persona** | `GET /inquiries/{id}` and `GET /cases/{id}` (JSON:API, Persona's kebab-case keys, `attributes.fields["name-first"].value`) for the inquiries and cases the Events tab reported, so code that fetches what a webhook told it about sees the same person or business. A case includes its business inquiry and its control person's. `POST /inquiries` starts an inquiry (status `created`, the reference id from `meta.auto-create-account-reference-id` or `attributes.reference-id`, the fields given, a `meta.session-token`) that the Events tab can then move on; `POST /inquiries/{id}/resume` answers a new session token while it is `created` or `pending` and 409 after; `POST /inquiry-sessions/expire-all` answers an empty list. A request without a bearer token answers 401. |
 | **Plaid** | `POST /webhook_verification_key/get` answers the ES256 key that signs the simulated webhooks' `Plaid-Verification` JWT; `POST /transfer/event/sync` returns the transfer events the Events tab queued, after `after_id`, `count` at a time. Both want `client_id` and `secret` (in the body or the `PLAID-CLIENT-ID`/`PLAID-SECRET` headers). |
 | **Fragment** | Fragment's Billing API (invoices with line items, tags and version history; users; external accounts; transactions and their allocations; the searches) and the Ledger GraphQL queries and `reconcileTx`, behind its OAuth token endpoint, held to Fragment's published OpenAPI spec, the official SDK and the shapes of real sandbox invoices. Money arriving from outside, which a bank integration records, comes from the Fragment tab or `localaws fragment pay`: see [Fragment](#fragment-invoicing-and-ledger). |
 | **Increase** | Increase's API: entities, accounts and their current and available balances, account numbers, account, ACH, wire and Real-Time Payments transfers with their holds and lifecycles, inbound wires, ACH and RTP, transactions and pending transactions, external accounts, routing numbers and cards, with Increase's idempotency keys, errors and sandbox simulations. Responses start from the example objects in Increase's published OpenAPI spec and requests are checked against its parameter schemas: see [Increase](#increase-banking). |
 | **Checkout.com** | Checkout.com's unified payments API: Flow payment sessions and their submit and complete, payments by session, saved card (`source.type: id`), token or customer, held (`capture: false`) or captured, their captures (partial and `Final`), incremental authorizations (Estimated holds only), voids, refunds and actions, `GET /payments?reference=` and the `POST /payments/search` the holds reports page through, card tokens, instruments and customers, with `Cko-Idempotency-Key`, balances, `expires_on` and Checkout.com's error shapes. Outcomes follow the sandbox's amount rule (an amount ending 05, 12, 14, 51, 54, 59 or 62 is declined with that code), or a word in Flow's session data or the card's name (`insufficient_funds`, `20051`), or `/_localaws/api/checkout/next`. See [Checkout.com](#checkoutcom-card-payments). |
 | **DineUp** | DineUp's catering API (`beta.dineup.com/api/v1`): flights (create, with a repeat answered 409 and the same flight; read; list by `external_references[]` in Laravel pages; update; cancel), `send-link`, eligibility with DineUp's documented reasons, and restaurants. A flight's orders, the amount DineUp counts as owed for them (`invoiced_amount`) and its `webhook_sequence` move from the console, which sends the signed delivery DineUp would. See [DineUp](#dineup-catering). |
 | **Frankfurter** | Exchange rates (`api.frankfurter.dev`'s v1 API: `latest`, a date, `currencies`) from a table that never moves, so a converted price is the same on every run; the date follows the request. See [Exchange rates](#exchange-rates-frankfurter). |
+| **OpenSearch** | An in-memory OpenSearch for an Amazon OpenSearch domain (`*.es.amazonaws.com`, SigV4 ignored): indexes created on first write, documents by id (`_doc`, `_create`), `_bulk` (index, create, update with `doc_as_upsert`, delete), `_search` and `_count` over `match_all`, `match`, `match_phrase`, `multi_match` (boosts, `fuzziness`, `operator`), `query_string` (wildcards, `field:term`, AND/OR/NOT), `term`, `terms`, `exists` and `bool`, with `size` and `from`. Scoring is simpler than BM25; another query type answers 400 naming it. See [OpenSearch](#opensearch). |
 | **Traces** | OpenTelemetry trace exports over OTLP/HTTP, protobuf or JSON, gzip'd or not, as Better Stack's OpenTelemetry sources take them: each trace is kept as a tree of spans with every attribute and event, in the Traces tab and `localaws traces`. See [Traces](#traces-opentelemetry). |
 | **Scenarios** | Named, parameterised sequences of SQL, invocations, queue messages, webhooks and local HTTP calls, for the events that reach a project without a webhook (a bank's service updating a payment, say): see [Scenarios](#scenarios). |
 | **Partner APIs** | HTTP APIs you list are recorded on first use and played back after that, including AWS services such as Bedrock (re-signed with your credentials while recording). `localaws replay fail` scripts an outage. Throttles, timeouts, auth failures (401, 403, 407, 408, 429) and 5xx answers are passed on but never recorded. |
@@ -154,7 +155,7 @@ localaws replay fail BEDROCK_RUNTIME_BASE_URL 429 3  # throttle the next three c
 localaws replay clear BEDROCK_RUNTIME_BASE_URL   # or all
 
 localaws sqs ls | peek <queue> | redrive <dlq>
-localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, checkout, dineup, traces, invocations, replay, hooks, s3, all
+localaws reset outbox                            # or sqs, hubspot, stacksync, stripe, nylas, persona, plaid, fragment, increase, checkout, dineup, opensearch, traces, invocations, replay, hooks, s3, all
 ```
 
 Function names may leave off the environment suffix
@@ -574,6 +575,31 @@ Not covered: the API's own changes send no delivery (send one with
 `localaws dineup webhook`), `awaiting_payment`, menus and the flyers' pages
 behind the links, and a per-airport clock.
 
+### OpenSearch
+
+Map the domain's host to the fake (`"*.es.amazonaws.com": "opensearch"` in
+`intercept.hosts`) and an `@opensearch-project/opensearch` client signed with
+SigV4 reaches it unchanged; the signature is not checked. Indexes start
+empty, are kept with the rest of the state and are emptied by
+`localaws reset opensearch`. Fill one from a script with `_bulk`, the same
+request the live domain takes:
+
+```bash
+curl -s -XPOST localhost:4566/_opensearch/_bulk -H 'Content-Type: application/x-ndjson' --data-binary @brokers.ndjson
+curl -s localhost:4566/_localaws/api/opensearch   # {"indexes":{"brokers":3}}
+```
+
+Text is split into lowercase words. A query word equal to a word of the
+field scores 1; one that starts a word scores 0.5 when the field named is a
+subfield the document does not have (`name.autocomplete`, read from `name`)
+or the term ends in `*`; one within the edit distance `fuzziness` allows
+(`AUTO`: none up to 2 letters, 1 up to 5, 2 after) scores 0.7. A field's
+boost multiplies its score and `multi_match` keeps the best field. A
+`query_string` wildcard is matched against each word, the whole value and
+the value with its punctuation dropped, so `(212) 555*` and `555-01*` find a
+phone however it is written. Hits are ordered by score, then by the order
+the documents were written, and `size` defaults to 10 as it does live.
+
 ### Exchange rates (Frankfurter)
 
 Map Frankfurter's host to the fake (`"api.frankfurter.dev": "frankfurter"`
@@ -767,7 +793,7 @@ TLS options or keep-alive the SDK set up, so code keeps its real base URLs:
   Matching ignores case and a trailing dot; an exact host wins over a pattern.
   A `/path` after the host limits the rule to paths under it.
 - **Targets**: a fake (`sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`,
-  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
+  `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `opensearch`, `traces`, `google-oauth`, `s3`), `hook:<name>`,
   `replay:<service>`, `allow` or `block`. Every target is checked when
   localaws.json is loaded.
 - **AWS**: SQS, S3 (path-style and `<bucket>.s3.<region>.amazonaws.com`;
@@ -917,7 +943,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `envDefaults` | none | Applied only where the env files leave a key empty: placeholder keys the code refuses to start without |
 | `functionEnv` | none | Applied to every function after its own environment; `null` unsets |
 | `functionOverrides` | none | Per function (with or without the environment suffix; a name that matches no function is an error): `{ "env": {...}, "disabled": true, "awsCredentials": "inherit" }` |
-| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
+| `serviceUrlEnv` | none | Variable → fake: `sendgrid`, `slack`, `twilio`, `stripe`, `hubspot`, `push`, `nylas`, `persona`, `plaid`, `fragment`, `increase`, `checkout`, `dineup`, `frankfurter`, `opensearch`, `traces`, `google-oauth` or `s3`. Set to that fake's URL for functions; printed by `localaws env`. A variable can't also be in `replay` |
 | `hookUrlEnv` | none | Variable → hook name. Set to `/_hooks/<name>`, which records each request and answers what `hooks` says |
 | `queueUrlEnv` | none | Variable → queue name, for code that reads a queue URL from its environment |
 | `hooks` | none | Per hook: `{ "status": 503, "body": {...} }` (status 200-599, default 200) |
@@ -950,6 +976,7 @@ Paths in `envFiles`, `watch` and `doctor` are relative to `repoRoot`.
 | `stripe.autoWebhooks` | `false` | Send the events Stripe would for each PaymentIntent and charge change |
 | `awsCredentials` | `"dummy"` | `"inherit"` passes your shell's AWS credentials through, for functions that call real AWS services; `functionOverrides` can set it per function |
 | `freezeIdleFunctions` | `true` | Freeze an environment between events, as Lambda does; `false` keeps it running, e.g. for a debugger |
+| `idleEnvironmentMinutes` | `10` | Recycle a warm environment that has waited this long for an event, as Lambda reclaims idle ones: each is a Node process holding its memory, frozen or not, and the next event cold-starts. `0` keeps environments until the code changes or localaws stops |
 | `watch` | none | Directories whose changes restart warm functions (a rebuild) |
 | `schedules` | off | `{ "enabled": true, "only": [functions] }`; same as `serve --schedules` |
 | `asyncRetryDelaysSeconds` | `[5, 10]` | Lambda waits about 1 and 2 minutes |
@@ -1434,6 +1461,7 @@ writes `checksums.txt`, and publishes them as a GitHub release.
 | `internal/fragment` | Fragment's Billing API (`store.go` the rules, `render.go` the shapes, `search.go`), its Ledger (`ledger.go`) and the console actions (`console.go`) |
 | `internal/dineup` | DineUp's catering API, its flights' orders and the deliveries about them |
 | `internal/frankfurter` | Frankfurter's exchange rates from a fixed table |
+| `internal/opensearch` | An in-memory OpenSearch (`opensearch.go` the REST routes and `_bulk`, `query.go` the query types and scoring) |
 | `internal/traces` | OTLP/HTTP trace exports (`otlp.go` decodes protobuf and JSON, `traces.go` keeps them, `text.go` the terminal view) |
 | `internal/intercept` | The outbound-HTTP preload (`intercept.cjs`) and its routing rules |
 | `internal/googleauth` | The dummy Google service account and Google's OAuth token endpoint |

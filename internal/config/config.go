@@ -28,6 +28,11 @@ import (
 // ManifestSchemaVersion is the manifest format this localaws reads.
 const ManifestSchemaVersion = 1
 
+// DefaultIdleEnvironmentMinutes is how long a warm Lambda environment may wait
+// for an event before it is recycled, when idleEnvironmentMinutes is not set.
+// Lambda reclaims idle environments after minutes too.
+const DefaultIdleEnvironmentMinutes = 10
+
 // Manifest describes the functions and the resources around them; a
 // project generates it from its infrastructure code (see MANIFEST.md).
 type Manifest struct {
@@ -190,6 +195,7 @@ type Local struct {
 	QueueURLEnv                 map[string]string           `json:"queueUrlEnv"`
 	AWSCredentials              string                      `json:"awsCredentials"`
 	FreezeIdleFunctions         *bool                       `json:"freezeIdleFunctions"`
+	IdleEnvironmentMinutes      *float64                    `json:"idleEnvironmentMinutes"`
 	Watch                       []string                    `json:"watch"`
 	Schedules                   Schedules                   `json:"schedules"`
 	AsyncRetryDelaysSeconds     []int                       `json:"asyncRetryDelaysSeconds"`
@@ -378,6 +384,9 @@ var ServiceFakes = map[string]ServiceFake{
 	// Frankfurter's exchange rates (api.frankfurter.dev) from a fixed table;
 	// its base URL ends in the API's version, as the live one does.
 	"frankfurter": {Mount: "/_frankfurter", API: "/v1"},
+	// OpenSearch's REST API (an Amazon OpenSearch domain,
+	// *.es.amazonaws.com): indexes in memory, _bulk and _search.
+	"opensearch": {Mount: "/_opensearch"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.
@@ -1068,6 +1077,10 @@ func (l *Local) applyDefaults() {
 	}
 	if l.FunctionConcurrency <= 0 {
 		l.FunctionConcurrency = 1
+	}
+	if l.IdleEnvironmentMinutes == nil {
+		ten := float64(DefaultIdleEnvironmentMinutes)
+		l.IdleEnvironmentMinutes = &ten
 	}
 	if l.AsyncRetryDelaysSeconds == nil {
 		l.AsyncRetryDelaysSeconds = []int{5, 10}

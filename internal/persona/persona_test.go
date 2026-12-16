@@ -276,3 +276,57 @@ func TestAPI(t *testing.T) {
 		}
 	})
 }
+
+func post(t *testing.T, a *API, path, body string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer persona_sandbox_x")
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, req)
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+// The KYC and KYB services start an inquiry, resume it later, and expire its
+// sessions first; the simulator then completes the same inquiry.
+func TestCreateAndResumeInquiry(t *testing.T) {
+	a := New()
+	code, out := post(t, a, "/_persona/api/v1/inquiries", `{"data":{"attributes":{"inquiry-template-id":"itmpl_kyc","fields":{"name-first":"Morgan"}}},"meta":{"auto-create-account-reference-id":"usr_1"}}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	id, _ := at(out, "data", "id").(string)
+	if !strings.HasPrefix(id, "inq_") {
+		t.Fatalf("id %q", id)
+	}
+	if got := at(out, "data", "attributes", "reference-id"); got != "usr_1" {
+		t.Errorf("reference-id %v", got)
+	}
+	if got := at(out, "data", "attributes", "status"); got != "created" {
+		t.Errorf("status %v", got)
+	}
+	if got := at(out, "data", "attributes", "fields", "name-first", "value"); got != "Morgan" {
+		t.Errorf("field %v", got)
+	}
+	if got := at(out, "data", "relationships", "inquiry-template", "data", "id"); got != "itmpl_kyc" {
+		t.Errorf("template %v", got)
+	}
+	if code, _ := get(t, a, "/_persona/api/v1/inquiries/"+id); code != http.StatusOK {
+		t.Errorf("get after create: %d", code)
+	}
+	if code, _ := post(t, a, "/_persona/api/v1/inquiry-sessions/expire-all", `{"meta":{"inquiry-ids":["`+id+`"]}}`); code != http.StatusOK {
+		t.Errorf("expire-all: %d", code)
+	}
+	code, out = post(t, a, "/_persona/api/v1/inquiries/"+id+"/resume", "")
+	if token, _ := at(out, "meta", "session-token").(string); code != http.StatusOK || token == "" {
+		t.Fatalf("resume: %d %v", code, out)
+	}
+	simulate(t, a, Input{ID: id, Status: "completed"})
+	if code, _ := post(t, a, "/_persona/api/v1/inquiries/"+id+"/resume", ""); code != http.StatusConflict {
+		t.Errorf("resume a completed inquiry: %d, want 409", code)
+	}
+	if code, _ := post(t, a, "/_persona/api/v1/inquiries/inq_missing/resume", ""); code != http.StatusNotFound {
+		t.Errorf("resume a missing inquiry: %d, want 404", code)
+	}
+}

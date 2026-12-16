@@ -36,6 +36,7 @@ import (
 	"github.com/semper-aviation/localaws/internal/lambda"
 	"github.com/semper-aviation/localaws/internal/logx"
 	"github.com/semper-aviation/localaws/internal/nylas"
+	"github.com/semper-aviation/localaws/internal/opensearch"
 	"github.com/semper-aviation/localaws/internal/outbox"
 	"github.com/semper-aviation/localaws/internal/pgbridge"
 	"github.com/semper-aviation/localaws/internal/push"
@@ -66,23 +67,24 @@ type Server struct {
 	Manifest *config.Manifest
 	FileEnv  map[string]string
 
-	State    *state.Manager
-	SQS      *sqs.Engine
-	Lambda   *lambda.Manager
-	Bus      *events.Bus
-	S3       *s3.Store
-	Outbox   *outbox.Store
-	HubSpot  *hubspot.API
-	Stripe   *stripe.API
-	Hooks    *hooks.API
-	Replay   *replay.Proxy
-	Webhooks *webhooks.Sender
-	Nylas    *nylas.Store
-	Fragment *fragment.API
-	Increase *increase.API
-	Checkout *checkout.API
-	DineUp   *dineup.API
-	Traces   *traces.API
+	State      *state.Manager
+	SQS        *sqs.Engine
+	Lambda     *lambda.Manager
+	Bus        *events.Bus
+	S3         *s3.Store
+	Outbox     *outbox.Store
+	HubSpot    *hubspot.API
+	Stripe     *stripe.API
+	Hooks      *hooks.API
+	Replay     *replay.Proxy
+	Webhooks   *webhooks.Sender
+	Nylas      *nylas.Store
+	Fragment   *fragment.API
+	Increase   *increase.API
+	Checkout   *checkout.API
+	DineUp     *dineup.API
+	Traces     *traces.API
+	OpenSearch *opensearch.API
 	// Google is the dummy service account the google markers expand to.
 	Google   *googleauth.ServiceAccount
 	Postgres string // redacted URL, empty when the bridge is off
@@ -189,6 +191,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		AsyncRetryDelays: delays,
 		BuildCommand:     local.BuildCommand,
 		NoFreeze:         local.FreezeIdleFunctions != nil && !*local.FreezeIdleFunctions,
+		IdleTimeout:      idleTimeout(local.IdleEnvironmentMinutes),
 	})
 	if err != nil {
 		return nil, err
@@ -212,6 +215,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.DineUp = dineup.New()
 	s.Webhooks.DineUp = s.DineUp
 	s.Traces = traces.New(local.Traces)
+	s.OpenSearch = opensearch.New()
 	s.fxRates = frankfurter.New()
 
 	if local.FunctionOverrides, err = resolveOverrides(local.FunctionOverrides, manifest); err != nil {
@@ -304,6 +308,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.State.Register("checkout", s.Checkout)
 	s.State.Register("dineup", s.DineUp)
 	s.State.Register("traces", s.Traces)
+	s.State.Register("opensearch", s.OpenSearch)
 	s.SQS.OnChange = s.State.Notifier("sqs")
 	s.Outbox.OnChange = s.State.Notifier("outbox")
 	s.Lambda.History.OnChange = s.State.Notifier("invocations")
@@ -323,6 +328,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 	s.Checkout.OnChange = s.State.Notifier("checkout")
 	s.DineUp.OnChange = s.State.Notifier("dineup")
 	s.Traces.OnChange = s.State.Notifier("traces")
+	s.OpenSearch.OnChange = s.State.Notifier("opensearch")
 
 	s.mail = &sendgrid.Catcher{Outbox: s.Outbox}
 	channels := make([]slack.Channel, 0, len(local.Slack.Channels))
@@ -412,6 +418,15 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 }
 
 // SyncConfig is the HubSpot sync's config, its tables in name order.
+// idleTimeout turns idleEnvironmentMinutes into the manager's IdleTimeout; 0 or
+// less keeps warm environments.
+func idleTimeout(minutes *float64) time.Duration {
+	if minutes == nil || *minutes <= 0 {
+		return 0
+	}
+	return time.Duration(*minutes * float64(time.Minute))
+}
+
 func SyncConfig(local *config.Local, url string) stacksync.Config {
 	sync := local.HubSpot.Sync
 	cfg := stacksync.Config{URL: url, ChangeLog: sync.ChangeLog, PollInterval: time.Duration(sync.PollIntervalMs) * time.Millisecond}
@@ -793,6 +808,8 @@ func (s *Server) route(r *http.Request) (string, http.HandlerFunc) {
 		return "dineup", s.DineUp.ServeHTTP
 	case strings.HasPrefix(path, traces.Prefix+"/"):
 		return "traces", s.Traces.ServeHTTP
+	case strings.HasPrefix(path, opensearch.Prefix+"/") || path == opensearch.Prefix:
+		return "opensearch", s.OpenSearch.ServeHTTP
 	case strings.HasPrefix(path, frankfurter.Prefix+"/"):
 		return "frankfurter", s.fxRates.ServeHTTP
 	case strings.HasPrefix(path, "/v1/"):
