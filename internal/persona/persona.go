@@ -1,7 +1,10 @@
-// Package persona is the slice of Persona's API that code reads after a
-// webhook (GET /inquiries/{id} and /cases/{id}), filled from the inquiries
-// and cases the simulator reported, so a flow that fetches the record it was
-// told about sees the same person or business the webhook described.
+// Package persona is the slice of Persona's API that code calls: it reads a
+// record after a webhook (GET /inquiries/{id} and /cases/{id}), filled from
+// the inquiries and cases the simulator reported, so a flow that fetches the
+// record it was told about sees the same person or business the webhook
+// described; and it starts and resumes inquiries (POST /inquiries,
+// /inquiries/{id}/resume, /inquiry-sessions/expire-all), so a KYC or KYB
+// flow gets an inquiry the simulator can then complete.
 //
 // Records are JSON:API resources with Persona's default kebab-case keys
 // (attributes.fields["name-first"].value); webhooks carry the same record in
@@ -13,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -510,18 +514,41 @@ func (a *API) List() []Summary {
 	return out
 }
 
-// ServeHTTP answers GET /inquiries/{id} and GET /cases/{id} (under
-// /_persona, with or without Persona's /api/v1), with the record's related
-// inquiries in included, as Persona does.
+// ServeHTTP answers (under /_persona, with or without Persona's /api/v1):
+//
+//	GET  /inquiries/{id}, /cases/{id}   the record, with a case's related inquiries in included
+//	POST /inquiries                     a new inquiry (status created) from the template, fields and
+//	                                    meta.auto-create-account-reference-id the body names
+//	POST /inquiries/{id}/resume         the inquiry and a new meta.session-token while it is created or
+//	                                    pending; 409 once it has moved on, as Persona answers
+//	POST /inquiry-sessions/expire-all   200: the fake keeps no sessions
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/_persona"), "/api/v1")
 	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		writeErrors(w, http.StatusUnauthorized, "Must be authenticated to access this endpoint", "")
 		return
 	}
-	kind, id, _ := strings.Cut(strings.Trim(path, "/"), "/")
-	if r.Method != http.MethodGet || id == "" || strings.Contains(id, "/") || (kind != "inquiries" && kind != "cases") {
-		writeErrors(w, http.StatusNotFound, "Not found", "localaws serves GET /inquiries/{id} and GET /cases/{id}")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if r.Method == http.MethodPost {
+		switch {
+		case len(parts) == 1 && parts[0] == "inquiries":
+			a.createInquiry(w, r)
+			return
+		case len(parts) == 3 && parts[0] == "inquiries" && parts[2] == "resume":
+			a.resumeInquiry(w, parts[1])
+			return
+		case len(parts) == 2 && parts[0] == "inquiry-sessions" && parts[1] == "expire-all":
+			writeJSON(w, http.StatusOK, map[string]any{"data": []any{}})
+			return
+		}
+	}
+	kind, id := parts[0], ""
+	if len(parts) == 2 {
+		id = parts[1]
+	}
+	if r.Method != http.MethodGet || id == "" || (kind != "inquiries" && kind != "cases") {
+		writeErrors(w, http.StatusNotFound, "Not found",
+			"localaws serves GET /inquiries/{id}, GET /cases/{id}, POST /inquiries, POST /inquiries/{id}/resume and POST /inquiry-sessions/expire-all")
 		return
 	}
 	a.mu.Lock()
@@ -544,6 +571,81 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": data, "included": included})
 }
+
+// createInquiry starts an inquiry as Persona's POST /inquiries does: status
+// created, the template and fields the body gives, the account reference
+// from meta.auto-create-account-reference-id (what the webhook later names).
+func (a *API) createInquiry(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Data struct {
+			Attributes struct {
+				TemplateID  string         `json:"inquiry-template-id"`
+				ReferenceID string         `json:"reference-id"`
+				Fields      map[string]any `json:"fields"`
+			} `json:"attributes"`
+		} `json:"data"`
+		Meta struct {
+			AccountReferenceID string `json:"auto-create-account-reference-id"`
+		} `json:"meta"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeErrors(w, http.StatusBadRequest, "Bad request", "the body is not JSON")
+		return
+	}
+	attrs := body.Data.Attributes
+	referenceID := body.Meta.AccountReferenceID
+	if referenceID == "" {
+		referenceID = attrs.ReferenceID
+	}
+	now := time.Now().UTC()
+	a.mu.Lock()
+	id := "inq_" + randomID()
+	inquiry := newInquiry(id, now)
+	a.inquiries[id] = inquiry
+	a.order = append(a.order, id)
+	ia := inquiry["attributes"].(map[string]any)
+	if referenceID != "" {
+		ia["reference-id"] = referenceID
+	}
+	fields := ia["fields"].(map[string]any)
+	for k, v := range attrs.Fields {
+		fields[k] = map[string]any{"type": "string", "value": v}
+	}
+	if attrs.TemplateID != "" {
+		inquiry["relationships"].(map[string]any)["inquiry-template"] = map[string]any{"data": map[string]any{"type": "inquiry-template", "id": attrs.TemplateID}}
+	}
+	out := clone(inquiry)
+	a.mu.Unlock()
+	if a.OnChange != nil {
+		a.OnChange()
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": out, "included": []any{}, "meta": map[string]any{"session-token": sessionToken()}})
+}
+
+// resumeInquiry gives an open inquiry a new session; one that has moved on
+// (completed, approved, declined, needs review, ...) cannot be resumed.
+func (a *API) resumeInquiry(w http.ResponseWriter, id string) {
+	a.mu.Lock()
+	inquiry, ok := a.inquiries[id]
+	var out map[string]any
+	status := ""
+	if ok {
+		status, _ = inquiry["attributes"].(map[string]any)["status"].(string)
+		out = clone(inquiry)
+	}
+	a.mu.Unlock()
+	switch {
+	case !ok:
+		writeErrors(w, http.StatusNotFound, "Record not found", fmt.Sprintf("Could not find Inquiry with id %s", id))
+	case status != "created" && status != "pending":
+		writeErrors(w, http.StatusConflict, "Conflict", fmt.Sprintf("Inquiry %s is %s and cannot be resumed", id, status))
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"data": out, "meta": map[string]any{"session-token": sessionToken()}})
+	}
+}
+
+// sessionToken looks like Persona's inquiry session tokens; nothing checks it.
+func sessionToken() string { return "localaws-session-" + randomID() }
 
 func writeErrors(w http.ResponseWriter, status int, title, details string) {
 	e := map[string]any{"title": title}
