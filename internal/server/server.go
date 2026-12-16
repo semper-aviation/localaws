@@ -191,6 +191,7 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 		AsyncRetryDelays: delays,
 		BuildCommand:     local.BuildCommand,
 		NoFreeze:         local.FreezeIdleFunctions != nil && !*local.FreezeIdleFunctions,
+		IdleTimeout:      idleTimeout(local.IdleEnvironmentMinutes),
 	})
 	if err != nil {
 		return nil, err
@@ -417,6 +418,15 @@ func New(local *config.Local, manifest *config.Manifest, opts Options) (*Server,
 }
 
 // SyncConfig is the HubSpot sync's config, its tables in name order.
+// idleTimeout turns idleEnvironmentMinutes into the manager's IdleTimeout; 0 or
+// less keeps warm environments.
+func idleTimeout(minutes *float64) time.Duration {
+	if minutes == nil || *minutes <= 0 {
+		return 0
+	}
+	return time.Duration(*minutes * float64(time.Minute))
+}
+
 func SyncConfig(local *config.Local, url string) stacksync.Config {
 	sync := local.HubSpot.Sync
 	cfg := stacksync.Config{URL: url, ChangeLog: sync.ChangeLog, PollInterval: time.Duration(sync.PollIntervalMs) * time.Millisecond}

@@ -717,3 +717,64 @@ func TestIdleLongPoll(t *testing.T) {
 		t.Fatalf("the idle environment did not survive: %s %s", res.ErrorType, res.Payload)
 	}
 }
+
+func TestIdleTimeout(t *testing.T) {
+	warm := func(t *testing.T, res *Result) int {
+		t.Helper()
+		var out struct {
+			WarmInvocations int `json:"warmInvocations"`
+		}
+		if err := json.Unmarshal(res.Payload, &out); err != nil {
+			t.Fatalf("%s %s", res.ErrorType, res.Payload)
+		}
+		return out.WarmInvocations
+	}
+	workers := func(m *Manager, name string) int {
+		m.mu.Lock()
+		f := m.functions[name]
+		m.mu.Unlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.workers)
+	}
+	waitFor := func(t *testing.T, what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if cond() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting: %s", what)
+	}
+
+	t.Run("recycles an environment that waited longer than the timeout, and the next event cold-starts", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.IdleTimeout = 300 * time.Millisecond }, Spec{Name: "echo", Handler: "handlers.echo"})
+		if got := warm(t, invoke(t, m, "echo", `{}`)); got != 1 {
+			t.Fatalf("first invocation warm count %d", got)
+		}
+		if got := warm(t, invoke(t, m, "echo", `{}`)); got != 2 {
+			t.Fatalf("an event within the timeout should reuse the environment, got count %d", got)
+		}
+		waitFor(t, "the idle environment to exit", func() bool { return workers(m, "echo") == 0 })
+		if got := warm(t, invoke(t, m, "echo", `{}`)); got != 1 {
+			t.Fatalf("expected a cold start after the idle timeout, got count %d", got)
+		}
+	})
+
+	t.Run("never recycles an environment that is running an invocation", func(t *testing.T) {
+		m := newTestManagerWith(t, func(o *Options) { o.IdleTimeout = 100 * time.Millisecond }, Spec{Name: "slow", Handler: "handlers.slow"})
+		res := invoke(t, m, "slow", `{}`) // 5 seconds, far past the timeout
+		if res.Failed() {
+			t.Fatalf("the invocation failed: %s %s", res.ErrorType, res.ErrorMessage)
+		}
+	})
+
+	t.Run("zero keeps warm environments", func(t *testing.T) {
+		m := newTestManager(t, Spec{Name: "echo", Handler: "handlers.echo"})
+		invoke(t, m, "echo", `{}`)
+		time.Sleep(600 * time.Millisecond)
+		if got := warm(t, invoke(t, m, "echo", `{}`)); got != 2 {
+			t.Fatalf("expected the warm environment to be reused, got count %d", got)
+		}
+	})
+}

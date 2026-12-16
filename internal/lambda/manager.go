@@ -84,6 +84,11 @@ type Options struct {
 	// InitTimeout is how long INIT may take before Lambda retries it within
 	// the first invocation; 10s when zero.
 	InitTimeout time.Duration
+	// IdleTimeout recycles a warm environment that has waited this long for
+	// an event, as Lambda reclaims idle environments: each is a Node process
+	// holding its memory, frozen or not. The next event cold-starts. Zero
+	// keeps environments until the code changes or localaws stops.
+	IdleTimeout time.Duration
 }
 
 // Lambda gives INIT 10 seconds, then retries it as part of the first
@@ -336,6 +341,9 @@ func (m *Manager) reconcile() {
 			m.mu.Unlock()
 			for _, f := range functions {
 				f.ensureWorkers()
+				if m.opts.IdleTimeout > 0 {
+					f.recycleIdleFor(m.opts.IdleTimeout)
+				}
 			}
 		}
 	}
@@ -455,6 +463,20 @@ func (f *function) recycleIdle() {
 		w.mu.Unlock()
 		if stale {
 			w.kill()
+		}
+	}
+}
+
+// recycleIdleFor makes workers that have waited at least d for an event exit,
+// through the same path as recycleIdle: only a worker blocked in /next waits,
+// so one running an invocation is never touched.
+func (f *function) recycleIdleFor(d time.Duration) {
+	cutoff := time.Now().Add(-d).UnixNano()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for w := range f.workers {
+		if since := w.idleSince.Load(); since != 0 && since <= cutoff {
+			w.signalRecycle()
 		}
 	}
 }
@@ -590,6 +612,7 @@ type worker struct {
 	recycle    chan struct{}
 	recycled   atomic.Bool
 	killing    atomic.Bool
+	idleSince  atomic.Int64  // UnixNano when it began waiting in /next; 0 while not waiting
 	exited     chan struct{} // closed by wait once the process is gone
 	mu         sync.Mutex
 	current    *invocation
@@ -693,6 +716,7 @@ func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 	select {
 	case inv = <-f.queue:
 	default:
+		w.idleSince.Store(time.Now().UnixNano())
 		w.freeze(true)
 		select {
 		case inv = <-f.queue:
@@ -700,6 +724,7 @@ func (w *worker) handleNext(rw http.ResponseWriter, r *http.Request) {
 		case <-w.exited:
 		case <-r.Context().Done():
 		}
+		w.idleSince.Store(0)
 		w.freeze(false)
 	}
 	f.idle.Add(-1)

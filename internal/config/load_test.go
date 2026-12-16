@@ -18,7 +18,8 @@ func TestLoad(t *testing.T) {
 		if local.Manifest.Path != filepath.Join(examples, "manifest.json") || local.RepoRoot != examples || local.DataDir != filepath.Join(examples, ".localaws") {
 			t.Fatalf("paths not resolved against the config's directory: %s %s %s", local.Manifest.Path, local.RepoRoot, local.DataDir)
 		}
-		if local.Port != 4566 || local.Region != "us-east-2" || local.FunctionConcurrency != 1 {
+		if local.Port != 4566 || local.Region != "us-east-2" || local.FunctionConcurrency != 1 ||
+			local.IdleEnvironmentMinutes == nil || *local.IdleEnvironmentMinutes != DefaultIdleEnvironmentMinutes {
 			t.Fatalf("defaults not applied: %+v", local)
 		}
 		if !reflect.DeepEqual(local.Webhooks["stripe"], WebhookTarget{Function: "stripe-webhook", SecretEnv: "STRIPE_WEBHOOK_SECRET"}) {
