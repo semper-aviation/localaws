@@ -378,6 +378,9 @@ var ServiceFakes = map[string]ServiceFake{
 	// Frankfurter's exchange rates (api.frankfurter.dev) from a fixed table;
 	// its base URL ends in the API's version, as the live one does.
 	"frankfurter": {Mount: "/_frankfurter", API: "/v1"},
+	// OpenSearch's REST API (an Amazon OpenSearch domain,
+	// *.es.amazonaws.com): indexes in memory, _bulk and _search.
+	"opensearch": {Mount: "/_opensearch"},
 	// Google's OAuth token endpoint; FCM's v1 API is under push.
 	"google-oauth": {Mount: "/_google-oauth"},
 	// The server's default route; the preload makes requests path-style.

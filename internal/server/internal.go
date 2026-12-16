@@ -618,6 +618,10 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write(body)
 
+	// --- opensearch
+	case path == "/api/opensearch":
+		writeJSON(w, http.StatusOK, map[string]any{"indexes": s.OpenSearch.Summary()})
+
 	// --- dineup
 	case path == "/api/dineup":
 		writeJSON(w, http.StatusOK, map[string]any{"flights": s.DineUp.Flights(), "uncatered": s.DineUp.Uncatered()})
@@ -812,7 +816,7 @@ func (s *Server) internal(w http.ResponseWriter, r *http.Request) {
 
 // Components are what `localaws reset` empties: the saved state components
 // New registers, plus the S3 objects.
-var Components = []string{"checkout", "dineup", "fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
+var Components = []string{"checkout", "dineup", "fragment", "hooks", "hubspot", "increase", "invocations", "nylas", "opensearch", "outbox", "persona", "plaid", "replay", "s3", "sqs", "stacksync", "stripe", "traces"}
 
 func errUnknownComponent(name string) error {
 	return fmt.Errorf("no component %q (have %s)", name, strings.Join(Components, ", "))
